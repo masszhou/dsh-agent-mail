@@ -1,0 +1,261 @@
+import SwiftUI
+import AppKit
+import UserNotifications
+
+struct Job: Decodable, Identifiable {
+    let id, goal, project, target, state, code, updated, started, summary, revision, trace: String
+    let steps, errors, seq: Int
+    let report, delivery: Bool
+    var live: Bool { ["accepted","dispatching","running"].contains(state) }
+    var paused: Bool { state == "needs_decision" }
+    var name: String { project.isEmpty ? target : project }
+    var caption: String {
+        switch state {
+        case "completed": return code == "AGENT_DELIVERED" ? "已交付" : "已完成"
+        case "unknown": return "需核实"
+        case "accepted": return code == "AWAITING_APPROVAL" ? "待授权" : "已接收"
+        case "needs_decision": return code == "HOST_AUTH_REQUIRED" ? "待登录" : "待决策"
+        case "dispatching","running": return "执行中"
+        case "blocked": return "已阻塞"
+        case "cancelled": return "已取消"
+        case "rejected": return "已拒绝"
+        case "expired": return "已过期"
+        default: return "失败"
+        }
+    }
+    var color: Color { state=="completed" ? .sea : (live ? .blue : .amber) }
+}
+struct Step: Decodable {
+    let action, program, output, digest: String
+    let exit: Int
+}
+struct Entry: Decodable {
+    let stamp, code: String
+    var title:String {
+        ["TASK_TASK":"已批准本次任务","TASK_PROJECT":"已记住项目许可","TASK_PROJECT_ALLOWED":"沿用项目许可",
+         "TASK_DENY":"已拒绝委托","TOOL_DENY":"已拒绝工具","TOKEN_DENY":"已拒绝令牌",
+         "CODEX_REVIEW":"Codex 正在申请权限","TOKEN_REVIEW":"等待单次令牌","TOOL_REVIEW":"等待工具授权",
+         "CODEX_ONCE":"已批准一次命令","TOKEN_ONCE":"已提交单次令牌","TOOL_ONCE":"已批准一次工具调用",
+         "AUTO_REVIEW_APPROVED":"Codex 自动审阅通过","AUTO_REVIEW_DENIED":"Codex 自动审阅拒绝",
+         "AWAITING_APPROVAL":"等待任务授权","DISPATCHING":"启动独立会话","OPERATOR_STARTED":"Host Codex 已启动",
+         "HOST_HTTPS_VERIFIED":"Host 已独立验证 HTTPS","HOST_WORKSPACE_REMOVED":"临时工作目录已删除",
+         "HOST_STAGE_REMOVED":"预览入口已关闭","HOST_CLI_VERIFIED":"最终检查退出码为 0",
+         "AGENT_EXECUTED":"已返回执行报告","AGENT_DELIVERED":"已返回执行报告和制品",
+         "HOST_CLI_WORKING":"Host 已记录命令结果","APPROVAL_DENIED":"委托被拒绝"][code] ?? code
+    }
+}
+struct Detail: Decodable {
+    let id: String
+    let steps: [Step]
+    let events: [Entry]
+    let deployment, context: [String]
+}
+struct Request: Decodable, Identifiable {
+    let id, nonce, job, target, grant, kind, title, body, expires, alias: String
+    let choices: [String]
+}
+struct ToolBinding: Decodable, Identifiable {
+    let alias, executable, source, variable, reference: String
+    let trusted: Bool?
+    var id: String { alias }
+}
+struct Grant: Decodable, Identifiable {
+    let id, project, target, runtime, scope, brief, domain, review: String
+    let managed, remember: Bool
+    let staging, remote, report, mcp: Bool?
+    let ref, repository, tracking, share: String?
+    let bindings: [ToolBinding]
+    var environment: String {
+        if managed { return "受管静态预览" }
+        if remote==true { return "独立远程预览" }
+        return staging==true ? "本机 HTTPS" : "检查与构建"
+    }
+}
+struct Snapshot: Decodable {
+    let online, integrated: Bool
+    let cleanup:Int?
+    let version: String
+    let jobs: [Job]
+    let grants: [Grant]
+    let pending: [Request]
+    var waiting: Int { pending.count + jobs.filter(\.paused).count }
+    var active: [Job] { jobs.filter(\.live) }
+    var executing: Int { jobs.filter {["running","dispatching"].contains($0.state)}.count }
+    static let empty = Snapshot(online:false,integrated:false,cleanup:nil,version:"—",jobs:[],grants:[],pending:[])
+}
+extension Color {
+    static var sea: Color { Color(red:0.045,green:0.59,blue:0.50) }
+    static var amber: Color { Color(red:0.91,green:0.48,blue:0.12) }
+    static var pane: Color { Color(nsColor:.controlBackgroundColor) }
+    static var thinLine: Color { Color.primary.opacity(0.11) }
+}
+
+enum Page: String, CaseIterable {
+    case jobs="任务", approvals="待处理", grants="项目授权", settings="设置"
+    var icon: String {
+        switch self {
+        case .jobs: return "tray.full"
+        case .approvals: return "checkmark.shield"
+        case .grants: return "key.horizontal"
+        case .settings: return "gearshape"
+        }
+    }
+}
+func clockText(_ value:String, full:Bool=false) -> String {
+    guard let date=ISO8601DateFormatter().date(from:value) else {return value}
+    let style = Date.FormatStyle.dateTime.month(.twoDigits).day(.twoDigits).hour().minute()
+    return date.formatted(full ? style.second() : style)
+}
+struct Response: Decodable {
+    var failure: String?
+}
+struct LocalIssue: LocalizedError {
+    let code:String
+    var errorDescription: String? {
+        switch code {
+        case "STALE": return "请求已过期、已撤销或已由其他窗口处理。请核对最新状态。"
+        case "BUSY": return "有任务尚未结束，暂时无法切换。"
+        case "DUPLICATE":return "该目标已存在，请使用其他名称。"
+        case "INVALID_BINDING": return "无法验证工具或凭据来源。请核对绝对路径、变量名及引用。"
+        case "KEYCHAIN": return "钥匙串未能完成操作，凭据未保存。"
+        case "KEYCHAIN_CLEANUP":return "工具已移除，但钥匙串条目尚未删除。请在设置中重试。"
+        case "OP_FAILED":return "未能验证指定字段。请核对引用、比对文字、op CLI 和 1Password 的 App 集成或授权。"
+        case "CLI_NOT_FOUND":return "在系统和 Homebrew 路径中未找到此工具。可以点「选择」指定路径。"
+        case "INVALID": return "输入不符合要求，请检查必填项。"
+        case "UNAVAILABLE": return "本机操作未完成。请检查信箱、服务版本和权限。"
+        case "DENIED": return "此操作超出当前授权范围。"
+        default: return "无法读取本机服务。请确认 Agent Mail 后台已安装。"
+        }
+    }
+}
+enum Bridge {
+    static var root:URL {
+        #if TESTING
+        if let p=ProcessInfo.processInfo.environment["AM_TEST_ROOT"] {return URL(fileURLWithPath:p)}
+        #endif
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/AgentMailbox")
+    }
+    static func send<T:Decodable>(_ args:[String:Any], _ done:@escaping (Result<T,Error>)->Void) {
+        DispatchQueue.global(qos:.userInitiated).async {
+            let result=Result<T,Error> {
+                let script=Bundle.main.resourceURL!.appendingPathComponent("macos/bridge.py")
+                guard let python=["/opt/homebrew/bin/python3","/usr/local/bin/python3","/usr/bin/python3"]
+                        .first(where:{FileManager.default.isExecutableFile(atPath:$0)}) else {throw LocalIssue(code:"PYTHON")}
+                let p=Process(), input=Pipe(), out=Pipe()
+                p.executableURL=URL(fileURLWithPath:python)
+                p.arguments=["-IB",script.path,root.path]
+                p.environment=["HOME":FileManager.default.homeDirectoryForCurrentUser.path,"PATH":"/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin","LANG":"en_US.UTF-8"]
+                p.currentDirectoryURL=script.deletingLastPathComponent()
+                p.standardInput=input; p.standardOutput=out; p.standardError=FileHandle.nullDevice
+                let payload=try JSONSerialization.data(withJSONObject:args)
+                try p.run()
+                try input.fileHandleForWriting.write(contentsOf:payload)
+                try input.fileHandleForWriting.close()
+                let data=out.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                let decoder=JSONDecoder()
+                if let failure=(try? decoder.decode(Response.self,from:data))?.failure {throw LocalIssue(code:failure)}
+                guard p.terminationStatus==0 else {throw LocalIssue(code:"STATUS")}
+                return try decoder.decode(T.self,from:data)
+            }
+            DispatchQueue.main.async {done(result)}
+        }
+    }
+}
+
+final class Model: ObservableObject {
+    @Published var snapshot=Snapshot.empty
+    @Published var page=Page.jobs
+    @Published var selected:String?
+    @Published var detail:Detail?
+    @Published var search=""
+    @Published var problem=""
+    @Published var health=""
+    @Published var busy=false
+    @Published var updated:Date?
+    @Published var notifications=false
+    @Published var requesting=false
+    var change:(()->Void)?
+    var present:(()->Void)?
+    private var polling=false
+    private var previouslyLoaded=false
+    private var lastSeq=""
+    private var seen=Set<String>()
+    func notice(_ title:String, _ body:String, _ route:String) {
+        guard notifications else {return}
+        let content=UNMutableNotificationContent()
+        content.title=title; content.body=body
+        content.userInfo=["route":route]
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier:UUID().uuidString,content:content,trigger:nil))
+    }
+    func notificationsStatus() {
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            DispatchQueue.main.async { self.notifications=[.authorized,.provisional].contains(settings.authorizationStatus) }
+        }
+    }
+    func enableAlerts() {
+        UNUserNotificationCenter.current().requestAuthorization(options:[.alert,.sound]) { ok,_ in
+            DispatchQueue.main.async {
+                self.notifications=ok
+                if !ok {self.problem="系统通知尚未获准，请在系统设置中的「通知」查看 Agent Mail。菜单栏仍会显示待处理数。"}
+            }
+        }
+    }
+    func refresh(forceDetail:Bool=false) {
+        if forceDetail {lastSeq=""}
+        guard !polling else {return}
+        polling=true
+        Bridge.send(["action":"snapshot"]) { (res:Result<Snapshot,Error>) in
+            self.polling=false
+            switch res {
+            case .success(let value):
+                self.health=""
+                let waiting=Set(value.pending.map(\.id)+value.jobs.filter(\.paused).map{ $0.id+"-"+String($0.seq) })
+                let ids=Set(value.jobs.map(\.id))
+                if self.previouslyLoaded {
+                    if !waiting.subtracting(self.seen).isEmpty {
+                        self.notice("Agent Mail · 需要你确认","打开授权中心查看详情。","approvals")
+                    } else if !ids.subtracting(self.seen).isEmpty {
+                        self.notice("Agent Mail · 收到委托","已收到新的 DSH 任务。","jobs")
+                    } else if self.snapshot.active.contains(where:{ j in value.jobs.contains(where:{$0.id==j.id && !$0.live && !$0.paused}) }) {
+                        self.notice("Agent Mail · 任务已更新","请查看执行证据和回收状态。","jobs")
+                    }
+                }
+                self.seen=ids.union(waiting)
+                self.previouslyLoaded=true
+                self.snapshot=value; self.updated=Date()
+                if self.selected==nil {self.selected=value.jobs.first?.id}
+                self.refreshDetail()
+            case .failure(let e): self.health=e.localizedDescription
+            }
+            self.change?()
+        }
+    }
+    func refreshDetail() {
+        guard let id=selected,let job=snapshot.jobs.first(where:{$0.id==id}) else {return}
+        let key=id+"."+String(job.seq)+"."+String(snapshot.pending.filter{$0.job==id}.map(\.id).hashValue)
+        if key==lastSeq {return}
+        lastSeq=key
+        if detail?.id != id {detail=nil}
+        Bridge.send(["action":"detail","id":id]) { (res:Result<Detail,Error>) in
+            guard key==self.lastSeq else {return}
+            switch res {
+            case .success(let data): self.detail=data
+            case .failure: self.detail=nil; self.problem="未能核实此任务的执行记录。可刷新后重试。"
+            }
+        }
+    }
+    func select(_ id:String) {selected=id;refreshDetail()}
+    func navigate(_ p:Page){page=p;present?()}
+    func invoke(_ request:[String:Any],then:(()->Void)?=nil) {
+        guard !busy else {return}
+        busy=true
+        Bridge.send(request) { (res:Result<Response,Error>) in
+            self.busy=false
+            switch res {
+            case .success: self.lastSeq="";then?();self.refresh()
+            case .failure(let e): self.problem=e.localizedDescription;self.refresh()
+            }
+        }
+    }
+}

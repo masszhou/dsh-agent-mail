@@ -1,4 +1,10 @@
-# 0.9.3 验证
+# 0.10.0 验证
+
+## 菜单栏与交互审批
+
+离线套件包含审批队列、拒绝与撤销、失效和重启、固定 Git 来源、临时管道、模拟凭据、任务序号、命令记录和 App Server 协议。可用 `./macos/build.sh` 在本机构建并校验签名。构建与离线用例不能证明 GUI 操作、登录或部署成功。
+
+实机验收时，另开测试信箱和 Cell，只给项目级权限。让 Cell 选择目标并委托。记录审批前没有命令执行、允许后的实际退出码、拒绝后未发生请求的操作、独立 HTTPS 访问及撤回、原会话自动唤醒和收件复核。用无敏感内容的独立测试字段验证工具接入。版本查询不验证云端登录。云部署另需供应商侧的创建、验证和回收证据。
 
 | 要回答的问题 | 对应检查 |
 | --- | --- |
@@ -120,7 +126,7 @@ python3 -B test/two_cells.py localhost/example-dsh:latest
 python3 -EsB test/flow.py localhost/example-dsh:latest
 python3 -EsB test/flow.py localhost/example-dsh:latest --live
 npm pack --ignore-scripts
-python3 -EsB test/flow.py localhost/example-dsh:latest --live --package dsh-agent-mail-0.9.3.tgz
+python3 -EsB test/flow.py localhost/example-dsh:latest --live --package dsh-agent-mail-0.10.0.tgz
 ```
 
 第一条使用脚本决策和替代执行器，仍实际运行 DSH 原生工具、任务通知和临时文件发布。加 `--live` 后会通过本机登录的 Codex CLI 调用模型，可能计费。断网 Cell 使用 DSH 原生模型接口和本地适配器选择工具，另一独立的 CLI 进程在 Mac 运行检查。演练不接入生产模型路由。包测试先对照源码逐项核对归档内容，检查 Linux 和 Mac 两侧证据以及切换后的原始字节。测试结束清理临时目录。

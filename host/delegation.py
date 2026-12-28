@@ -320,6 +320,19 @@ def _handle(router, req, quota_full, preparation):
         if meta:
             router.db.execute("INSERT OR IGNORE INTO source_pins VALUES(?,?)",(uid,meta["revision"]))
         router.db.execute("UPDATE agent_runs SET snapshot=? WHERE job=?", (snapshot, uid))
+    if direct and "desktop" in config:
+        import consent
+        try:
+            allowed = consent.preflight(router,req,token,config,data,meta)
+        except (ValueError,OSError,TypeError,KeyError,AttributeError,RecursionError):
+            return change("blocked","APPROVAL_INVALID")
+        if allowed is None:
+            return change("accepted","AWAITING_APPROVAL")
+        if not allowed:
+            return change("blocked","APPROVAL_DENIED")
+        if stop():
+            return interrupted()
+    with router.db:
         router.transition(uid, "dispatching", "DISPATCHING", "host")
     router.publish(uid)
     router.checkpoint(uid)
@@ -366,6 +379,8 @@ def _handle(router, req, quota_full, preparation):
                 for path in meta["executable"]:
                     (work/"project"/path).chmod(0o755)
                 remote = {"preview_domain":config["preview_domain"]} if "preview_domain" in config else {}
+                if "desktop" in config:
+                    remote["session"] = consent.Session(router,uid,token,config,stop)
                 if "preview_driver" in config:
                     remote.update(driver=config["preview_driver"],public_files=files)
                 verdict = native.run(router.route["binary"],work,data,started,stop,

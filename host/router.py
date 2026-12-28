@@ -210,6 +210,9 @@ class Router:
         if parent:
             self.publish(parent)
         self.publish(uid)
+        if state not in ("running","dispatching","accepted") and (self.root/"private/desktop").is_dir():
+            import consent
+            consent.discard(self.root,uid)
 
     def publish_denial(self, uid, code):
         name = uid + ".reject"
@@ -352,8 +355,10 @@ class Router:
     def work(self):
         delegation.pause_check(self)
         workflow.resume(self)
-        row = self.db.execute("""SELECT * FROM jobs WHERE state='accepted'
-                               ORDER BY (code='WAITING_CAPACITY'), rowid LIMIT 1""").fetchone()
+        import consent
+        rows = self.db.execute("""SELECT * FROM jobs WHERE state='accepted'
+                               ORDER BY (code='WAITING_CAPACITY'), rowid""")
+        row = next((item for item in rows if consent.ready(self,item)),None)
         if not row or self.stopping:
             return False
         uid, request = row["id"], json.loads(row["request"])

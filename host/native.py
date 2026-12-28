@@ -95,8 +95,10 @@ Do not write witness.json yourself. The observer retains the first independent o
 REMOTE = """
 The Host grant authorizes an ephemeral deployment only at host.preview_origin, a new hostname
 in a dedicated non-production namespace. Use the approved CLI toolchain and the host brief to
-choose how to build, provision, deploy, verify AND delete this exact preview. Never create
-accounts, change routing, settings, credentials or other resources. Return needs_auth when an
+choose how to build, provision, deploy, verify AND delete this exact preview. Temporary backing
+services may be created only within the test resources explicitly named in the Host brief.
+Never create accounts, change existing routing, settings, credentials or unrelated resources.
+Verify absence before creation and verify removal for every temporary resource. Return needs_auth when an
 approved CLI requires the user to sign in, without exposing login data. Never print secrets.
 Verify absence before creating a preview. Test over HTTPS with normal certificate and hostname
 validation. Once live write ready.json containing just {"path":"/your-check-path"} in your
@@ -273,7 +275,7 @@ class DeliveryCheck:
 
 
 def run(binary,work,request,started,stop,progress,*,audit,record,deployment=None,tools=(),timeout=1800,
-        preview_domain=None,driver=None,public_files=None):
+        preview_domain=None,driver=None,public_files=None,session=None):
     operator = dict(request)
     source = operator.pop("source")
     host,cell = autonomous_cli._request(operator)
@@ -284,6 +286,13 @@ def run(binary,work,request,started,stop,progress,*,audit,record,deployment=None
     witness = Witness(work,progress,preview_domain) if deployment is not None else None
     publication = preview.Publication(driver,preview_domain,public_files,witness) if driver else None
     delivery = DeliveryCheck(work) if request["intent"]=="deliver" else None
+    broker = session.broker(work) if session and session.settings["bindings"] else None
+    if session:
+        host["permissions"] = ("For a single command prefer sandbox_permissions=with_additional_permissions "
+                               "when supported. Use request_permissions for turn-wide access needed in the "
+                               "Host grant. Do not retry denied requests or bypass a denial.")
+    if broker:
+        host["approved_clis"] = broker.instructions
     if publication:
         host.update(deployment="Temporary public release via the Host's managed publication interface.")
     elif witness and witness.domain:
@@ -298,6 +307,8 @@ def run(binary,work,request,started,stop,progress,*,audit,record,deployment=None
     def halt():
         if stopping():
             return True
+        if broker:
+            broker.poll()
         if delivery:
             delivery.poll()
         if publication:
@@ -324,18 +335,30 @@ def run(binary,work,request,started,stop,progress,*,audit,record,deployment=None
         with contextlib.ExitStack() as cleanup:
             if publication:
                 cleanup.callback(publication.cleanup)
-            proc = cleanup.enter_context(subprocess.Popen(args,cwd=work,env=env,stdin=instructions,
-                stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True))
-            try:
-                result = autonomous_cli._read(operator_cli._events(proc,halt,deadline),nonce,marker,started,
-                                              audit,record)
-            finally:
+            if session:
+                import appserver
+                session.deadline = deadline
+                if broker:
+                    cleanup.enter_context(broker)
+                events = appserver.events(args,env,work,prompt,autonomous_cli.SCHEMA,halt,deadline,
+                                          session.review,session.mode,session.observed,allow_mcp=session.mcp)
+                with contextlib.closing(events) as stream:
+                    result = autonomous_cli._read(stream,nonce,marker,started,audit,record)
+            else:
+                proc = cleanup.enter_context(subprocess.Popen(args,cwd=work,env=env,stdin=instructions,
+                    stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True))
                 try:
-                    os.killpg(proc.pid,signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                    result = autonomous_cli._read(operator_cli._events(proc,halt,deadline),nonce,marker,started,
+                                                  audit,record)
+                finally:
+                    try:
+                        os.killpg(proc.pid,signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
     if stopping():
         raise Uncertain()
+    if session:
+        session.reconcile(result)
     if witness:
         if not witness.domain and not witness.closed():
             raise Uncertain()

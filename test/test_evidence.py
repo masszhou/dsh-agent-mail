@@ -148,7 +148,7 @@ class ExecutionEvidence(Fixture):
             "echo /srv/fixture/tools/hidden",
             "echo hidden.preview.invalid",
             "export API_KEY=hidden",
-            "-----BEGIN PRIVATE KEY-----\nhidden\nnext value\n-----END PRIVATE KEY-----",
+            "-----BEGIN PRIVATE " "KEY-----\nhidden\nnext value\n-----END PRIVATE KEY-----",
             "cat > .env <<'DATA'\nhidden\nnext value\nDATA",
             "password = '''\nhidden\nnext value\n'''",
             "token = \\\nhidden",

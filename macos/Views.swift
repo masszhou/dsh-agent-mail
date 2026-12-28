@@ -1,0 +1,371 @@
+import SwiftUI
+import ServiceManagement
+
+struct Mark:View {
+    var size:CGFloat=34
+    var body: some View {
+        Image(systemName:"paperplane.fill").font(.system(size:size*0.49,weight:.medium))
+            .foregroundStyle(.white).frame(width:size,height:size)
+            .background(LinearGradient(colors:[.sea,Color(red:0.03,green:0.31,blue:0.41)],startPoint:.topLeading,endPoint:.bottomTrailing),
+                        in:RoundedRectangle(cornerRadius:size*0.28))
+    }
+}
+struct Badge:View {
+    let title:String
+    var color:Color = .sea
+    var body:some View {
+        HStack(spacing:5) {
+            Circle().fill(color).frame(width:6,height:6)
+            Text(verbatim:title).font(.system(size:12,weight:.medium))
+        }.foregroundStyle(color).padding(.horizontal,9).padding(.vertical,4)
+        .background(color.opacity(0.10),in:Capsule()).fixedSize()
+    }
+}
+extension View {
+    func panel(_ padding:CGFloat=16) -> some View {
+        self.padding(padding).frame(maxWidth:.infinity,alignment:.leading)
+            .background(Color.pane,in:RoundedRectangle(cornerRadius:13))
+            .overlay(RoundedRectangle(cornerRadius:13).strokeBorder(Color.thinLine))
+    }
+}
+struct Header:View {
+    let name:String, hint:String
+    var body:some View {
+        VStack(alignment:.leading,spacing:4){
+            Text(verbatim:name).font(.system(size:23,weight:.semibold))
+            Text(verbatim:hint).font(.callout).foregroundStyle(.secondary)
+        }.frame(maxWidth:.infinity,alignment:.leading)
+    }
+}
+struct ShellView: View {
+    @ObservedObject var model: Model
+    @State private var stop=false
+    var s:Snapshot {model.snapshot}
+    var body:some View {
+        HStack(spacing:0){
+            VStack(alignment:.leading,spacing:6) {
+                HStack(spacing:9){
+                    Mark()
+                    Text("Agent Mail").font(.system(size:17,weight:.bold))
+                }.padding(.top,19).padding(.bottom,26).padding(.leading,8)
+                ForEach(Page.allCases,id:\.self){ p in
+                    Button {
+                        model.page=p
+                    } label:{
+                        HStack(spacing:11){
+                            Image(systemName:p.icon).frame(width:18)
+                            Text(p.rawValue)
+                            Spacer()
+                            if p == .approvals && s.waiting>0 {
+                                Text(String(s.waiting)).font(.caption.bold()).foregroundStyle(.white)
+                                    .padding(.horizontal,7).padding(.vertical,2).background(Color.amber,in:Capsule())
+                            }
+                        }.font(.system(size:14,weight:model.page == p ? .semibold:.regular))
+                            .foregroundStyle(model.page == p ? Color.sea:Color.primary)
+                            .padding(.horizontal,11).frame(height:37)
+                            .background(model.page == p ? Color.sea.opacity(0.12):.clear,in:RoundedRectangle(cornerRadius:9))
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                }
+                Spacer()
+                VStack(alignment:.leading,spacing:12){
+                    HStack {Text("Mac Host").font(.headline); Spacer()
+                        Circle().fill(!model.health.isEmpty ? Color.amber : (s.online ? Color.sea:.secondary)).frame(width:8,height:8)
+                    }
+                    Text(!model.health.isEmpty ? "无法连接" : s.online ? (s.active.isEmpty ? "服务运行中 · 空闲":"服务运行中 · 忙碌") : "服务已停止")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Button {
+                        if s.online {stop=true} else {model.invoke(["action":"start"])}
+                    } label: {
+                        Label(s.online ? "Stop":"Start",systemImage:s.online ? "stop.fill":"play.fill").frame(maxWidth:.infinity)
+                    }.disabled(model.busy || (s.online && !s.active.isEmpty) || !model.health.isEmpty || model.updated==nil)
+                        .controlSize(.large).help("只允许在空闲时停止后台")
+                    Text("Host  \(s.version)").font(.caption).foregroundStyle(.secondary)
+                }.padding(.horizontal,9).padding(.bottom,18)
+            }.padding(.horizontal,12).frame(width:181).background(.thinMaterial)
+            Divider()
+            VStack(spacing:0){
+                if !model.health.isEmpty {
+                    Label(model.health,systemImage:"exclamationmark.triangle").frame(maxWidth:.infinity).padding(10).background(Color.amber.opacity(0.13))
+                }
+                switch model.page {
+                case .jobs: JobBrowser(model:model)
+                case .approvals: ReviewList(model:model)
+                case .grants: GrantList(model:model)
+                case .settings: Preferences(model:model)
+                }
+            }.frame(maxWidth:.infinity,maxHeight:.infinity)
+        }.frame(minWidth:980,minHeight:590).background(Color(nsColor:.windowBackgroundColor))
+        .alert("暂停收件服务？",isPresented:$stop){
+            Button("Cancel",role:.cancel){}
+            Button("Stop",role:.destructive){model.invoke(["action":"stop"])}
+        } message:{Text("这不会关闭窗口。新委托会在后台重新启动后接收。")}
+        .alert("Agent Mail",isPresented:Binding(get:{!model.problem.isEmpty},set:{if !$0 {model.problem=""}})) {
+            Button("OK"){model.problem=""}
+        } message: {Text(verbatim:model.problem)}
+    }
+}
+struct JobBrowser: View {
+    @ObservedObject var model:Model
+    var jobs:[Job] {
+        let q=model.search.trimmingCharacters(in:.whitespacesAndNewlines)
+        return model.snapshot.jobs.filter{q.isEmpty || [$0.target,$0.name,$0.goal,$0.id,$0.caption,$0.revision].joined(separator:" ").localizedCaseInsensitiveContains(q)}
+    }
+    var body:some View {
+        HStack(spacing:0){
+            VStack(spacing:0){
+                HStack {
+                    Text("任务").font(.title2.bold())
+                    Text(String(jobs.count)).font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    Button {model.refresh(forceDetail:true)} label:{Image(systemName:"arrow.clockwise")}.buttonStyle(.plain).help("刷新")
+                }.padding(.horizontal,17).padding(.top,20)
+                TextField("搜索项目、委托或 ID",text:$model.search).textFieldStyle(.roundedBorder)
+                    .padding(14)
+                Divider()
+                ScrollView {
+                    LazyVStack(spacing:5){
+                        ForEach(jobs){ j in
+                            Button {model.select(j.id)} label:{
+                                VStack(alignment:.leading,spacing:8) {
+                                    HStack{
+                                        Text(verbatim:j.name).font(.headline).lineLimit(1)
+                                        Spacer(minLength:4)
+                                        Text(verbatim:j.caption).font(.caption.bold()).foregroundStyle(j.color)
+                                    }
+                                    Text(verbatim:j.goal).font(.callout).lineLimit(2).multilineTextAlignment(.leading)
+                                        .frame(maxWidth:.infinity,alignment:.leading)
+                                    HStack{
+                                        Text(String(j.id.prefix(8))).monospaced()
+                                        Spacer()
+                                        Text(clockText(j.started)).lineLimit(1)
+                                    }.font(.caption).foregroundStyle(.secondary)
+                                }.padding(11).background(j.id==model.selected ? Color.sea.opacity(0.115):Color.clear,in:RoundedRectangle(cornerRadius:10))
+                                    .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(j.id==model.selected ? Color.sea.opacity(0.4) : .clear))
+                                    .contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }
+                    }.padding(8)
+                }
+            }.frame(width:280).background(Color.pane.opacity(0.58))
+            Divider()
+            if let job=jobs.first(where:{$0.id==model.selected}){
+                JobView(model:model,j:job).id(job.id)
+            } else {
+                Blank(icon:"tray",title:jobs.isEmpty ? "没有匹配的委托" : "选择一笔任务",hint:"这里会显示执行步骤、退出码和回收记录。")
+            }
+        }
+    }
+}
+struct Blank:View {
+    let icon:String,title:String,hint:String
+    var body:some View {
+        VStack(spacing:13) {
+            Image(systemName:icon).font(.system(size:36,weight:.light)).foregroundStyle(Color.sea)
+            Text(verbatim:title).font(.title2.weight(.medium))
+            Text(verbatim:hint).foregroundStyle(.secondary).multilineTextAlignment(.center)
+        }.padding(30).frame(maxWidth:.infinity,maxHeight:.infinity)
+    }
+}
+struct JobView:View {
+    @ObservedObject var model:Model
+    let j:Job
+    @State private var tab=0
+    @State private var expanded=false
+    @State private var copied=false
+    @State private var cancelling=false
+    var detail:Detail? { model.detail?.id==j.id ? model.detail : nil }
+    var body:some View {
+        VStack(alignment:.leading,spacing:15) {
+            HStack(alignment:.center) {
+                Header(name:j.name,hint:j.target+"  ·  "+clockText(j.started,full:true))
+                Badge(title:j.caption,color:j.color)
+            }
+            HStack {
+                Text(j.id).font(.caption.monospaced()).textSelection(.enabled).foregroundStyle(.secondary)
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(j.id,forType:.string);copied=true
+                } label:{Image(systemName:copied ? "checkmark":"doc.on.doc")}.buttonStyle(.plain).help("复制任务 ID")
+                Spacer()
+                if j.live || j.paused || ["CELL_INPUT_REQUIRED","CELL_CHECK_REQUIRED"].contains(j.code) {
+                    Button("取消任务",role:.destructive){cancelling=true}
+                        .disabled(model.busy || !model.health.isEmpty)
+                        .alert("取消当前委托？",isPresented:$cancelling){
+                            Button("返回",role:.cancel){}
+                            Button("请求取消",role:.destructive){
+                                model.invoke(["action":"cancel","id":j.id,"seq":j.seq,"confirm":true])
+                            }
+                        } message:{Text("这不会撤回已执行的操作。若云端资源已创建，请核对回收记录。")}
+                }
+                if j.paused || model.snapshot.pending.contains(where:{$0.job==j.id}) {
+                    Button("查看请求"){model.page = .approvals}.buttonStyle(.borderedProminent)
+                }
+            }
+            Picker("",selection:$tab){
+                Text("概览").tag(0)
+                Text("命令 \(j.steps)").tag(1)
+                Text("时间线").tag(2)
+            }.pickerStyle(.segmented).labelsHidden()
+            ScrollView {
+                VStack(alignment:.leading,spacing:13){
+                    if tab==0 {
+                        overview
+                    } else if let d=detail {
+                        if tab==1 {
+                            if d.steps.isEmpty { Text("完整报告随回执生成。当前已记录 \(j.steps) 步。").foregroundStyle(.secondary) }
+                            ForEach(d.steps.indices,id:\.self){ i in
+                                StepView(step:d.steps[i], index:i+1)
+                            }
+                        } else {
+                            ForEach(d.events.indices,id:\.self){ i in
+                                HStack(alignment:.firstTextBaseline,spacing:11){
+                                    Text(clockText(d.events[i].stamp,full:true)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                    Circle().fill(Color.sea).frame(width:6,height:6)
+                                    Text(verbatim:d.events[i].title).font(.callout).textSelection(.enabled).help(d.events[i].code)
+                                }.padding(.vertical,2)
+                            }
+                        }
+                    } else { ProgressView() }
+                }.frame(maxWidth:.infinity,alignment:.leading).padding(.trailing,8)
+            }
+        }.padding([.top,.leading],22).padding(.trailing,17).padding(.bottom,12).frame(maxWidth:.infinity,alignment:.leading)
+    }
+    @ViewBuilder var overview:some View {
+        VStack(alignment:.leading,spacing:10) {
+            Label("DSH 委托",systemImage:"tray.and.arrow.down").font(.headline)
+            Text(verbatim:j.goal).textSelection(.enabled).lineSpacing(3).lineLimit(expanded ? nil : 4)
+            if expanded {ForEach(detail?.context ?? [],id:\.self){Text(verbatim:$0).textSelection(.enabled)}}
+            if j.goal.count>90 || detail?.context.isEmpty==false {
+                Button(expanded ? "收起":"展开全文"){expanded.toggle()}.buttonStyle(.link)
+            }
+        }.panel()
+        VStack(alignment:.leading,spacing:11) {
+            HStack {
+                Label("Host 执行",systemImage:"terminal").font(.headline)
+                Spacer()
+                if j.steps>0 {Text("\(j.steps) 步 · \(j.errors) 次非零退出").foregroundStyle(j.errors>0 ? Color.amber:.secondary).font(.callout)}
+            }
+            if !j.revision.isEmpty { Text("Git   "+String(j.revision.prefix(12))).font(.callout.monospaced()).textSelection(.enabled) }
+            if !j.summary.isEmpty {Text(verbatim:j.summary).textSelection(.enabled).lineSpacing(3)}
+            Text(verbatim:j.code).font(.caption.monospaced()).foregroundStyle(.secondary)
+            if let dep=detail?.deployment, !dep.isEmpty {
+                Divider()
+                Label("HTTPS 与回收记录",systemImage:"network").font(.headline)
+                let remote=dep.contains("remote = true")
+                HStack{
+                    Badge(title:remote ? "云端预览":"本机测试")
+                    if dep.contains("tls_verified = true"){Badge(title:"TLS 验证通过")}
+                    if let line=dep.first(where:{$0.hasPrefix("status = ")}) {Badge(title:"HTTP "+String(line.dropFirst(9)))}
+                }
+                if dep.contains("ports_closed = true") {Label("临时端口已关闭",systemImage:"checkmark.circle")}
+                if remote {
+                    Text("撤回状态仅反映访问该 HTTPS 入口的结果。数据库等其他资源请核对工具的回收证据。")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                DisclosureGroup("查看原始观测"){Text(dep.joined(separator:"\n")).font(.callout.monospaced()).textSelection(.enabled)}
+            }
+        }.panel()
+        if j.report {
+            Label("交付记录只说明 Host 做过什么。业务验收结论由原 DSH 会话给出。",systemImage:"info.circle")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+        }
+    }
+}
+struct StepView:View {
+    let step:Step, index:Int
+    var body:some View {
+        DisclosureGroup {
+            VStack(alignment:.leading,spacing:10){
+                Text(verbatim:step.program.isEmpty ? "命令正文未公开":step.program)
+                Divider()
+                Text(verbatim:step.output.isEmpty ? "无公开输出":step.output)
+                Text("SHA-256 · "+step.digest).foregroundStyle(.secondary)
+            }.font(.caption.monospaced()).textSelection(.enabled).padding(.top,8)
+        } label:{
+            HStack {
+                Text("\(index). "+step.action).font(.headline)
+                Spacer()
+                Badge(title:"exit \(step.exit)",color:step.exit==0 ? .sea:.amber)
+            }
+        }.panel(13)
+    }
+}
+struct Preferences:View {
+    @ObservedObject var model:Model
+    @AppStorage("defaultVault") private var vault=""
+    @State private var reference=""
+    @State private var expected=""
+    @State private var verified=false
+    @State private var confirm=false
+    @State private var login=SMAppService.mainApp.status
+    var body:some View {
+        ScrollView{
+        VStack(alignment:.leading,spacing:20){
+            Header(name:"设置",hint:"菜单栏与命令行使用同一个 Mac 后台。")
+            if (model.snapshot.cleanup ?? 0)>0 {
+                HStack{
+                    Text("待删除的钥匙串条目 · \(model.snapshot.cleanup ?? 0)")
+                    Spacer()
+                    Button("重试清理"){model.invoke(["action":"cleanup_keys"])}.disabled(model.busy)
+                }.panel()
+            }
+            HStack {
+                Label("任务与审批通知",systemImage:"bell")
+                Spacer()
+                if model.notifications {Badge(title:"系统已允许")}
+                else {Button("开启通知"){model.enableAlerts()}}
+            }.panel()
+            HStack{
+                Label("登录 Mac 时打开菜单栏 App",systemImage:"power")
+                Spacer()
+                if login == .requiresApproval {
+                    Button("查看登录项"){SMAppService.openSystemSettingsLoginItems()}
+                } else {
+                    Toggle("",isOn:Binding(get:{login == .enabled},set:{ enabled in
+                        do {
+                            if enabled {try SMAppService.mainApp.register()}
+                            else {try SMAppService.mainApp.unregister()}
+                        } catch {model.problem="系统未更改登录项。可从固定目录直接打开 App。"}
+                        login=SMAppService.mainApp.status
+                    })).labelsHidden().toggleStyle(.switch).tint(.sea)
+                }
+            }.panel()
+            VStack(alignment:.leading,spacing:12){
+                Label("1Password",systemImage:"key.horizontal").font(.headline)
+                TextField("默认保险库，用于添加 CLI 时预填引用",text:$vault).onChange(of:vault){_,_ in
+                    reference=vault.isEmpty ? "":"op://"+vault+"/"
+                }
+                Text("只有你点击验证或批准了工具使用时才会读取指定字段。不会列举保险库。").font(.callout).foregroundStyle(.secondary)
+                TextField("op://保险库/项目/字段",text:$reference).onChange(of:reference){_,_ in verified=false}
+                HStack{
+                    SecureField("可选，输入非敏感测试文字做比对",text:$expected).onChange(of:expected){_,_ in verified=false}
+                    Button("验证指定字段…"){confirm=true}.disabled(model.busy || !reference.hasPrefix("op://") || reference.hasSuffix("/"))
+                }
+                if verified {Label("字段验证通过，未显示或保存内容。",systemImage:"checkmark.circle.fill").foregroundStyle(Color.sea)}
+            }.textFieldStyle(.roundedBorder).panel()
+            VStack(alignment:.leading,spacing:9) {
+                Text("运行环境").font(.headline)
+                Text("Agent Mail  "+(Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "—")+"  ·  Host  "+model.snapshot.version)
+                Text(Bridge.root.path).textSelection(.enabled).font(.callout.monospaced())
+                Text("关闭窗口后仍可从菜单栏打开。退出 App 不会停止收件服务。")
+                if !model.snapshot.integrated {Text("当前 Host 支持查看历史记录，暂未接入交互审批。").foregroundStyle(Color.amber)}
+            }.panel()
+            Button("Quit Agent Mail"){NSApp.terminate(nil)}
+        }.padding(26)
+        }.onAppear{if !vault.isEmpty && reference.isEmpty {reference="op://"+vault+"/"}}
+        .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)){_ in
+            login=SMAppService.mainApp.status
+        }
+        .alert("允许通过 op 读取下列字段一次？",isPresented:$confirm){
+            Button("取消",role:.cancel){}
+            Button("读取并验证"){
+                var args:[String:Any]=["action":"check_op","confirm":true,"reference":reference]
+                if !expected.isEmpty {args["expected"]=expected}
+                let ref=reference
+                verified=false;expected=""
+                model.invoke(args){if ref==reference {verified=true}}
+            }
+        } message:{Text(verbatim:reference)}
+    }
+}

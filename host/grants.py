@@ -34,6 +34,10 @@ def validate(config, route):
         require(plans.match(HEX, config.get("image")))
     if config["runtime"] == "host-cli":
         require(config.get("input") == "git" and config.get("report") is True)
+        if "desktop" in config:
+            import consent
+            fields.add("desktop")
+            consent.check_options(config["desktop"])
         if "preview_domain" in config:
             fields.add("preview_domain")
             domain = config["preview_domain"]
@@ -178,9 +182,22 @@ def revoke(root, target, key):
         path = root / "private/grants" / (target+".json")
         plans.private(path.parent, True)
         plans.private(path)
-        require(plans.digest(decode(read_file(path, 8192))) == key)
+        row=decode(read_file(path,8192))
+        require(plans.digest(row)==key)
+        entries=[b["reference"] for b in row.get("config",{}).get("desktop",{}).get("bindings",[])
+                 if b["source"]=="keychain"]
+        if entries:
+            import consent
+            for entry in entries:
+                consent.queue_delete(root,entry)
         path.unlink()
         plans.sync(path.parent)
+        if entries:
+            try:
+                consent.cleanup_keys(root,{"targets":{}})
+            except (OSError,ValueError):
+                # The grant is already revoked. Keep the durable cleanup queue for the App.
+                pass
 
 
 def snapshot(directory, *, output=False):
