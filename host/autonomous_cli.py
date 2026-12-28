@@ -141,7 +141,7 @@ def _arguments(binary, work, schema, deliver):
     return args
 
 
-def _read(events, nonce, marker, started, audit=None):
+def _read(events, nonce, marker, started, audit=None, record=None):
     phase = "startup"
     active = {}
     seen = set()
@@ -196,6 +196,8 @@ def _read(events, nonce, marker, started, audit=None):
                 verified = (standalone and item["status"] == "completed" and code == 0
                             and "&&" in command and marker in command.rsplit("&&", 1)[1]
                             and stdout.splitlines()[-1:] == [marker])
+                if record:
+                    record("verify" if verified else "run",command,code,stdout,verified)
                 if audit:
                     audit("verify" if verified else "run", hashlib.sha256(command.encode()).hexdigest(),
                           code, hashlib.sha256(stdout.encode()).hexdigest(), verified)

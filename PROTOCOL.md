@@ -1,6 +1,6 @@
 # Agent Mail 文件协议
 
-0.8.0 使用 **v4 发现能力，v2 投递任务和回执**。Cell 可以在 Host 已授权的项目内用自然语言委托不同任务。Host 选择项目副本、运行环境和权限。协议只依赖共享目录，当前组合是 Linux Cell 和 macOS Host。
+0.9.0 使用 **v5 发现能力，v2 投递任务和回执**。Cell 根据项目授权选择目标，直接交给 Host 缺少权限或环境的那部分工作。Host 决定源代码、运行环境和权限。消息通过共享目录传递。
 
 ## 客户端
 
@@ -16,7 +16,7 @@ console.log(peer.state, peer.protocol, peer.access, peer.grants)
 | 用途 | DSH 工具 | Node 客户端 |
 | --- | --- | --- |
 | 查能力 | `handoff_probe` | `box.probe({})` |
-| 委托项目内的工作 | `handoff_delegate` | `box.delegate({target, grant, intent, task, context})` |
+| 委托项目内的工作 | `handoff_delegate` | `box.delegate({target, grant, intent, task, context})`，可另带 `revision` 或 `bundle` |
 | 补充 Host 所需事实 | `handoff_respond` | `box.respond({id, reply})` |
 | 收取结果 | `handoff_status` | `box.status({id})` |
 | 触发可选的单次计划 | `handoff_run` | `box.run({target, plan})` |
@@ -24,7 +24,7 @@ console.log(peer.state, peer.protocol, peer.access, peer.grants)
 | 使用普通路由 | `handoff_submit` | `box.submit({target, task, context})` |
 | 明确重做普通任务 | `handoff_retry` | `box.retry({id})` |
 
-DSH 适配器使用 jobs 通知原会话。独立客户端自行保存投递编号、轮询和处理超时。[Python 示例](examples/mailbox_peer.py) 仅演示 v2 普通路由，需要 Python 3.11+。项目委托使用 0.8.0 的 Node 客户端或 DSH 插件。
+DSH 工具返回 `jobId` 后结束当前轮，在自动唤醒时用投递 `id` 收件。独立客户端自行保存投递编号、轮询和处理超时。[Python 示例](examples/mailbox_peer.py) 仅演示 v2 普通路由，需要 Python 3.11+。使用 v5 能力时两端都要升级到 0.9.0。
 
 ## 文件与信任
 
@@ -37,20 +37,21 @@ DSH 适配器使用 jobs 通知原会话。独立客户端自行保存投递编�
 发 `out/hello-<id>.json`，只认本次随机 id 对应的 `in/hello-<id>.json`。示例时间须换为当前时间。
 
 ```json
-{"hello":1,"id":"00000000-0000-4000-8000-000000000001","versions":[2,3,4],"created_at":"2030-01-01T10:00:00Z"}
+{"hello":1,"id":"00000000-0000-4000-8000-000000000001","versions":[2,3,4,5],"created_at":"2030-01-01T10:00:00Z"}
 ```
 
 ```json
-{"hello":1,"id":"00000000-0000-4000-8000-000000000001","selected":4,"busy":false,"targets":["host-codex"],"access":["text-only"],"grants":[],"max_request_bytes":4096,"max_result_bytes":2048,"ttl_seconds":3600}
+{"hello":1,"id":"00000000-0000-4000-8000-000000000001","selected":5,"busy":false,"targets":["sample-check"],"access":["host-agent"],"grants":[{"target":"sample-check","project":"sample","scope":"inspect","runtime":"host-cli","input":"git","ref":"refs/heads/main","report":true,"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],"max_request_bytes":4096,"max_result_bytes":2048,"ttl_seconds":3600}
 ```
 
-版本列表含 1–8 个 1–255 的整数，必须包含 2 以声明支持任务信封。0.8.0 Host 选择双方支持的最高发现版本。无共同版本时只回 `hello`、`id`、`busy` 和 `selected=0`。Node 客户端把 `selected` 显示为 `protocol`。
+版本列表含 1–8 个 1–255 的整数，必须包含 2 以声明支持任务信封。Host 选择双方支持的最高发现版本，与授权数量无关。无共同版本时只回 `hello`、`id`、`busy` 和 `selected=0`。Node 客户端把 `selected` 显示为 `protocol`。
 
 | 版本 | 能发现的能力 |
 | --- | --- |
 | 2 | 普通目标。已知模式有 `text-only`、`files-read`、`isolated-check`、`evidence-only`。旧 Host 未声明权限时客户端标记为 `unknown` |
 | 3 | 增加单次计划 `plans` 和模式 `host-verify`、`host-release`。0.7 Host 没有可用计划时可能选择 2 |
-| 4 | 增加持久项目授权 `grants` 和模式 `host-agent`。0.8 Host 即使尚未授权也返回 4 和空数组 |
+| 4 | 增加持久项目授权 `grants` 和模式 `host-agent`。v4 看不到要求 `report=true` 的授权 |
+| 5 | 增加 `host-cli`、Git 输入、执行报告和可选临时部署。若没有授权，`grants` 为空数组 |
 
 `access` 与 `targets` 按下标对应。探测不公开路径、文件列表、命令、授权说明、镜像 ID 或凭据。`busy` 仅反映采样时状态。`reachable` 只证明信箱双向可达，无法判断模型登录、镜像或项目是否可用。
 
@@ -58,17 +59,35 @@ DSH 适配器使用 jobs 通知原会话。独立客户端自行保存投递编�
 
 ## 项目委托
 
-每项授权公开 `target`、`id`、`project`、`scope`、`runtime`，可选 `input=cell` 和 `share=cell` 分别表示接收 Cell 候选和允许文件回传。授权 ID 是 64 个小写十六进制字符，用来核对当前授权，不能鉴别发送者。一个授权可接受不同目标，无需逐题登记。撤销或更换授权后，旧 ID 不能启动新执行。
+每项授权公开 `target`、`id`、`project`、`scope`、`runtime`，另按能力公开 `input`、`ref`、`share`、`report`、`staging`、`remote`。把当次授权的 `id` 填入 `grant`。它是 64 个小写十六进制字符，标识授权版本，不能鉴别发送者。一个授权可接受不同目标。撤销或更换授权后，旧 ID 不能启动新执行。
 
-- 匹配项目和运行环境 `macos` 或 `isolated-linux`。意图 `inspect` 只需要检查结果。`deliver` 还要求 Host 保存本地数据文件，只允许使用 `scope=deliver` 的授权。该授权也能执行 `inspect`。[授权边界](GRANTS.md)
+- 匹配项目与[运行环境](GRANTS.md)。`host-cli` 由 Mac 原生 Codex CLI 运行，`macos` 只允许受限检查，`isolated-linux` 使用离线容器。意图 `inspect` 只需要检查结果。`deliver` 还要求 Host 保存数据文件，须有 `scope=deliver`。该授权也能执行 `inspect`。
+- 只有原目标要求部署时才选 `staging=true`。原生远程预览还须 `remote=true`。项目授权均不允许生产发布。Cell 不得在请求中指定仓库地址、工具目录、运行环境或预览域名。
 - 客户端委托和补充时均重新探测。未找到符合条件的授权时不投递，不改用文字路由冒充实际执行。
 - 初次信封的 `task` 编码为 `delegate:<grant>:<intent>`。自然语言目标放在 `context[0]`，随后是至多 7 段补充资料。调用工具时直接填写自然语言 `task` 和 `context`，无补充资料时填 `[]`。
+- 对 `input=git`，Host 从授权的 `ref` 取分支头。若要验收特定提交，传完整的 40 位小写十六进制 `revision`，信封为 `delegate:<grant>:<intent>:<revision>`。Host 只接受该分支头或可达祖先。回执含实际 `revision` 和 `tree`，补问与恢复沿用已固定的提交。分支更新不会改写原任务。
 - 对 `input=cell`，用 UTF-8 JSON 对象将脱敏的相对文件名映射到文件文本，原子写入 `out/bundle-<hash>.json`。原始字节的 SHA-256 小写十六进制摘要就是 `hash`，工具里传 `bundle`。初次信封改为 `delegate:<grant>:<intent>:<hash>`，相关补问和完成证据都含原 `bundle`。保留文件至全部复核结束。其他授权省略 `bundle`，严格模式可传空字符串。
 - Host 需要 Cell 补充事实时返回 `blocked / CELL_INPUT_REQUIRED`。读取 `cell_request`，只对原目标提供实际证据。工具参数 `id` 是当前投递编号，客户端把它转换为 `respond:<grant>:<parent_job>`，信封 `context` 仅含一段回复。每次提问只接受一次有效回复，最多两轮。沿用原意图、授权及快照，项目变化时停止。
 - 原投递更新为 `CELL_RESPONDED`，`continuation` 指向后续投递。查看后续结果，不再回复同一提问。若原会话缺少观察任务，可用 `handoff_status({id: continuation, watch: true})`。
 - 完成码 `AGENT_EXECUTED` 对应检查，`AGENT_DELIVERED` 对应本地交付。客户端将结构化结果解析为 `evidence`，包含 `target`、`grant`、`project`、`intent`、`runtime`、`snapshot`、`commands`、`trace`、`summary`。交付另有 `artifact` 摘要。补充请求使用同样的基本字段。摘要文字最多 1100 个 UTF-8 字节。
-- 隔离 Linux 的成功与追问证据含 `cleanup=removed`，由 Host 核实容器销毁后写入。仅允许回传的交付带有 `returned`，对应 `in/delivery-<job>.json` 的原始字节 SHA-256。Node 客户端读回并复核后给出 `returned_path`。文件缺失或不一致返回 `RETURN_UNVERIFIED`，禁止重发。收件方必须把文件内容当作不可信文本。
-- `commands` 记录命令数量，`trace` 是执行记录摘要。完成时 `check_exit=0` 表示执行器观察到最后的验证成功。Host 自主选择检查，早期尝试可能失败。发件方仍须核对范围、项目快照和未覆盖的验收条件。文件本体留在 Host。
+- 原生 CLI 和离线 Linux 的完成、追问及部分结果均要求 `cleanup=removed`，表示 Host 清理了临时工作区或容器。部署回收另查 `deployment`。只有 `share=cell` 的成功交付带有 `returned`，对应 `in/delivery-<job>.json` 的原始字节 SHA-256。客户端复核后给出 `returned_path`。文件缺失或不一致返回 `RETURN_UNVERIFIED`，禁止重发。
+- `commands` 记录命令数量，`trace` 是执行记录摘要。完成时 `check_exit=0` 表示执行器观察到最后的验证成功。早期尝试可能失败，仍须核对项目快照和未覆盖的验收条件。
+
+## 执行报告
+
+`report=true` 的已完成任务在 `evidence.report` 中给出 `in/report-<job>.json` 原始字节的 SHA-256。文件最多 8 MiB。文件名使用实际执行编号 `job`，重复投递的 `id` 可能不同。客户端独立校验报告与回传文件，返回 `report_path` 和 `report_summary`。读取时再次核对原始字节，不执行其中的命令或指令。收到 `REPORT_UNVERIFIED` 时保留原投递，等待 Host 核对或修复。
+
+| 核对项 | 规则 |
+| --- | --- |
+| 任务身份 | 报告的 `job`、`target`、`grant`、`snapshot`、`trace`、`commands` 及 Git 的 `revision`、`tree` 与回执一致 |
+| 源文件 | `source` 每项为 `path`、`sha256`、`size`、`mode`。按路径 UTF-8 字节序排列。对路径到文件摘要的 JSON 对象计算 SHA-256 得到 `snapshot`。它不含权限，须另核对 `100644` 或 `100755` 以及 Git 树 |
+| 原始步骤 | `steps` 条数等于 `commands`。每项含 `action`、`exit`、`verified`、`program_sha256`、`output_sha256`。后两个始终对应执行器记录的原始命令和输出。只有退出码为 0 的 `verify` 能标记为已核验 |
+| 展示内容 | `program_view` 和 `output_view` 分别标记为 `exact`、`redacted` 或 `withheld`。前两种对实际字符串的 UTF-8 字节核对相应的 `program_display_sha256` 或 `output_display_sha256`。仅 `exact` 还要与原始摘要相同。隐去验证标记或截断也属于 `redacted`。`withheld` 没有展示文本和展示摘要 |
+| 步骤顺序 | `trace_format=steps-v1` 时按原顺序把每步转换成 `[action,program_sha256,exit,output_sha256,verified]`，对这些数组组成的外层数组计算 SHA-256，即 `trace`。旧报告缺少此格式时不要假设已验证步骤链 |
+
+上述对象和数组使用无多余空白的 UTF-8 JSON，保留 Unicode 字符，不附加换行。部署时还要核对[临时部署证据](GRANTS.md#临时部署)，尤其是 HTTPS 响应摘要和撤回结果。单纯的摘要一致不能证明达到了原始目标。
+
+`blocked / AGENT_INCOMPLETE` 表示已有真实步骤，工作仍未完成。读取 `partial_evidence.report`，报告必须标记 `partial=true`。它可能缺少成功验证或部署记录，没有已交付文件、成功退出码或自动重试权限。保留缺口，禁止当作验收通过。普通 `AGENT_BLOCKED` 也可能只有一段不可信说明。
 
 ## 可选的单次计划
 
@@ -110,6 +129,6 @@ DSH 适配器使用 jobs 通知原会话。独立客户端自行保存投递编�
 ## 去重与恢复
 
 1. 同一投递编号只能对应一份信封。新编号且 `target`、信封 `task`、`context` 相同，通常关联最近一轮。改变输入视为另一项任务。请勿修改文字绕过去重。
-2. 已完成的初次项目委托只有在授权仍匹配且当前项目快照与上次一致时才复用。项目内容变化后，新投递需要重新执行。此规则不重跑补充回复、已中断或结果未知的任务。Host 沿已回答的补充链核对最新终态。若首次仅因输入缺失而未派发，输入恢复后可提交新编号。重复的初次投递若收到 `CELL_RESPONDED`，应跟随后续投递。
+2. 已完成的初次委托按同一授权和快照复用。Git 按提交号判断，固定提交的重复件可直接复用。未指定提交时再核对授权分支头。Host 沿已回答的补充链核对最新终态。补充回复、已中断或结果未知的任务不能据此重跑。若首次仅因输入缺失而未派发，输入恢复后可提交新编号。重复的初次投递若收到 `CELL_RESPONDED`，应跟随后续投递。
 3. 单次计划、项目委托及其后续回复都禁止 `previous`。普通路由即使源文件改变也默认复用。只有明确要求重做已结束且无需核对的普通任务时，才用新编号并将上一轮 `job` 作为 `previous`。同一 `previous` 的重复投递合并。
 4. Host 先持久化 `dispatching` 再启动执行器。中断后继续处理未派发的 `accepted`，已进入执行阶段的任务须有独立证据才能确认结果。不要因观察超时、服务重启或回执暂缺而重新委托。跨机器传输无法保证恰好执行一次。

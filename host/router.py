@@ -243,7 +243,7 @@ class Router:
             for key in ("mode","check_exit"):
                 if row[key] is not None:
                     receipt[key] = row[key]
-            if row["code"] == "AGENT_DELIVERED" and row["mode"] == "host-agent":
+            if row["code"] in ("AGENT_DELIVERED","AGENT_EXECUTED","AGENT_INCOMPLETE") and row["mode"] == "host-agent":
                 delegation.restore(self.root, row["id"], row["result"], write)
             name = row["delivery"] + ".json"
             self.snapshots.add(name)

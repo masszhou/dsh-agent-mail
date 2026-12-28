@@ -19,8 +19,8 @@ from mail import DEFAULT, route_for
 import plans
 from router import UUID
 
-BACKUP = "before-0.8.0"
-MODULES = ("autonomous_cli", "delegation", "grants", "lab", "check", "diagnostics", "discovery", "forum", "history", "isolated",
+BACKUP = "before-0.9.0"
+MODULES = ("native","preview","evidence","git_source","staging","autonomous_cli", "delegation", "grants", "lab", "check", "diagnostics", "discovery", "forum", "history", "isolated",
            "gate", "mail", "operator_cli", "plans", "policy", "promotion", "workflow", "router", "scanner", "service")
 
 

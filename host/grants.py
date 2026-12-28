@@ -15,7 +15,7 @@ from policy import TARGET, SENSITIVE, read_approved, valid_text
 MODE = "host-agent"
 LIMIT = 16
 SCOPES = ("inspect", "deliver")
-RUNTIMES = ("macos", "isolated-linux")
+RUNTIMES = ("macos", "isolated-linux", "host-cli")
 SECRET_NAME = re.compile(r"(?i)(?:credential|secret|password|\.pem$|\.key$|\.p12$|\.env(?:\.|$)|^id_rsa|^auth\.json$)")
 SAFE_OUTPUT = {".md", ".txt", ".json", ".csv", ".tsv", ".log", ".diff", ".patch"}
 HEX = plans.HEX
@@ -32,10 +32,48 @@ def validate(config, route):
     if config["runtime"] == "isolated-linux":
         fields.add("image")
         require(plans.match(HEX, config.get("image")))
+    if config["runtime"] == "host-cli":
+        require(config.get("input") == "git" and config.get("report") is True)
+        if "preview_domain" in config:
+            fields.add("preview_domain")
+            domain = config["preview_domain"]
+            require(config.get("staging") is True and isinstance(domain,str) and len(domain)<=220
+                    and "." in domain and not domain.rsplit(".",1)[-1].isdigit()
+                    and all(plans.match(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",part)
+                            for part in domain.split(".")))
+            if "preview_driver" in config:
+                fields.add("preview_driver")
+                path = config["preview_driver"]
+                require(isinstance(path,str) and Path(path).is_absolute() and ".." not in Path(path).parts
+                        and len(Path(path).parts)>=4 and ":" not in path and valid_text(path)
+                        and path.isprintable() and path.endswith(".py") and isinstance(config.get("repository"),str)
+                        and config["repository"].startswith("https://github.com/"))
+        if "tools" in config:
+            fields.add("tools")
+            require(isinstance(config["tools"],list) and 1 <= len(config["tools"]) <= 12)
+            for path in config["tools"]:
+                require(isinstance(path,str) and Path(path).is_absolute() and ".." not in Path(path).parts
+                        and len(Path(path).parts)>=4 and ":" not in path and valid_text(path) and path.isprintable())
     if "share" in config:
         fields.add("share")
         require(config["share"] == "cell" and config.get("scope") == "deliver")
-    if "input" in config:
+    if "report" in config:
+        fields.add("report")
+        require(config["report"] is True and config["runtime"] in ("isolated-linux","host-cli"))
+    if "staging" in config:
+        fields.add("staging")
+        require(config["staging"] is True and config.get("report") is True)
+        if "connection" in config:
+            fields.add("connection")
+            require(config["runtime"]=="isolated-linux" and plans.match(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}",config["connection"]))
+    if config.get("input") == "git":
+        import git_source
+        fields.update(("input","repository","ref"))
+        if "tracking" in config:
+            fields.add("tracking")
+        require(config.get("report") is True)
+        git_source.validate(config)
+    elif "input" in config:
         fields.add("input")
         require(config["input"] == "cell")
     require(set(config) == fields)
@@ -47,7 +85,11 @@ def validate(config, route):
 
 def public(record):
     c = record["config"]
-    return dict(id=plans.digest(record), **{k:c[k] for k in ("target", "project", "scope", "runtime", "input", "share") if k in c})
+    result = dict(id=plans.digest(record), **{k:c[k] for k in
+        ("target","project","scope","runtime","input","share","ref","report","staging") if k in c})
+    if "preview_domain" in c:
+        result["remote"] = True
+    return result
 
 
 def records(root, route):
@@ -95,7 +137,7 @@ def issue(root, route, name):
     plans.private(path)
     config = decode(read_file(path, 4096))
     validate(config, route)
-    if config.get("input") != "cell":
+    if "input" not in config:
         snapshot(project(root, config["project"]))
     with plans.locked(root):
         directory = root / "private/grants"
@@ -182,6 +224,9 @@ def fingerprint(files):
 
 def candidate(root, config, bundle):
     """Select exactly one input authority. Cell data never overlays a private export."""
+    if config.get("input") == "git":
+        import git_source
+        return git_source.acquire(config, bundle)[0]
     if config.get("input") != "cell":
         require(bundle is None)
         return snapshot(project(root, config["project"]))

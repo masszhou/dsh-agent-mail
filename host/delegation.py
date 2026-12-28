@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import tempfile
 
 import gate
@@ -12,7 +13,7 @@ import plans
 from check import Uncertain
 from policy import SENSITIVE, valid_text
 
-DELEGATE = re.compile(r"delegate:([a-f0-9]{64}):(inspect|deliver)(?::([a-f0-9]{64}))?")
+DELEGATE = re.compile(r"delegate:([a-f0-9]{64}):(inspect|deliver)(?::([a-f0-9]{64}|[a-f0-9]{40}))?")
 RESPOND = re.compile(r"respond:([a-f0-9]{64}):([a-f0-9-]{36})")
 MAX_REPLIES = 2
 
@@ -30,6 +31,7 @@ def setup(db):
         job TEXT NOT NULL, seq INTEGER NOT NULL, action TEXT NOT NULL, program_digest TEXT NOT NULL,
         exit INTEGER NOT NULL, output_digest TEXT NOT NULL, verified INTEGER NOT NULL, PRIMARY KEY(job,seq));
       CREATE TABLE IF NOT EXISTS agent_questions(job TEXT PRIMARY KEY, summary TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS source_pins(job TEXT PRIMARY KEY, revision TEXT NOT NULL);
     """)
 
 
@@ -55,6 +57,15 @@ def same_snapshot(router, req, last):
     previous = router.db.execute("SELECT snapshot FROM agent_runs WHERE job=?",(last["id"],)).fetchone()
     try:
         bundle = DELEGATE.fullmatch(req["task"])[3]
+        if record["config"].get("input") == "git":
+            import git_source
+            pin = router.db.execute("SELECT revision FROM source_pins WHERE job=?",(last["id"],)).fetchone()
+            if not available_retry and bundle and pin and pin[0] == bundle:
+                return True
+            _, info = git_source.acquire(record["config"],bundle)
+            return bool(not available_retry and pin and isinstance(info,dict)
+                        and plans.match(r"[a-f0-9]{40}",info.get("revision"))
+                        and pin[0] == info["revision"])
         current = grants.candidate(router.root,record["config"],bundle)
         return not available_retry and previous is not None and grants.fingerprint(current) == previous[0]
     except (OSError,ValueError):
@@ -99,7 +110,7 @@ def bind(router, req, grant, config):
     depth = 0
     if initial:
         intent = initial[2]
-        if (config.get("input") == "cell") != bool(initial[3]):
+        if len(initial[3] or "") not in {"cell":(64,), "git":(0,40)}.get(config.get("input"), (0,)):
             return None
         if intent == "deliver" and config["scope"] != "deliver":
             return None
@@ -192,6 +203,9 @@ def attachment(files):
 def restore(root, uid, raw, write):
     """Repair only a previously authorized projection, independently of the current grant."""
     details = json.loads(raw)
+    if "report" in details:
+        import evidence
+        evidence.restore(root,uid,details["report"],write)
     if "returned" not in details:
         return
     path = root/"in"/("delivery-" + uid + ".json")
@@ -224,6 +238,11 @@ def disposition(outcome):
 
 
 def handle(router, req, quota_full):
+    with tempfile.TemporaryDirectory(dir="/private/tmp") as preparation:
+        return _handle(router,req,quota_full,Path(preparation))
+
+
+def _handle(router, req, quota_full, preparation):
     uid, target = req["id"], req["target"]
     def change(state, code, actor="host", result=None, **options):
         router.change(uid, state, code, actor, result, **options)
@@ -236,6 +255,7 @@ def handle(router, req, quota_full):
     if not record or plans.digest(record) != token:
         return change("rejected", "GRANT_UNAVAILABLE", "dsh")
     config = record["config"]
+    direct = config["runtime"] == "host-cli"
     row = bind(router, req, token, config)
     if not row:
         return change("rejected", "DELEGATION_DENIED", "dsh")
@@ -249,8 +269,34 @@ def handle(router, req, quota_full):
                 or grants.active(router.root, router.route).get(target) != record)
 
     data, bundle = build_input(router.db, row, config, req)
+    meta = None
     try:
-        files = grants.candidate(router.root,config,bundle)
+        if config.get("input") == "git":
+            import git_source
+            pins = {k:v for k,v in router.db.execute("SELECT job,revision FROM source_pins WHERE job IN (?,?)",
+                                                     (uid,row["parent"]))}
+            requested = bundle
+            if row["snapshot"] is not None:
+                pinned = pins.get(row["parent"] or uid)
+                if (not pinned or len(set(pins.values())) != 1 or (bundle and bundle != pinned)
+                        or not re.fullmatch("[0-9a-f]{40}", pinned)):
+                    return change("blocked","PROJECT_CHANGED")
+                requested = pinned
+            opts = {"checkout":preparation/"checkout"} if direct else {}
+            files, meta = git_source.acquire(config,requested,**opts)
+            if (not isinstance(meta,dict) or not all(plans.match(r"[a-f0-9]{40}",meta.get(k))
+                                                       for k in ("revision","tree"))
+                    or meta.get("ref") != config["ref"] or meta.get("files") != len(files)
+                    or meta.get("bytes") != sum(map(len,files.values()))
+                    or not isinstance(meta.get("executable"),list)
+                    or not all(isinstance(s,str) and s in files for s in meta["executable"])):
+                return change("blocked","PROJECT_UNAVAILABLE")
+            if requested and meta["revision"] != requested:
+                return change("blocked","PROJECT_CHANGED")
+            bundle = None
+            data["source"] = {k:meta[k] for k in ("revision","tree","ref","files","bytes")}
+        else:
+            files = grants.candidate(router.root,config,bundle)
     except (OSError,ValueError):
         return change("blocked", "PROJECT_UNAVAILABLE")
     snapshot = grants.fingerprint(files)
@@ -259,6 +305,8 @@ def handle(router, req, quota_full):
     if stop():
         return change("blocked", "GRANT_UNAVAILABLE")
     with router.db:
+        if meta:
+            router.db.execute("INSERT OR IGNORE INTO source_pins VALUES(?,?)",(uid,meta["revision"]))
         router.db.execute("UPDATE agent_runs SET snapshot=? WHERE job=?", (snapshot, uid))
         router.transition(uid, "dispatching", "DISPATCHING", "host")
     router.publish(uid)
@@ -272,7 +320,9 @@ def handle(router, req, quota_full):
             change("running", "OPERATOR_STARTED")
 
     def audit(action, script, ret, output, verified):
-        if config["runtime"] == "macos":
+        if direct:
+            change("running","HOST_CLI_VERIFIED" if verified else "HOST_CLI_WORKING")
+        elif config["runtime"] == "macos":
             change("running","MAC_VERIFIED" if verified else "MAC_WORKING")
         with router.db:
             router.db.execute("""INSERT INTO agent_checks SELECT id,seq,?,?,?,?,? FROM jobs WHERE id=?""",
@@ -281,24 +331,63 @@ def handle(router, req, quota_full):
     try:
         with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
             work = Path(tmp).resolve()
-            (work / "project").mkdir(mode=0o700)
+            if direct:
+                (preparation/"checkout").rename(work/"project")
+            else:
+                (work / "project").mkdir(mode=0o700)
             (work / "output").mkdir(mode=0o700)
             gate.stage(work/"project", files)
-            if config["runtime"] == "macos":
+            report = None
+            deployment = {}
+            options = {}
+            if config.get("report"):
+                import evidence as reports
+                report = reports.Evidence(uid,config,token,files,meta,snapshot)
+                options["record"] = report.record
+                if meta:
+                    options["executable"] = meta["executable"]
+                if config.get("staging"):
+                    options["deployment"] = deployment
+                    options["connection"] = config.get("connection")
+            if direct:
+                import native
+                for path in meta["executable"]:
+                    (work/"project"/path).chmod(0o755)
+                remote = {"preview_domain":config["preview_domain"]} if "preview_domain" in config else {}
+                if "preview_driver" in config:
+                    remote.update(driver=config["preview_driver"],public_files=files)
+                verdict = native.run(router.route["binary"],work,data,started,stop,
+                                     lambda code: change("running",code),audit=audit,record=report.record,
+                                     deployment=options.get("deployment"),tools=config.get("tools",()),**remote)
+            elif config["runtime"] == "macos":
                 import autonomous_cli
                 verdict = autonomous_cli.run(router.route["binary"], work, data, started, stop, audit=audit)
             else:
                 import lab
                 verdict = lab.run(router.route["binary"], work, data, started, stop, config["image"],
-                                  lambda code: change("running",code),audit=audit)
+                                  lambda code: change("running",code),audit=audit,**options)
             if not launched or stop():
                 raise Uncertain()
             status, summary = disposition(verdict)
-            if grants.snapshot(work/"project") != files:
+            if direct:
+                # The CLI works on a throwaway checkout. Never read a path
+                # through a link installed by the build in that checkout.
+                for name, raw in files.items():
+                    item = work/"project"/name
+                    if item.resolve()!=item or grants.read_file(item,len(raw)) != raw:
+                        return change("blocked","PROJECT_CHANGED")
+            elif meta:
+                # Git exports contain binary, hidden and zero-length files. Read the
+                # exact immutable input, never a second (potentially newer) branch.
+                if any((work/"project"/name).read_bytes() != raw for name,raw in files.items()):
+                    return change("blocked","PROJECT_CHANGED")
+            elif grants.snapshot(work/"project") != files:
                 return change("blocked", "PROJECT_CHANGED")
             evidence = dict(target=target, grant=token, project=data["project"], intent=row["intent"],
                             snapshot=snapshot, runtime=config["runtime"], commands=verdict["commands"], trace=verdict["trace"], summary=summary)
-            if config["runtime"] == "isolated-linux":
+            if direct:
+                evidence["cleanup"] = "removed"
+            elif config["runtime"] == "isolated-linux":
                 # Never infer resource cleanup from a model summary.
                 event = router.db.execute("SELECT code FROM jobs WHERE id=?", (uid,)).fetchone()
                 if not event or event[0] != "LAB_REMOVED":
@@ -306,15 +395,54 @@ def handle(router, req, quota_full):
                 evidence["cleanup"] = "removed"
             if bundle:
                 evidence["bundle"] = bundle
+            if meta:
+                evidence.update(revision=meta["revision"], tree=meta["tree"])
+            if report:
+                # The public step chain can be recomputed without the unabridged
+                # private command. It still binds every original byte digest.
+                evidence["trace"] = report.trace_digest()
             with router.db:
                 router.db.execute("UPDATE agent_runs SET calls=?,trace=? WHERE job=?",
-                                  (verdict["commands"],verdict["trace"],uid))
+                                  (verdict["commands"],evidence["trace"],uid))
             if status in ("needs_auth","needs_decision"):
                 return change("needs_decision","HOST_AUTH_REQUIRED" if status=="needs_auth" else
                               "ROADMAP_REQUIRED","host",summary)
+            artifacts = None
+            if direct and status == "done" and row["intent"] == "deliver":
+                try:
+                    artifacts = grants.snapshot(work/"output", output=True)
+                    if config.get("share") == "cell":
+                        attachment(artifacts)
+                except (OSError,ValueError):
+                    status = "blocked"
+                    summary = "Requested files did not pass delivery validation. Only the execution report is available."
+                    evidence["summary"] = summary
             if status == "blocked":
+                if report and verdict["commands"] and not stop():
+                    # Preserve real observations without blessing unfinished work
+                    # or exporting any unverified deliverables.
+                    if direct:
+                        shutil.rmtree(work)
+                        change("running","HOST_WORKSPACE_REMOVED")
+                    try:
+                        from router import write
+                        document = report.build(evidence,deployment or None,partial=True)
+                        evidence["report"] = plans.digest(document)
+                        if len(plans.canonical(evidence).encode())>2048:
+                            evidence["summary"] = summary[:135]
+                        partial = plans.canonical(evidence)
+                        if len(partial.encode())<=2048:
+                            with plans.locked(router.root):
+                                if stop():
+                                    return change("blocked","GRANT_UNAVAILABLE")
+                                reports.save(router.root,uid,document,write)
+                                return change("blocked","AGENT_INCOMPLETE","host",partial)
+                    except (ValueError,OSError):
+                        pass
                 return change("blocked","AGENT_BLOCKED","host",summary)
             if status == "needs_cell":
+                if direct:
+                    shutil.rmtree(work)
                 if row["depth"] >= MAX_REPLIES:
                     return change("blocked","CELL_INPUT_LIMIT","dsh",summary)
                 result = plans.canonical(evidence)
@@ -325,10 +453,10 @@ def handle(router, req, quota_full):
                 return change("blocked","CELL_INPUT_REQUIRED","dsh",result)
             if status != "done" or not verdict["commands"]:
                 raise Uncertain()
-            artifacts = None
             if row["intent"] == "deliver":
                 try:
-                    artifacts = grants.snapshot(work/"output", output=True)
+                    if artifacts is None:
+                        artifacts = grants.snapshot(work/"output", output=True)
                 except (OSError,ValueError):
                     return change("blocked","OUTPUT_WITHHELD")
                 evidence["artifact"] = grants.fingerprint(artifacts)
@@ -337,18 +465,44 @@ def handle(router, req, quota_full):
                         evidence["returned"] = plans.digest(attachment(artifacts))
                     except ValueError:
                         return change("blocked","OUTPUT_WITHHELD")
+            if direct:
+                shutil.rmtree(work)
+                if work.exists():
+                    raise Uncertain()
+                change("running","HOST_WORKSPACE_REMOVED")
+            if report:
+                if config.get("staging") and not direct and not (
+                        deployment.get("removed") is True and deployment.get("ports_closed") is True
+                        and deployment.get("tls_verified") is True and deployment.get("containers_removed") == 3
+                        and deployment.get("client_requests",0) > 0):
+                    raise Uncertain()
+                if direct and config.get("staging") and deployment.get("removed") is not True:
+                    raise Uncertain()
+                try:
+                    document = report.build(evidence, deployment or None)
+                    evidence["report"] = plans.digest(document)
+                except ValueError:
+                    return change("blocked","OUTPUT_WITHHELD")
             result = plans.canonical(evidence)
+            if report and len(result.encode()) > 2048:
+                # Keep the detailed evidence, truncate only the optional narrative.
+                evidence["summary"] = summary.encode()[:max(0, len(summary.encode()) - len(result.encode()) + 1940)].decode("utf-8","ignore") or "See report."
+                result = plans.canonical(evidence)
             if len(result.encode()) > 2048:
                 return change("blocked","OUTPUT_WITHHELD")
             with plans.locked(router.root):
                 if stop():
                     return change("blocked","GRANT_UNAVAILABLE")
                 try:
-                    current = grants.candidate(router.root,config,bundle)
+                    current = files if meta else grants.candidate(router.root,config,bundle)
                 except (ValueError, OSError):
                     current = None
                 if current != files:
                     return change("blocked","PROJECT_CHANGED")
+                if report:
+                    from router import write
+                    if reports.save(router.root,uid,document,write) != evidence["report"]:
+                        raise Uncertain()
                 if artifacts:
                     change("running","STORING_ARTIFACT")
                     publish(router.root,uid,artifacts,stop)

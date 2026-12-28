@@ -259,7 +259,7 @@ class Upgrade(unittest.TestCase):
 
     def test_pre_checker_backup_cannot_drop_execution_evidence(self):
         self.switch()
-        backup = self.root / "private/before-0.8.0"
+        backup = self.root / "private/before-0.9.0"
         (backup / "isolated.py").unlink()
         # A legacy doctor can be healthy while its worker drops fields.
         (backup / "mail.py").write_text('print(\'{"binary_executable":true}\')')
@@ -285,6 +285,8 @@ class Upgrade(unittest.TestCase):
         self.switch()
         self.assertEqual(state(), before)
         self.assertFalse((self.bin / "previous.txt").exists())
+        self.assertEqual({f.name:f.read_bytes() for f in self.bin.glob("*.py")},
+                         {f.name:f.read_bytes() for f in (SRC/"host").glob("*.py")})
         self.switch(ok=False)
         self.switch("--rollback")
         self.assertEqual(state(), before)

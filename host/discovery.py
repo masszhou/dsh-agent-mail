@@ -49,7 +49,7 @@ class Discovery:
         # interpret plan modes, so only expose them to an opt-in peer.
         if 2 not in data["versions"]:
             return 0
-        return max(v for v in data["versions"] if v in (2, 3, 4))
+        return max(v for v in data["versions"] if v in (2, 3, 4, 5))
 
     def poll(self, busy=False):
         tick = self.monotonic()
@@ -83,6 +83,8 @@ class Discovery:
                 grants = plans.offers(grants, self.db, self.clock())
                 # Negotiate independently of whether single-use plans have finished.
                 scopes = projects.active(self.sender.parent, self.route) if version >= 4 else {}
+                if version < 5:
+                    scopes = {k:v for k,v in scopes.items() if not v["config"].get("report")}
                 if version >= 4:
                     reply["grants"] = [projects.public(record) for record in scopes.values()]
                 targets = sorted(set(self.route["targets"]) | set(grants) | set(scopes))

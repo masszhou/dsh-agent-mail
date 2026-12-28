@@ -19,6 +19,7 @@ from flow import worker
 import check
 import gate
 import grants
+import git_source
 import router
 
 PROMPT = ("你负责这个项目的发布质量。请从当前项目中自主找出一项值得实际验证的跨平台兼容性风险，"
@@ -35,8 +36,8 @@ def build(payload, nonce):
                     + json.dumps(dict(nonce=nonce, **payload), ensure_ascii=False))
 
 
-def drive(root, cell_image, project, question, evidence, cell_input):
-    cmd = command(root, cell_image, "blind.mjs", question, "cell" if cell_input else "host")
+def drive(root, cell_image, project, question, evidence, cell_input, staging=False):
+    cmd = command(root, cell_image, "blind.mjs", question, "git" if staging else "cell" if cell_input else "host")
     cmd[2:2] = ["--http-proxy=false","--pids-limit=128","--memory=1g","--cpus=2",
                 "-v",f"{project}:/project:ro"]
     result = None
@@ -54,7 +55,7 @@ def drive(root, cell_image, project, question, evidence, cell_input):
                 for attempt in range(3):
                     try:
                         answer = check.execute(root, shutil.which("codex"), {"build":build,"input":payload},
-                                               lambda:None,lambda:cell.poll() is not None,timeout=205)["decision"]
+                                               lambda:None,lambda:cell.poll() is not None,timeout=680)["decision"]
                         break
                     except check.Uncertain:
                         print(router.now(),"No DSH model choice",attempt+1,flush=True)
@@ -80,11 +81,21 @@ def run(args):
     router.init(root)
     route = dict(binary=shutil.which("codex"),hourly_limit=6,targets={"host-codex":dict(handler="text-only")})
     router.write(root/"route.json",route)
-    project = base/"cell-project" if args.cell_input else root/"private/projects"/args.project
+    staging = bool(args.staging_repository)
+    project = base/"cell-project" if args.cell_input or staging else root/"private/projects"/args.project
     project.parent.mkdir(exist_ok=True)
     project.mkdir()
-    files = grants.snapshot(args.export.resolve())
+    if staging:
+        # This is the Cell's independent local source. Its repository is never
+        # shared with the Host operator or used to prepare a Host snapshot.
+        origin = {"tracking":"origin"} if args.tracking else {}
+        files, local = git_source.acquire(dict(repository=str(args.export.resolve()),ref=args.ref,**origin))
+    else:
+        files = grants.snapshot(args.export.resolve())
     gate.stage(project,files)
+    if staging:
+        for path in local["executable"]:
+            (project/path).chmod(0o755)
     config = dict(target="local-lab", project=args.project,scope="deliver", runtime="macos", share="cell",
                   brief="Offline local engineering and quality assurance. No external actions or real identities.")
     if args.cell_input:
@@ -94,6 +105,23 @@ def run(args):
                       brief="Offline engineering and quality assurance using synthetic identities only. "
                             "Loopback services, ephemeral local certificates and databases are allowed. "
                             "Use the preinstalled toolchain and dependencies. No external actions.")
+    if staging:
+        assert (args.runtime_image or args.native) and not args.cell_input and args.goal
+        config.update(target="staging",input="git",ref=args.ref,repository=args.staging_repository,
+                      staging=True,report=True,**(origin if Path(args.staging_repository).is_absolute() else {}),
+                      brief="Deploy and test this project's release in temporary staging. "
+                      "Synthetic data only. No production or real accounts.")
+        if args.native:
+            assert not args.runtime_image
+            config.update(target="host-staging",runtime="host-cli")
+            if args.tools:
+                config.update(tools=[str(path.resolve(strict=True)) for path in args.tools])
+            if args.preview_driver:
+                assert args.preview_domain
+                config.update(preview_driver=str(args.preview_driver.resolve(strict=True)),
+                              preview_domain=args.preview_domain,
+                              brief="You may publish already-public files from this project's approved Git tree "
+                                    "to the one disposable public preview. Verify and remove it. No production.")
     intake = root/"private/approvals"
     intake.mkdir()
     router.write(intake/"policy.json",config)
@@ -105,7 +133,7 @@ def run(args):
         original = check.arguments
         check.arguments = lambda binary,schema: [*original(binary,schema)[:-1],"--model",args.model,"-"]
     with worker(root,route,True):
-        result = drive(root,args.cell_image,project,question,base/"choices.jsonl",args.cell_input)
+        result = drive(root,args.cell_image,project,question,base/"choices.jsonl",args.cell_input,staging)
     assert grants.issue(root,route,"policy")==grant
     derived = {}
     with contextlib.closing(sqlite3.connect(root/"private/mail-v2.sqlite")) as db:
@@ -117,7 +145,36 @@ def run(args):
                         JOIN agent_runs a ON j.id=a.job WHERE j.id=? AND j.state='completed'""",(uid,)).fetchone()
             assert row and row[1]==grant["id"] and row[2]>0
             details = json.loads(row[0])
-            selected = grants.candidate(root, config, details.get("bundle"))
+            if staging:
+                selected = files
+                assert details["revision"]==local["revision"] and details["tree"]==local["tree"]
+                raw = (root/"in"/("report-"+uid+".json")).read_bytes()
+                assert hashlib.sha256(raw).hexdigest()==details["report"]
+                report = json.loads(raw)
+                assert report["job"]==uid and report["grant"]==grant["id"]
+                assert report["source"]==[dict(path=name,sha256=hashlib.sha256(data).hexdigest(),
+                    size=len(data),mode="100755" if name in local["executable"] else "100644")
+                    for name,data in sorted(files.items())]
+                assert report["deployment"]["removed"] and 200<=report["deployment"]["status"]<400
+                assert report["deployment"]["tls_verified"]
+                if args.preview_driver:
+                    assert report["deployment"]["remote"] and report["deployment"]["withdrawn_status"] in (404,410)
+                else:
+                    assert report["deployment"]["ports_closed"]
+                if not args.native:
+                    assert report["deployment"]["containers_removed"]==3 and report["deployment"]["client_requests"]>0
+                else:
+                    assert report["deployment"]["kind"]=="host-cli" and details["runtime"]=="host-cli"
+                assert any(step.get("program") for step in report["steps"])
+                if not args.native:
+                    assert any(step["action"]=="deploy" and step["exit"]==0 for step in report["steps"])
+                assert report["steps"][-1]["verified"]
+                stored = db.execute("""SELECT program_digest,output_digest,exit,verified FROM agent_checks
+                    WHERE job=? ORDER BY seq""",(uid,)).fetchall()
+                assert stored==[(s["program_sha256"],s["output_sha256"],s["exit"],s["verified"])
+                                for s in report["steps"]]
+            else:
+                selected = grants.candidate(root, config, details.get("bundle"))
             assert row[3]==grants.fingerprint(selected)
             # A Cell can legitimately generate test vectors. Preserve their identity
             # for independent reproduction. Never count them as matched source files.
@@ -137,6 +194,10 @@ def run(args):
             assert codes.count("OPERATOR_STARTED")==1
             if args.runtime_image:
                 assert "LAB_VERIFYING" in codes and "LAB_REMOVED" in codes and details["cleanup"]=="removed"
+            if args.native:
+                assert "HOST_HTTPS_VERIFIED" in codes and "HOST_CLI_VERIFIED" in codes
+                assert "HOST_STAGE_REMOVED" in codes and "HOST_WORKSPACE_REMOVED" in codes
+                assert details["cleanup"]=="removed" and "LAB_WORKING" not in codes
     result.update(events=events,stamp=router.now(),unverified_inputs=derived)
     router.write(base/"after.json", result)
     print("Verified",len(result["receipts"]),"Host receipts followed by Cell commands. Inspect business evidence separately.")
@@ -153,9 +214,19 @@ if __name__=="__main__":
     cli.add_argument("--project",default="project")
     cli.add_argument("--model")
     cli.add_argument("--cell-input",action="store_true",help="The Host sees only files selected by the Cell")
-    cli.add_argument("--goal",type=Path,help="Use a known goal instead of blind acceptance")
+    cli.add_argument("--goal",type=Path,help="Give the user's goal. Leave the test case open for autonomous selection.")
     cli.add_argument("--runtime-image",help="Pinned local offline development image ID")
+    cli.add_argument("--native",action="store_true",help="Use the actual Mac Codex CLI for a staging deployment")
+    cli.add_argument("--preview-driver",type=Path,help="Authorized Host driver for a disposable public deployment")
+    cli.add_argument("--preview-domain",help="Host-approved preview DNS suffix")
+    cli.add_argument("--tools",action="append",type=Path,help="Optional, approved Host development tool directory")
+    cli.add_argument("--staging-repository",help="Host source for staging. The positional export is an independent local repository.")
+    cli.add_argument("--ref",default="refs/heads/main")
+    cli.add_argument("--tracking",action="store_true",help="Use origin tracking refs for local repositories only.")
     args = cli.parse_args()
+    if (args.preview_driver or args.preview_domain) and not (
+            args.preview_driver and args.preview_domain and args.native and args.staging_repository and args.goal):
+        cli.error("A public deployment needs --native, --goal, --staging-repository, --preview-driver and --preview-domain")
     if args.cell_image.startswith("-") or not grants.plans.match(grants.TARGET,args.project):
         cli.error("Invalid image or project alias")
     run(args)

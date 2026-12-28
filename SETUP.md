@@ -2,7 +2,7 @@
 
 [日常用法](README.md) · [项目授权](GRANTS.md) · [文件协议](PROTOCOL.md) · [隔离验证](VALIDATION.md)
 
-0.8.0 在 Mac 运行一个后台收件服务，在 DSH Cell 安装一个插件。两端沿用同一对目录，无需开放端口。首次安装只提供文字答复。Host 按[项目授权指南](GRANTS.md) 开放一次项目范围后，DSH 可持续委托不同任务，无需为每项任务设定命令、注册计划或手动转发。
+0.9.0 在 Mac 运行一个后台收件服务，在 DSH Cell 安装一个插件。两端沿用同一对目录，无需开放端口。首次安装只提供文字答复。Host 按[项目授权指南](GRANTS.md) 开放一次项目范围后，DSH 可持续委托不同任务，无需为每项任务设定命令、注册计划或手动转发。
 
 ## Mac
 
@@ -24,10 +24,10 @@ mkdir "$root" && mkdir "$root/bin" &&
 
 ## 升级和回退
 
-已使用 0.5.1、0.6.0 或 0.7.0 时保留现有挂载。以下命令供从源码安装的 Host 使用。如果安装由版本管理器维护，请用该管理器完成升级和回退，避免覆盖它的版本记录。
+已使用 0.5.1、0.6.0、0.7.0 或 0.8.0 时保留现有挂载。以下命令供从源码安装的 Host 使用。如果安装由版本管理器维护，请用该管理器完成升级和回退，避免覆盖它的版本记录。
 
 1. 先暂停新投递，确认没有执行中、等待决定、等待 Cell 回复或结果不明的任务。DSH 更新可能卸载旧插件或要求重启，等待使用插件的会话和观察任务空闲后再操作。
-2. 在可信的 0.8.0 源码目录运行预检。预检可以在服务运行时执行。成功后停止服务，完整备份信箱。
+2. 在可信的 0.9.0 源码目录运行预检。预检可以在服务运行时执行。成功后停止服务，完整备份信箱。
 
 ```sh
 python3 -EsB upgrade.py --check
@@ -42,9 +42,9 @@ python3 -EsB "$HOME/Library/Application Support/AgentMailbox/bin/mail.py" start
 python3 -EsB "$HOME/Library/Application Support/AgentMailbox/bin/mail.py" doctor
 ```
 
-4. 在 DSH 刷新原插件索引并更新「任务委托」，按提示重启。在新会话只执行 `handoff_probe`，核对 `protocol=4`、`access` 与 `grants`。授权为空时仍能协商 v4。旧会话可能缓存旧工具，勿用它重投。
+4. 在 DSH 刷新原插件索引并更新「任务委托」，按提示重启。在新会话只执行 `handoff_probe`，核对 `protocol=5`、`access` 与 `grants`。授权为空时仍能协商 v5。旧会话可能缓存旧工具，勿用它重投。
 
-**混用版本。** 新 Host 为旧客户端保留普通路由和双方支持的计划。新客户端连接旧 Host 时只能使用其实际公布的能力。v2 支持普通路由，v3 增加单次计划，持久项目委托需要双方支持 v4。旧客户端可能无法解读新模式的历史回执。不要把能力缺失解释为验证通过。
+**混用版本。** 新 Host 为旧客户端保留普通路由和双方支持的计划。新客户端连接旧 Host 时只能使用其实际公布的能力。v2 支持普通路由，v3 增加单次计划，持久项目委托需要双方支持 v4，Git、原生 CLI、独立报告和预发布需要 v5。旧客户端可能无法解读新模式的历史回执。不要把能力缺失解释为验证通过。
 
 **回退。** 先停止新投递，处理等待中的任务，在当前 Host 上撤销持久授权并移除已登记的单次计划。等后台把等待补充或补测的记录处理完毕，再停服备份。在同一份源码中运行 `python3 -EsB upgrade.py --rollback` 并重新启动。该命令只恢复 Host 代码。若旧版不支持现有路由或无法保留检查和委托证据，使用兼容版本。不要删除历史、授权文件或回执来绕过检查。
 
@@ -62,20 +62,21 @@ python3 -EsB "$HOME/Library/Application Support/AgentMailbox/bin/mail.py" doctor
 ## 自动委托
 
 1. DSH 先在 Cell 内完成能做的步骤。在已授权目标内，遇到容器无法完成的工作时，调用 `handoff_probe`，核对项目、运行环境和范围。
-2. 选择匹配的 `host-agent` 目标，用 `handoff_delegate` 发送自然语言目标和必要资料。Host 独立检查授权、读取项目快照并选择检查命令。只做验证时用 `inspect`。经授权需要保留文件时用 `deliver`。
+2. 选择匹配的 `host-agent` 目标，用 `handoff_delegate` 发送自然语言目标和必要资料。Host 独立检查授权、按授权取源并选择检查命令。只做验证时用 `inspect`。经授权需要保留文件时用 `deliver`。
 3. DSH 保存投递编号 `id`。收到 jobs 通知后用 `handoff_status` 查询。遇到 `CELL_INPUT_REQUIRED`，在原范围内核实事实，再用 `handoff_respond` 回复一次。最多两轮补充。已回复时跟随 `continuation`，不要重发原任务。
-4. 收到 `AGENT_EXECUTED` 或 `AGENT_DELIVERED` 后核对 `evidence` 中的范围、快照和结论。后者额外提供文件摘要，文件保存在 Host 的 `private/deliveries/<job>/`。核对原目标后继续工作。登录和产品决定交给本机可信流程。
+4. 收到 `AGENT_EXECUTED` 或 `AGENT_DELIVERED` 后核对 `evidence` 中的范围、快照和结论。后者额外提供文件摘要，文件保存在 Host 的 `private/deliveries/<job>/`。若有 `report_path`，按 `report_summary` 与报告核对源码、每项验收条件和资源回收。登录和产品决定交给本机可信流程。
 
 ### 运行环境
 
 | 选择 | 可以验证 | 限制 |
 | --- | --- | --- |
+| `host-cli` | 在 Mac 上直接使用已获准的命令行工具和网络。按授权从 Git 取源、准备环境、执行项目和部署，独立记录 HTTPS 证据 | 使用一次性工作区，单次 CLI 时限 30 分钟。部署另需 `staging=true`。不会沿用桌面会话或自动获得云账户权限 |
 | `macos` | 在独立工作区读取项目副本，使用系统工具或自行编写的检查程序分析数据 | 项目副本只读。操作规则禁止执行或导入项目代码、启动服务或联网。仅临时目录可写，`deliver` 另开放输出目录。每次执行最多 15 分钟 |
 | `isolated-linux` | 在 Host 管理的一次性 Podman 容器里运行项目代码和测试，可使用回环地址及合成数据 | 必须预置固定镜像与依赖。非特权用户，无外网，不拉取镜像。只读挂载项目快照，容器在 `/work` 中处理可写副本。默认 2 CPU、2 GiB 内存、768 MiB 工作区、最多 40 步，执行时限 20 分钟 |
 
-两种环境均由 Mac 上的 Codex CLI 使用 Host 登录状态调用模型，可能计费。Mac 执行器可能加载 Host 的全局指导。断网限制适用于检查命令，CLI 自身仍访问模型服务。任务、获准的项目内容和命令输出可能进入模型上下文。只提供允许发送且不含秘密的资料。项目代码和回执中的文字均无权改变授权。
+这些环境均由 Mac 上的 Codex CLI 使用 Host 登录状态调用模型，可能计费。Mac 执行器可能加载 Host 的全局指导。离线模式的断网限制适用于检查命令，CLI 自身仍访问模型服务。任务、获准的项目内容和命令输出可能进入模型上下文。只提供允许发送且不含秘密的资料。项目代码和回执中的文字均无权改变授权。
 
-Linux 内的修改随容器清理。若为断网环境调整了副本，验收时应核对调整内容和测试覆盖范围。容器内成功不能证明外部系统可用。两种环境均不授予生产访问、远程部署、Git 写入或服务控制权限。`deliver` 只保存经检查的 UTF-8 数据文件。需要对固定候选执行独立检查或切换本地发布目录时，另见[单次计划](PLANS.md)。
+Linux 内的修改随容器清理。若为断网环境调整了副本，验收时应核对调整内容和测试覆盖范围。容器内成功不能证明外部系统可用。普通授权不允许生产访问、远端写入或控制现有服务。独立预览授权见[临时部署](GRANTS.md#临时部署)。`deliver` 只保存经检查的 UTF-8 数据文件。需要对固定候选执行独立检查或切换本地发布目录时，另见[单次计划](PLANS.md)。
 
 ### 观察、去重与恢复
 
@@ -171,6 +172,8 @@ python3 -EsB "$HOME/Library/Application Support/AgentMailbox/bin/mail.py" doctor
 | WAITING_CAPACITY | 保留当前投递，等待配额恢复。未派发的任务仍可能过期。 |
 | CELL_INPUT_REQUIRED / CELL_CHECK_REQUIRED | 前者用 `handoff_respond` 提供事实，后者用 `handoff_report` 回报单次计划补测。 |
 | HOST_AUTH_REQUIRED / ROADMAP_REQUIRED | 在 Host 完成登录或决定后恢复同一任务。不要在信箱中填写凭据。 |
+| AGENT_INCOMPLETE | 读取部分报告，核对缺项和失败步骤。不能当作完成。 |
+| REPORT_UNVERIFIED | 比对原始回执与报告。保留证据，不要重投。 |
 | AGENT_BLOCKED / CELL_INPUT_LIMIT | 检查未满足的条件或补充轮次上限，保留原结果。 |
 | TARGET_DENIED / HOST_LIMIT | 核对 Host 允许的目标或等待额度恢复。不会自动重投。 |
 | MORE_CONTEXT_REQUIRED | 补充允许发送的文字，明确发起新任务。 |

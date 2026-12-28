@@ -54,10 +54,10 @@ async function serve(req,res) {
   assert.deepEqual(tools.map(t => t.name).sort(), ['handoff_delegate','handoff_probe','handoff_report','handoff_respond',
     'handoff_retry','handoff_run','handoff_status','handoff_submit'])
   for (const [name, keys] of [['handoff_run',['plan','target']], ['handoff_report',['id','outcome']],
-    ['handoff_delegate',['bundle','context','grant','intent','target','task']], ['handoff_respond',['id','reply']]]) {
+    ['handoff_delegate',['bundle','context','grant','intent','revision','target','task']], ['handoff_respond',['id','reply']]]) {
     const schema = tools.find(t => t.name === name).parameters
     assert.deepEqual(Object.keys(schema.properties).sort(), keys)
-    assert.deepEqual([...schema.required].sort(), keys.filter(k => k !== 'bundle'))
+    assert.deepEqual([...schema.required].sort(), keys.filter(k => k !== 'bundle' && k !== 'revision'))
     assert.equal(schema.additionalProperties, false)
     if (name === 'handoff_delegate') {
       const { type, pattern, description } = schema.properties.bundle
@@ -67,6 +67,13 @@ async function serve(req,res) {
       assert.doesNotMatch('A'.repeat(64), new RegExp(pattern))
       assert.match(description, /input="cell"/)
       assert.match(description, /bundle-<hash>\.json/)
+      const commit = schema.properties.revision
+      assert.equal(commit.type, 'string')
+      assert.match('', new RegExp(commit.pattern))
+      assert.match('a'.repeat(40), new RegExp(commit.pattern))
+      assert.doesNotMatch('A'.repeat(40), new RegExp(commit.pattern))
+      assert.doesNotMatch('a'.repeat(64), new RegExp(commit.pattern))
+      assert.match(commit.description, /input="git"/)
     }
   }
   const messages = (responses ? body.input : body.messages).filter(m => !['system','developer'].includes(m.role))

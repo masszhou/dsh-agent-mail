@@ -39,7 +39,7 @@ function choose(messages) {
   if (phase === 'probe') {
     const peer = last()
     assert.equal(peer.state, 'reachable')
-    assert.equal(peer.protocol, 4)
+    assert([4,5].includes(peer.protocol))
     assert.deepEqual(peer.plans, [])
     assert.equal(peer.grants.length, 1)
     grant = peer.grants[0]

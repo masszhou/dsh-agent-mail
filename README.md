@@ -1,12 +1,14 @@
 # DSH Agent Mail · 任务委托
 
-DSH 在容器里开发。工作超过容器能力时，它可以自己把目标交给 Mac 上的 Codex。Host 在长期授权内选择办法、执行和复测。缺少容器端的证据时，Host 可以向原会话追问。DSH 自动醒来、核对结果，继续工作。你无需转述消息或为每个任务写计划。
+DSH 在容器里开发。工作超过容器能力时，它可以自己把目标交给 Mac 上的 Codex。Host 在长期授权内选择办法、执行和复测。缺少容器端的证据时，Host 可以向原会话追问。DSH 自动醒来、核对结果，继续工作。你只需要处理登录授权和产品决策。
+
+例如，你让 DSH 验收一个版本。它自己选择要测的行为，能在容器里做的先做。需要在 Mac 构建或部署时，它把目标和版本交给匹配的 Host。Mac 上的 Codex CLI 直接取 Git 源码、准备依赖、部署、验证和回收。DSH 收到通知后核对源码、命令结果与撤回证据，给你结论。项目授权可以重复使用，无需预先登记测试项。
 
 ## 接入一次
 
 1. **Mac**　[安装并启动后台](SETUP.md#mac)，为允许的项目[开通执行权限](GRANTS.md)。新信箱默认只处理文字。需要已登录的 Codex CLI，无需打开桌面应用。
 2. **Runtime Cell**　[挂载](SETUP.md#cell)可写的发件箱和只读的收件箱。已有挂载可沿用。在 DSH「插件 → 发现」刷新[插件索引](https://github.com/masszhou/dsh-plugin-index)，安装或更新「任务委托」，空闲时按提示重启。
-3. **确认**　在新会话说「只用 handoff_probe 查看能力，不提交任务」。应看到协议 4 和匹配的项目授权 `grants`。`plans` 留给可选的单次操作，可以为空。
+3. **确认**　在新会话说「只用 handoff_probe 查看能力，不提交任务」。应看到协议 5 和匹配的项目授权 `grants`。`plans` 留给可选的单次操作，可以为空。
 
 ## 日常操作
 
@@ -25,10 +27,13 @@ python3 -EsB bin/mail.py stop
 | --- | --- |
 | `ANSWER` | 收到文字回答 |
 | `CELL_INPUT_REQUIRED` | Host 正等待 DSH 补充证据 |
+| `AGENT_INCOMPLETE` | 只有部分证据，任务未完成 |
 | `AGENT_EXECUTED` | Host 执行了命令并观察到验证成功 |
 | `AGENT_DELIVERED` | Host 还保存了文件，获准的副本会回传 Cell |
 | `PROMOTED` | 单次发布计划已切换本地制品并读回 |
 
-仍要逐项核对业务验收条件。常驻执行权限限于本地隔离环境，不含生产、真实凭据或公网部署。
+看探测结果里的 `grants`。原生执行选 `runtime=host-cli`，完整源码看 `input=git`，报告看 `report=true`。部署还需要 `staging=true`，公网预览需要额外的 `remote=true` 和独立服务商授权。普通授权不包含生产。
+
+执行结束后核对 `report_path` 指向的文件。它记录源码清单、命令与输出摘要、脱敏节选和实测结果。业务是否通过由 DSH 按原目标单独判断。
 
 [授权范围](GRANTS.md) · [升级与故障处理](SETUP.md) · [单次计划](PLANS.md) · [协议](PROTOCOL.md) · [验证](VALIDATION.md)

@@ -1,8 +1,15 @@
-# 验证
+# 0.9.0 验证
+
+| 要回答的问题 | 对应检查 |
+| --- | --- |
+| 协议和权限边界是否正确 | 运行离线回归，检查 v5 发现、v2 信封、旧客户端兼容性及失败回执 |
+| DSH 能否自己决定委托、接收结果 | 使用独立 Cell 和临时信箱，观察工具调用、唤醒与收件。探测成功只证明通信可用 |
+| Mac 是否执行了指定版本的测试 | 核对 Git 提交、树、文件摘要、步骤、实际测试输出与清理记录 |
+| 是否完成预期部署 | 核对部署位置、独立 HTTPS 观测、业务条件及撤回。回环测试、模拟响应均不能证明云环境可用 |
 
 ## 一条命令回归
 
-在可信源码副本运行 `python3 -B test/verify.py`。加 `--image localhost/example-dsh:latest` 会再运行十组一次性、无外网的容器测试，需要本地 DSH 镜像含 Python 3.11+、Node 和原生 pi-ai 适配器。两种模式都不会调用真实模型。真实模型验收和长测单独运行。
+在可信源码副本运行 `python3 -EsB test/verify.py`。加 `--image localhost/example-dsh:latest` 会再运行一次性、无外网的容器测试，需要可信本地 DSH 镜像，含 Python 3.11+、Node 和原生 pi-ai 适配器。两种模式都不会调用真实模型。真实模型验收和长测单独运行。
 
 复核安装包时，设置 `MAIL_TEST_PACKAGE` 为独立安装的 `node_modules/dsh-agent-mail` 绝对路径。DSH 工具测试会比对包内容并按包名加载。应从索引锁定的提交安装并使用同一提交的可信测试副本。
 
@@ -16,11 +23,35 @@ python3 -EsB test/blind.py localhost/example-dsh:latest "$EXPORT" "$EVIDENCE" --
 
 - 默认只给跨平台发布质量目标，没有指定平台、工具、任务或验收步骤。选择在本地独立解决是可能的，但无法验收跨端委托。此时脚本会明确失败。
 - 使用新的隔离信箱和原生 DSH agent loop、工具、jobs 和通知。Cell 断网，通过独立适配器使用真实模型选择工具和参数。Host 使用另一独立的 Codex 进程。可用 `--model` 指定 Cell 的模型。没有脚本生成任务或模拟唤醒。
-- `--cell-input` 让 DSH 现场选择并打包所需的原始文件。省略该参数时由 Host 提供相同副本。加 `--goal FILE` 可对照验收已知任务，此时不能算作盲测。加 `--runtime-image ID` 可选择已核验的 Linux 离线镜像。
+- `--cell-input` 让 DSH 现场选择并打包所需的原始文件。省略该参数时由 Host 提供相同副本。`--goal FILE` 提供用户目标。若其中预先指定具体验收任务或方法，就不能算作自主选题。加 `--runtime-image ID` 可选择已核验的 Linux 离线镜像。
 - 先记录 `before.json`，再读取 `choices.jsonl` 和 `after.json`。核对授权、零计划、真实启动、最后验证命令、产物散列、唤醒、原会话收取及独立检查。仅模型选择超时时可在工具调度前重试推理。已投递的任务不能据此重跑。
 - 脚本检查了过程证据。还要逐项核对原始目标、返回文件和最终回答。交付一份失败诊断、跳过实际测量或验证目标不一致都不能算业务验收成功。证据目录包含原始素材和模型输出，只能本机保留，不要提交。
 - Cell 可能自行生成测试数据。提交内容与原文件不完全相同时，脚本保留收发验证结果，在 `after.json` 的 `unverified_inputs` 中记录差异文件的摘要，以状态码 2 退出。这种情况仍须独立重建用例、核对源码关系并复现实测结果。
 - 离线回归 `test/standing.py` 另用同一授权测试两端重启、不同目标及双向补充。该脚本使用模拟模型和执行器。
+
+## 原生 Mac 临时部署
+
+这是带明确目标的验收。Host 在 Mac 直接运行 Codex CLI，只有测试 Cell 需要 DSH 镜像。模型与网络操作可能产生费用。仅使用允许联网测试、无凭据和个人信息的独立样例仓库。
+
+准备两份独立仓库 `CELL_REPO` 和 `HOST_REPO`，都指向同一提交。Host 本地来源须用真实绝对路径。`GOAL` 指向 UTF-8 目标文件，写明预期部署和可核对的业务结果。`EVIDENCE` 是尚不存在的私有目录。
+
+```sh
+python3 -EsB test/blind.py localhost/example-dsh:latest "$CELL_REPO" "$EVIDENCE" \
+  --project sample --goal "$GOAL" --native \
+  --staging-repository "$HOST_REPO" --ref refs/heads/main
+```
+
+- `--native` 要与 `--staging-repository` 和 `--goal` 一起使用。不加 `--cell-input`。需要额外只读工具时可重复指定 `--tools DIRECTORY`。要另测离线 Linux，换用 `--runtime-image IMAGE_ID`，不要同时传 `--native`。
+- 默认检查本地分支。若添加 `--tracking`，本地仓库须已更新到相同的 origin 跟踪分支。远端读取仅限[授权的 Git 来源](GRANTS.md#git-输入)。SSH 测试需要事先独立完成主机身份核验，并让发起测试的 Host 进程可用已授权的 agent。离线 Git 测试只验证参数和读取隔离。
+- 这个脚本检查本地临时部署。远程预览需另行获得专用非生产环境授权。在该环境独立核对新建资源、HTTPS 业务检查、服务商侧删除以及同一路径的 404 或 410。没有真实目标环境证据时，标为未验收。
+
+## 复核执行证据
+
+1. 以投递编号收件，按返回的 `job` 取报告。对 `report_path` 所指文件的原始字节核对 `report` 摘要。对可共享产物另核 `returned_path` 与 `returned`。
+2. 对照授权项目、请求版本和独立仓库，核对 `revision`、`tree`、`source` 全部路径、文件摘要、大小和执行位。不要只比对文件数量。
+3. 按[执行报告规则](PROTOCOL.md#执行报告)复算 `steps-v1`。展示命令和输出使用各自的 `*_display_sha256`。仅 `exact` 可直接与原始摘要比对。缺少原文时明确保留无法复查的内容。
+4. 核对末步 `verify`、退出码、失败重试与实际覆盖。涉及部署时复核 `deployment` 里的 TLS、状态、响应字节和清理。通过摘要校验后仍须逐条判断原始目标。
+5. `AGENT_INCOMPLETE` 的 `partial_evidence` 只记录已做工作，报告应带 `partial=true`。`REPORT_UNVERIFIED`、`RETURN_UNVERIFIED` 或结果未知时，停止放行并核实原任务，避免重复执行。
 
 ## 无网络、无模型
 
@@ -33,9 +64,9 @@ python3 -B test/endurance.py
 python3 -B test/benchmark.py
 ```
 
-- 单元测试覆盖双向握手、格式与权限边界、投递、重复件、敏感格式、中断、撤销、拒绝记录迁移和回执重建。
+- 单元测试覆盖双向握手、格式与权限边界、投递、重复件、敏感格式、中断、撤销、拒绝记录迁移和回执重建。`test_git_source.py` 使用合成 Git 对象，`test_native.py` 使用替身执行器，`test_evidence.py` 核对原始和展示摘要及私有副本恢复，`test_staging.py` 使用模拟 Podman 和内存网络。
 - endurance 在独立 Node 进程中握手、重复投递、取回结果。Python 用确定性回答替身，周期性重开信箱和客户端、删除一份测试回执，最后检查数据库一致性。长测可加 `--seconds 21600 --interval 45`。只运行命令并不表示长测通过，须检查退出码与末行的 complete 和 integrity。
-- benchmark 分开测量空闲轮询、目录复查、内容审计和新件处理。合成历史 5000 件、五轮中位数的一次本地实验中，0.2 每次空闲轮询读取 10000 份文件，约 307 毫秒。0.3 热轮询读取 0 份，约 0.01 毫秒。每五秒目录复查约 21 毫秒，每五分钟完整审计仍读取 10000 份，约 370 毫秒。新件连同替身回执约 29 毫秒。读数指 Router 的请求和快照读取，排除目录元数据。结果随文件系统和负载变化，不含模型和等待轮询时间。
+- benchmark 分开测量空闲轮询、目录复查、内容审计和新件处理。读数指 Router 的请求和快照读取，排除目录元数据。结果随文件系统和负载变化，不含模型和等待轮询时间。
 
 ## 跨进程实测
 
@@ -88,9 +119,22 @@ python3 -B test/two_cells.py localhost/example-dsh:latest
 python3 -EsB test/flow.py localhost/example-dsh:latest
 python3 -EsB test/flow.py localhost/example-dsh:latest --live
 npm pack --ignore-scripts
-python3 -EsB test/flow.py localhost/example-dsh:latest --live --package dsh-agent-mail-0.8.0.tgz
+python3 -EsB test/flow.py localhost/example-dsh:latest --live --package dsh-agent-mail-0.9.0.tgz
 ```
 
 第一条使用脚本决策和替代执行器，仍实际运行 DSH 原生工具、任务通知和临时文件发布。加 `--live` 后会通过本机登录的 Codex CLI 调用模型，可能计费。断网 Cell 使用 DSH 原生模型接口和本地适配器选择工具，另一独立的 CLI 进程在 Mac 运行检查。演练不接入生产模型路由。包测试先对照源码逐项核对归档内容，检查 Linux 和 Mac 两侧证据以及切换后的原始字节。测试结束清理临时目录。
 
 原始目标只要求跨平台验收并发布到隔离演练目录，不指定工具。必须看到两次自动唤醒、一次真正执行和一次发布。状态与内容不匹配、重复派单、缺少真实补测或未读回正确制品都算失败。身份授权、产品决定与崩溃恢复使用独立故障注入验证，不代表真实账号登录或外部系统部署通过。
+
+### 公网预览回归
+
+先准备一个允许发布和删除临时资源的独立非生产环境。只使用确认可公开的 Git 仓库、工具和内容。Host 自行配置并核验[驱动](examples/worker-preview/README.md)。Cell 的用户目标应清楚授权一次性公网发布及回收。不要在目标里指定测试题、委托方法或预期答卷。
+
+```sh
+python3 -EsB test/blind.py "$IMAGE" "$LOCAL_REPOSITORY" "$EVIDENCE" \
+  --project sample --native --goal "$PUBLIC_GOAL" \
+  --staging-repository "$PUBLIC_REPOSITORY" --ref refs/heads/main \
+  --preview-domain "$PREVIEW_DOMAIN" --preview-driver "$DRIVER"
+```
+
+核对独立客户端的 HTTPS 响应与 Git 文件的字节数、摘要、原始交付物，确认同一地址在撤回后返回 404 或 410。再用服务商工具复查本次资源确实已删除。离线测试和本机回环服务均不能替代这一步。不要公开上传测试归档。

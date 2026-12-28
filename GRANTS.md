@@ -1,43 +1,84 @@
 # Host 长期授权
 
-授权记录的是哪些项目、在哪种环境、能保留什么产物。工作目标和验收要求在每次委托时才出现。不要把预设任务、命令、凭据或个人资料放入授权。每个写得进同一信箱的进程都能触发授权。只有专用信箱适合无人值守。
+Host 为项目配置一次授权。DSH 遇到本端无法完成的工作时，先用 `handoff_probe` 匹配能力，再用 `handoff_delegate` 自主给出目标和验收要求。Host 选择命令并返回证据，DSH 被唤醒后自行核对。无需逐题注册计划或请人转发消息。
+
+**任何能写入同一发件箱的进程都可能触发授权。** 只向受信任的专用 Cell 开放。生产环境、用户会话和凭据不得放进工作区。应用代码、依赖、网络内容和模型输出都可能不可信。
 
 ## 选择运行边界
 
 | `runtime` | Host 能做什么 | 不能据此声称完成的事 |
 | --- | --- | --- |
+| `host-cli` | Mac 的 Codex CLI 直接使用授权的本地工具和网络，在临时 Git 副本内构建、执行测试，按授权部署到测试环境。无需 Podman | 继承桌面会话、接管现有浏览器、写回原仓库或发布生产版本 |
 | `macos` | 在独立工作区用系统命令、隔离 Python 和自己编写的检查处理只读数据 | 运行项目程序、图形界面、浏览器、外部服务 |
-| `isolated-linux` | 用已固定的本地 Podman 镜像启动临时机器，可在临时副本运行项目、修改文件、启动回环服务和合成测试环境 | 访问宿主服务、真实账号、生产、公网或外部客户端 |
+| `isolated-linux` | 可选 Podman 环境，离线运行项目、测试与回环服务，可另授权临时 HTTPS 部署 | 访问宿主服务、真实账号、生产、公网或外部客户端 |
 
-`inspect` 只交回检查证据。`deliver` 还允许 Host 在 `private/deliveries/<job>` 留存文本制品。只有授权含 `"share":"cell"` 才把核验后的文件副本发回整个 Cell。两类授权都不允许改动原项目、提交代码、替换生产制品或扩大权限。是否登录、产品方向由人决定。
+`scope=inspect` 只交回检查证据。`scope=deliver` 兼容检查，还允许 Host 在 `private/deliveries/<job>` 留存文本制品。只有授权含 `"share":"cell"` 才把核验后的产物副本发回整个 Cell。执行报告和产物分开授权。即使没有 `share`，启用 `report` 也会公开文件名、摘要和经筛选的命令与输出，务必事先审查可共享范围。
 
 ## 开通一个项目
 
-以下示例允许 Cell 自主提交脱敏候选，Host 用 macOS 自带命令处理。示例别名可改为实际项目名。在[已安装的 Host](SETUP.md#mac) 上执行。首次创建的授权文件须为当前用户私有。
+以下示例授权 Mac 原生 CLI 检查一个 Git 项目。两端使用 0.9.0。在[已安装的 Host](SETUP.md#mac) 的信箱根目录中准备文件。目录权限 0700，文件权限 0600。仓库路径、分支和目标名均为示例。
 
 ```sh
 cd "$HOME/Library/Application Support/AgentMailbox"
 umask 077
 mkdir -p private/approvals
-cat > private/approvals/sample.json <<'JSON'
+```
+
+将以下内容存入 `private/approvals/sample.json`，把 `repository` 换为可信仓库的真实绝对路径。不要从 Cell 接收授权配置。
+
+```json
 {
-  "target": "mac-work",
+  "target": "sample-check",
   "project": "sample",
-  "runtime": "macos",
-  "scope": "deliver",
-  "input": "cell",
-  "share": "cell",
-  "brief": "Offline engineering and quality checks for this project. Synthetic data only."
+  "runtime": "host-cli",
+  "scope": "inspect",
+  "input": "git",
+  "repository": "/srv/example/sample.git",
+  "ref": "refs/heads/main",
+  "report": true,
+  "brief": "Build and test the approved project with synthetic data. No production access."
 }
-JSON
+```
+
+```sh
 python3 -EsB bin/mail.py grant sample
 python3 -EsB bin/mail.py grants
 ```
 
-- **输入由 Cell 提供**　`input` 设为 `cell`。DSH 用已有文件工具将所需的脱敏文本文件打包，按探测返回的 `bundle_instructions` 投递。Host 独立检查字节摘要、路径、内容和大小，绝不与私有项目混合。无需新挂载。
-- **输入由 Host 提供**　省略 `input`。先建立 `private/projects/sample/`，由可信流程放入已审查的干净文本副本。只交付必要文件。Host 每次执行时读取当前快照，交付前再确认内容未变。不要挂载私有目录或直接使用带有隐藏配置、依赖和凭据的工作树。
-- **需要运行项目**　另选一个目标名，设置 `runtime` 为 `isolated-linux`，增加 `image` 字段。用 `podman image inspect --format '{{.Id}}' IMAGE` 核对本地镜像，填入去掉 `sha256:` 的 64 位小写十六进制 ID。仅使用已检查、无秘密、包含所需依赖及系统工具的本地镜像。镜像内需有 `/bin/sh`、`/bin/sleep`、`cp`、`chmod`、`mkdir`、`base64` 和 `tr`。Podman 必须已运行。命令在非特权临时容器内执行，只有回环网络，项目副本只读挂载，工作目录和服务随容器清理。引擎不向 Cell 或操作者模型开放。
-- **需要撤销**　用 `python3 -EsB bin/mail.py ungrant TARGET GRANT_ID`，再核对 `grants`。同一别名更改边界前先撤销。重新授权生成新 ID。没有到期或用完自动消失的行为，跨重启保留。撤销不会删除过去的回执或已回传的文件。
+用 `handoff_probe` 核对 `protocol=5`、目标名与授权 ID。探测不拉取源码，也不验证登录。若要改变权限，先运行 `python3 -EsB bin/mail.py ungrant TARGET GRANT_ID`，再重新登记。授权跨重启保留，撤销不删除历史结果。重新登记会生成新 ID。
+
+## Git 输入
+
+`host-cli` 必须使用 `input=git` 和 `report=true`。`isolated-linux` 也能使用这组字段。Host 配置以下任一来源，Cell 只看公开别名和分支，不指定地址。
+
+| `repository` 示例 | Host 如何读取 |
+| --- | --- |
+| `/srv/example/sample.git` | 读取本地分支。可加 `"tracking":"origin"` 改读本地的 `refs/remotes/origin/main`，配置里的 `ref` 仍填 `refs/heads/main`。Host 不更新本地跟踪分支 |
+| `https://github.com/OWNER/REPOSITORY.git` | 无交互 HTTPS 读取，不调用凭据助手，适用于公开仓库 |
+| `git@github.com:OWNER/REPOSITORY.git` | SSH 读取。运行后台的账号须已独立验证主机密钥，后台进程须能使用已授权的 SSH agent。仅可信抓取进程使用 `SSH_AUTH_SOCK`，不转发给 Cell 或项目程序 |
+
+SSH 使用严格主机密钥检查、批处理和公钥认证，不加载个人 SSH 配置。不要在授权文件、URL 或消息中写密钥。终端能访问仓库不保证后台同样可用。检查 `PROJECT_UNAVAILABLE` 时核对后台环境、授权分支、指定版本和源码限制。
+
+省略 `revision` 时取授权分支头，指定时仅接受可达的完整 40 位小写提交号。Host 不采集未提交修改。原生 CLI 得到临时、独立的单提交 Git 仓库，保留文件执行位，完工前检查跟踪文件的原始内容。若要补充工具链，可在授权中加 `tools`，值为 1–12 个受信任工具目录的真实绝对路径。目录只读并加入执行路径，不要授予包含凭据或个人资料的目录。
+
+## 临时部署
+
+使用独立目标，在上述授权中增加 `"staging":true`。只有原目标要求部署时才选它。部署授权要求实际部署，即使用 `inspect` 也一样。普通检查使用省略该字段的授权。
+
+| 场景 | 配置和验收 |
+| --- | --- |
+| Mac 临时服务 | `host-cli` 只加 `staging`。原生 CLI 在临时回环端口部署。Host 独立核对 TLS、HTTPS GET 和停服后端口拒绝连接。要求 `remote=false`、`ports_closed=true` |
+| 独立远程预览 | 原生授权另加 `"preview_domain":"preview.example.invalid"`，实际使用时换成专用非生产域名。探测只公开 `remote=true`。Host 给每次任务分配新子域名，撤回后再次请求同一路径，要求 `withdrawn_status` 为 404 或 410 |
+| 隔离 Linux | `isolated-linux` 加 `report=true` 与 `staging=true`。构建器、应用、TLS 网关与验证客户端分开。检查实际 HTTPS 请求、端口关闭、部署容器回收与构建器清理。可选 `connection` 是 Host 私有 Podman 连接别名，仅用于部署侧，不等同于公开远程预览 |
+
+远程预览需要预先可用的专用工具、服务商权限、域名与 TLS 配置。预览可能公开并产生费用。配置字段不会创建账号或开通云资源。使用前确认目标环境允许创建、验证和删除一次性资源。无法确认清理时，先在服务商侧核对，禁止因超时重发。DNS 或 TLS 错误不能证明已经撤回。
+
+完成后检查[执行报告](PROTOCOL.md#执行报告)里的 `deployment`。要求 `tls_verified=true`、`removed=true`，核对实际 `path`、HTTP 2xx/3xx、`bytes`、`response_sha256` 与目标。原生 CLI 自主选择 Shell 命令，步骤只有 `run` 和 `verify`。Linux 部署另有 `deploy` 步骤。HTTPS 探针只能证明被观测路径的响应，业务结果和资源清理仍要独立检查。
+
+## 其他输入和运行环境
+
+- 对 `macos` 或 `isolated-linux`，设置 `input=cell` 让 DSH 按 `bundle_instructions` 提供脱敏文本包。省略 `input` 时，先把可信文本副本放在私有的 `private/projects/sample/` 下。两种来源互斥，无需新挂载。
+- `isolated-linux` 要求本地 Podman 运行且镜像已备齐工具与依赖。用 `podman image inspect --format '{{.Id}}' IMAGE` 核对镜像，把去掉 `sha256:` 的 64 位小写十六进制 ID 填入 `image`。临时部署还需要 Node 和 OpenSSL。引擎连接不向 Cell 或模型开放。
 
 ## 需要本人处理时
 
@@ -47,12 +88,28 @@ DSH 可以自动补交测试证据。只有 Host 能恢复登录或产品方向�
 
 ## 文件与执行限制
 
-Cell 输入为 UTF-8 JSON 对象，键为相对路径，值为非空文件文本，最多 1000 个文件、连同目录最多 3000 项、原包最多 4 MiB。禁止隐藏路径、指令文件、链接、目录穿越、冲突名称和常见敏感格式。Host 自备输入上限 32 MiB、3000 项、单个文件 4 MiB。过滤不能识别所有秘密，发送方必须先脱敏。把源文件交给执行器意味着其中的内容可能进入模型上下文。
+Git 输入最多 20,000 个文件和目录、总计 100 MiB、单文件 16 MiB。支持二进制和空文件，拒绝链接、子模块、Git LFS 指针和不安全配置。Cell 文本输入为相对路径到非空文件内容的 UTF-8 JSON 对象，最多 1000 个文件、连同目录最多 3000 项、原包最多 4 MiB。Host 私有文本副本上限 32 MiB、3000 项、单个文件 4 MiB。文本输入禁用隐藏路径、指令文件和链接。过滤不能识别所有秘密，源代码和工具输出可能进入模型上下文。
 
 仅保留普通非可执行数据文件，允许 `.md .txt .json .csv .tsv .log .diff .patch`，合计至多 2 MiB、含目录最多 32 项。回传使用最多 4 MiB 的只读 JSON 文本映射。文件与摘要都是不可信数据，不自动执行或应用。检查 `returned_path` 所指文件的 SHA-256，独立核对内容。历史回执、输入包和输出会占用本机存储。
 
 Linux 交付文件须直接放在输出目录。文件名用 ASCII 字母或数字开头，其余字符只允许 ASCII 字母、数字和 `._-`，全名不超过 181 字节。内容可用中文。
 
-每个工作进程串行执行。每小时额度按派发轮次计算，补充和恢复也占额度。Mac 每轮最多 15 分钟。Linux 每轮最多 20 分钟、40 次模型决策和每条命令 125 秒。模型调用可能计费。不同阶段的退出码和摘要可在 `python3 -EsB bin/mail.py status DELIVERY_ID` 查看，默认不输出任务正文或原始命令。
+每个工作进程串行执行。每小时额度按派发轮次计算，补充和恢复也占额度。原生 CLI 默认每轮 30 分钟，受限 `macos` 为 15 分钟。Linux 默认每轮 20 分钟、最多 40 次模型决策，常规检查命令限制为 125 秒。模型调用可能计费。用 `python3 -EsB bin/mail.py status DELIVERY_ID --watch` 查看状态变化和命令摘要，默认不输出任务正文或原始命令。
 
-检测到未知执行结果时，保留原任务并由 Host 先核实。SIGKILL、宿主关机等情况下不能保证立即清理。容器带有独立限时，仍须核对引擎状态。需要真实远端或生产权限时应明确停在边界，原始授权不会被文字请求改变。
+检测到未知执行结果时，保留原任务并由 Host 先核实。强制终止进程或关机后无法保证立即清理，须独立核查临时进程、容器和预览资源。文字请求不能改变授权边界。
+
+### Host 管理的预览驱动
+
+[Cloudflare Worker 示例](examples/worker-preview/README.md)提供一个可独立安装的静态预览驱动。它运行在 Host，插件不内置任何业务任务或服务商凭据。
+
+当服务商的登录只能留在 Host 时，可在 `preview_domain` 之外指定 `preview_driver`。它是 Host 私有、不可由 Cell 写入的 Python 脚本绝对路径。此模式只接受从 GitHub 匿名 HTTPS 取回的公开项目。可发布的是已核验提交中的原始 UTF-8 文件，最多 200 个、合计 1 MiB。模型只选相对路径，不能把任意命令、工作区改写的数据或云登录交给驱动。驱动作为可信后端独立运行。普通原生执行与 Mac 临时部署均不需要该脚本。
+
+驱动从标准输入读一份 JSON，标准输出只写一份 JSON。每次调用都有 `action` 和随机 `name`（`am-` 后接 20 位小写十六进制数）。驱动负责核实名称可用、持久保存资源归属并限制所有操作范围。
+
+| action | 输入及返回 |
+| --- | --- |
+| `publish` | 另有 `files` 对象，键为 URL 路径，值为文件内容。返回 `{"state":"live","host":"<name>.preview.example.invalid"}`。主机名必须在授权域下且首段为分配的名称。 |
+| `withdraw` | 撤回内容并保留可响应的入口，返回 `{"state":"withdrawn"}`。Host 对同一路径独立验证 404 或 410。 |
+| `delete` | 允许在任何阶段回收本次受管资源，必须确认删除后才返回 `{"state":"deleted"}`。重复删除应安全。 |
+
+只有在尚未发生写入时才能返回 `{"state":"auth"}` 请求登录。其他失败返回 `{"state":"error"}`。Host 在命令异常退出时仍尝试回收。进程被强制终止或服务商不可用时，要根据驱动保存的归属记录核对遗留资源。暂停任务不能证明环境已删除。Host 独立检查发布内容和撤回状态，删除结果依赖驱动对服务商的核验。

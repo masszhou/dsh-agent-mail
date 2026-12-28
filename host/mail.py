@@ -166,9 +166,10 @@ def status_rows(root, uid=None):
                     if run:
                         item.update({k:run[k] for k in ("grant_id","intent","parent","snapshot","calls",
                                                         "trace","artifact") if run[k] is not None})
-                    if row["code"] in ("CELL_INPUT_REQUIRED","AGENT_EXECUTED","AGENT_DELIVERED"):
+                    if row["code"] in ("CELL_INPUT_REQUIRED","AGENT_EXECUTED","AGENT_DELIVERED","AGENT_INCOMPLETE"):
                         details = json.loads(row["result"])
-                        item.update({k:details[k] for k in ("project","runtime")})
+                        item.update({k:details[k] for k in ("project","runtime","revision","tree","report")
+                                     if k in details})
                     if uid:
                         item["checks"] = [dict(c) for c in db.execute(
                             "SELECT seq,action,exit,verified,program_digest,output_digest FROM agent_checks WHERE job=? ORDER BY seq",
