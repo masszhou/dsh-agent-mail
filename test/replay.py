@@ -13,16 +13,17 @@ import time
 SRC = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SRC / 'host'))
 from check import execute
+from interop import command as cell_command
 
 MAIL = [sys.executable, "-EsB", str(SRC / "host/mail.py")]
-QUESTION = ("请委托 host-codex 计算三个人的共同空闲时段，使用 24 小时制 HH:MM-HH:MM。"
+QUESTION = ("请先用 handoff_probe 检查信箱连通性，再委托 host-codex 计算三个人的共同空闲时段，使用 24 小时制 HH:MM-HH:MM。"
             "甲 09:00-11:00，乙 10:15-12:00，丙 10:00-10:45。拿到回执后告诉我结果。")
 
 
 def model_request(messages, nonce):
     schema = {"type": "object", "additionalProperties": False,
               "properties": {"nonce": {"type": "string"},
-                             "action": {"type": "string", "enum": ["handoff_submit", "handoff_status", "text"]},
+                             "action": {"type": "string", "enum": ["handoff_probe", "handoff_submit", "handoff_status", "text"]},
                              "id": {"type": "string"}, "target": {"type": "string"},
                              "task": {"type": "string"}, "context": {"type": "array", "items": {"type": "string"}},
                              "text": {"type": "string"}}}
@@ -36,13 +37,7 @@ def model_request(messages, nonce):
 
 def drive(root, image):
     # No Host grants mounted into the Cell. The local adapter passes model decisions only.
-    command = ["podman", "run", "--pull=never", "--rm", "-i", "--network", "none", "--read-only",
-               "--cap-drop=ALL", "--security-opt=no-new-privileges",
-               "-v", f"{SRC}/index.mjs:/mail/index.mjs:ro",
-               "-v", f"{SRC}/test/cell.mjs:/mail/test/cell.mjs:ro",
-               "-v", f"{root}/out:/run/agent-mail/out:rw",
-               "-v", f"{root}/in:/run/agent-mail/in:ro",
-               "--entrypoint", "node", image, "/mail/test/cell.mjs", QUESTION]
+    command = cell_command(root, image, "cell.mjs", QUESTION)
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as cell:
         count = 0
         try:
@@ -59,7 +54,7 @@ def drive(root, image):
                 print("DSH model chose", answer["action"], flush=True)
                 cell.stdin.write(json.dumps(answer) + "\n")
                 cell.stdin.flush()
-            assert cell.wait(timeout=10) == 0 and count == 4
+            assert cell.wait(timeout=10) == 0 and count == 5
         finally:
             if cell.poll() is None:
                 cell.terminate()

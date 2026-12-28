@@ -1,12 +1,34 @@
 {
   "name": "dsh-agent-mail",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "Delegate tasks from DSH and collect answers through a Host-controlled mailbox",
-  "repository": { "type": "git", "url": "git+https://github.com/masszhou/dsh-agent-mail.git" },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/masszhou/dsh-agent-mail.git"
+  },
   "license": "MIT",
-  "engines": { "node": ">=22.13", "dsh": "=0.3.0-rc.4" },
-  "exports": { ".": "./index.mjs", "./package.json": "./package.json", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg" },
-  "files": ["index.mjs", "cordis.patch.yml", "locale/", "icon.svg"],
-  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+  "engines": {
+    "node": ">=22.13",
+    "dsh": "=0.3.0-rc.4"
+  },
+  "exports": {
+    ".": "./index.mjs",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./mailbox": "./client.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "cordis.patch.yml",
+    "locale/",
+    "icon.svg",
+    "client.mjs"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
 }

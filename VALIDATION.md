@@ -1,24 +1,31 @@
 # 验证
 
-## 无网络测试
+## 无网络、无模型
+
+在可信源码副本运行。使用 Node 22.13+ 与 Python 3.11+。测试生成临时信箱。
 
 ```sh
 node --test test/*.test.mjs
-python3 -m unittest discover -s test
+python3 -B -m unittest discover -s test
+python3 -B test/endurance.py
+python3 -B test/benchmark.py
 ```
 
-覆盖投递、状态、去重、链接和畸形输入拒绝、权限参数拒绝、目标限制、调用限额、敏感格式过滤、中断、超时、撤销、重启恢复及可选处理器。
+- 单元测试覆盖双向握手、格式与权限边界、投递、重复件、敏感格式、中断、撤销、拒绝记录迁移和回执重建。
+- endurance 在独立 Node 进程中握手、重复投递、取回结果。Python 用确定性回答替身，周期性重开信箱和客户端、删除一份测试回执，最后检查数据库一致性。长测可加 `--seconds 21600 --interval 45`。只运行命令并不表示长测通过，须检查退出码与末行的 complete 和 integrity。
+- benchmark 分开测量空闲轮询、目录复查、内容审计和新件处理。合成历史 5000 件、五轮中位数的一次本地实验中，0.2 每次空闲轮询读取 10000 份文件，约 307 毫秒。0.3 热轮询读取 0 份，约 0.01 毫秒。每五秒目录复查约 21 毫秒，每五分钟完整审计仍读取 10000 份，约 370 毫秒。新件连同替身回执约 29 毫秒。读数指 Router 的请求和快照读取，排除目录元数据。结果随文件系统和负载变化，不含模型和等待轮询时间。
 
 ## 跨进程实测
 
-需要已安装的 Podman、可信本地 DSH 镜像（含构建完成的 /opt/dsh）和已登录的 Codex CLI。将示例镜像名替换为本地镜像。请从可信源码目录运行。
+需要 Podman 与可信本地 DSH rc.4 镜像，含构建完成的 /opt/dsh。替换示例镜像名。脚本使用一次性无网络容器，真实原生工具注册表、只读回执挂载和合成数据。
 
 ```sh
-python3 test/replay.py localhost/example-dsh:latest
+python3 -B test/interop.py localhost/example-dsh:latest
+python3 -B test/replay.py localhost/example-dsh:latest
 ```
 
-脚本创建私有临时信箱和无网络的临时 Cell。DSH 使用真实 Agent Loop、原生工具注册表、jobs 完成唤醒和一个测试模型适配器。适配器通过标准输入输出调用独立的 Codex 模型选择工具，不读取已有 Cell 的配置。Host 处理器另起一次 Codex 执行。成功路径共五次模型调用，可能计费。
+第一条无需模型，验证正常、忙碌、停服、挂错回执目录和卸载。第二条只在配置好已登录的指定 Codex CLI 的 Mac 上按需执行，**成功路径共六次模型调用，可能计费**。DSH 使用真实 Agent Loop、jobs 完成唤醒和测试适配器。适配器在容器外调用独立模型决定每步动作。Host 另起一次只读 Codex 执行。模型调用需要主机网络。
 
-验收样本为三人排班。模型自行选择提交工具，DSH 在收到完成通知后按同一编号查询，并回答「10:15–10:45，共 30 分钟」。Host 记录一次 accepted、dispatching、running、completed，无重复调用或人工提醒。回执挂载写入被拒绝，卸载后两个工具消失。
+验收样本为三人排班。模型先探测，再提交并结束本轮。DSH 收到完成通知后按同一编号查询并回答「10:15–10:45」。Host 记录一次 accepted、dispatching、running、completed，无重复执行或人工提醒。卸载后三个工具消失。
 
-此实验不覆盖长期运行的 Cell、其他模型提供商、睡眠唤醒和系统通知送达。无需访问真实项目。
+这些实验不覆盖长期运行的真实 Cell、其他模型提供商、睡眠唤醒和系统通知送达。无需访问真实项目。

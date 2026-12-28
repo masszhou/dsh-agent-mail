@@ -44,7 +44,7 @@ def serve(root):
     signal.signal(signal.SIGINT, stop)
     try:
         while not router.stopping:
-            router.scan()
+            router.scan(force=False)
             if not router.work():
                 time.sleep(1)
     finally:
@@ -117,6 +117,8 @@ def unaccepted(root, db, uid, pending):
     for path in (root/"out").iterdir():
         if not re.fullmatch(UUID + r"\.json", path.name) or (uid and uid != path.stem):
             continue
+        if db.execute("SELECT 1 FROM rejected WHERE id=?", (path.stem,)).fetchone():
+            continue
         if db.execute("SELECT 1 FROM deliveries WHERE id=?", (path.stem,)).fetchone():
             continue
         try:
@@ -166,6 +168,13 @@ def main():
     if cmd == "status" and root == DEFAULT:
         launch(root, cmd)
     db = connect(root)
+    if cmd == "status" and uid:
+        rejected = db.execute("SELECT code FROM rejected WHERE id=?", (uid,)).fetchone()
+        if rejected:
+            print(json.dumps({"id":uid, "state":"rejected", "code":rejected["code"]}))
+            if not db.execute("SELECT 1 FROM deliveries WHERE id=?", (uid,)).fetchone():
+                db.close()
+                return
     if cmd == "cancel":
         with db:
             if not db.execute("SELECT id FROM jobs WHERE id=? AND state IN ('accepted','dispatching','running')",

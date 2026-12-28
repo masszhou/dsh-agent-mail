@@ -115,10 +115,10 @@ class Delivery(unittest.TestCase):
         self.evidence(issue_verified=False)
         self.send()
         self.restart()
-        def partial(path, data):
+        def partial(path, data, **kwargs):
             if data['state'] == 'blocked':
                 raise OSError()
-            router.write_original(path, data)
+            router.write_original(path, data, **kwargs)
         with patch.object(router, 'write_original', router.write, create=True), patch.object(router, 'write', partial):
             with self.assertRaises(OSError):
                 self.r.work()
@@ -329,4 +329,79 @@ r.work()"""
         self.assertIn("unknown", self.receipt.read_text())
         self.assertNotIn("Ignored", self.receipt.read_text())
         self.restart()
+        self.assertFalse(self.r.work())
+
+    def test_denial_is_durable_even_if_previous_later_completes(self):
+        self.generic()
+        early = self.send(id=uid(), previous=self.req["id"])
+        rejection = early.with_suffix('.reject')
+        self.assertIn("BAD_PREVIOUS", rejection.read_text())
+        self.r.work()
+        rejection.unlink()
+        self.restart()
+        self.r.scan()
+        self.assertFalse(self.r.work())
+        self.assertFalse(early.exists())
+        self.assertIn("BAD_PREVIOUS", rejection.read_text())
+        self.assertEqual(len(self.executions), 1)
+        # A new explicit round with a new UUID can still run.
+        self.generic(id=uid(), previous=self.req["id"])
+        self.assertTrue(self.r.work())
+        self.assertEqual(len(self.executions), 2)
+
+    def test_first_rejection_binds_id_without_storing_sensitive_content(self):
+        self.generic(task="Authorization: Bearer " + "x"*20)
+        rejection = self.receipt.with_suffix(".reject")
+        self.assertIn("SENSITIVE_INPUT", rejection.read_text())
+        self.assertNotIn("x"*20, " ".join(self.r.db.iterdump()))
+        rejection.unlink()
+        self.r.scan()
+        self.assertIn("SENSITIVE_INPUT", rejection.read_text())
+        self.generic(task="Changed to a different task")
+        self.assertFalse(self.r.work())
+        self.assertFalse(self.receipt.exists())
+
+    def test_old_rejection_receipt_is_imported_on_upgrade(self):
+        self.generic()
+        self.r.work()
+        retry = uid()
+        rejection = self.root/"in"/(retry+".reject")
+        router.write(rejection, {"id":retry,"code":"BAD_PREVIOUS"})
+        self.r.db.execute("DROP TABLE IF EXISTS rejected")
+        self.r.db.commit()
+        self.restart()
+        self.send(id=retry,previous=self.req["id"])
+        self.assertFalse(self.r.work())
+        self.assertEqual(len(self.executions), 1)
+
+    def test_denial_repaired_from_database_while_corrupt_legacy_fails_closed(self):
+        self.generic(task="Authorization: Bearer " + "x"*20)
+        denial = self.receipt.with_suffix(".reject")
+        denial.write_bytes(b'bad'*1024)
+        self.restart()
+        self.assertIn("SENSITIVE_INPUT", denial.read_text())
+        self.r.close()
+        self.r = None
+        other = self.root/'in'/(uid()+'.reject')
+        other.write_text('broken')
+        with self.assertRaisesRegex(ValueError, 'legacy denial'):
+            router.Router(self.root,self.route)
+        other.unlink()
+        self.restart()
+        self.assertFalse(self.r.work())
+
+    def test_repair_oversized_reply_and_replace_link_without_following(self):
+        self.generic()
+        self.r.work()
+        self.receipt.write_bytes(b'x'*16385)
+        self.restart()
+        self.assertIn("completed", self.receipt.read_text())
+        self.receipt.unlink()
+        other = self.root/'private'/'unrelated'
+        other.write_text("unchanged")
+        self.receipt.symlink_to(other)
+        self.restart()
+        self.assertFalse(self.receipt.is_symlink())
+        self.assertEqual(other.read_text(), "unchanged")
+        self.assertIn("completed",self.receipt.read_text())
         self.assertFalse(self.r.work())

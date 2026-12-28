@@ -7,14 +7,18 @@ import re
 import sqlite3
 import subprocess
 import tempfile
+import time
 from datetime import datetime, timezone, timedelta
 
 from check import decode, execute, read_file
+from discovery import Discovery
+from scanner import Outbox, stamp
 from policy import HANDLERS, TARGET, valid_text, sensitive, validate
 
 UUID = r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}"
 STAMP = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"
 KEYS = {"v", "id", "target", "task", "context", "created_at", "expires_at"}
+REJECTIONS = {"ID_CONFLICT", "SENSITIVE_INPUT", "BAD_PREVIOUS"}
 RETRYABLE = {"blocked", "expired", "failed", "cancelled", "completed", "rejected"}
 
 
@@ -45,18 +49,27 @@ def parse(raw, uid, clock):
     return data
 
 
-def write(path, data):
+def write(path, data, *, repair=False):
     raw = canonical(data).encode()
     try:
         if read_file(path, 16384) == raw:
             return
     except FileNotFoundError:
         pass
+    except ValueError:
+        # Only Host-owned projections are replaceable. Never open a link target.
+        if not repair:
+            raise
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        f.write(raw)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(f.name, path)
+        try:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+            f.close()
+            os.replace(f.name, path)
+        finally:
+            if os.path.exists(f.name):
+                os.unlink(f.name)
 
 
 def init(root):
@@ -80,6 +93,11 @@ def connect(root):
       CREATE TABLE IF NOT EXISTS events(
         job TEXT, seq INTEGER, state TEXT, code TEXT, stamp TEXT, PRIMARY KEY(job,seq));
       CREATE TABLE IF NOT EXISTS cancel(job TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS rejected(id TEXT PRIMARY KEY, code TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS jobs_by_key ON jobs(task_key);
+      CREATE INDEX IF NOT EXISTS jobs_by_state ON jobs(state);
+      CREATE INDEX IF NOT EXISTS deliveries_by_job ON deliveries(job);
+      CREATE INDEX IF NOT EXISTS events_by_state_stamp ON events(state,stamp);
     """)
     return db
 
@@ -101,13 +119,53 @@ class Router:
         except OSError:
             self.lock.close()
             raise
-        self.db = connect(root)
+        try:
+            self.db = connect(root)
+            try:
+                self.initialize(root, route, clock, runner, notify)
+            except BaseException:
+                self.db.close()
+                raise
+        except BaseException:
+            self.lock.close()
+            raise
+
+    def initialize(self, root, route, clock, runner, notify):
         self.root, self.route = root, route
         self.clock, self.runner, self.notify = clock, runner, notify
         self.stopping = False
+        self.discovery = Discovery(root, route, clock=clock, write=write, uuid=UUID, timestamp=STAMP)
+        self.outbox = Outbox(root/"out", UUID + r"\.json")
+        self.inbox_stamp = None
+        self.next_audit = 0
+        self.snapshots = set()
+        self.import_rejections()
         for row in self.db.execute("SELECT id FROM jobs WHERE state IN ('dispatching','running')").fetchall():
             self.change(row["id"], "unknown", "INTERRUPTED", "host")
         self.publish()
+
+    def import_rejections(self):
+        # Pre-upgrade Hosts kept denials only in the Host-owned reply directory.
+        # Import before scanning out/, even if a command already initialized the schema.
+        with self.db:
+            for file in (self.root/"in").glob("*.reject"):
+                if not re.fullmatch(UUID, file.stem):
+                    continue
+                if self.db.execute("SELECT 1 FROM rejected WHERE id=?", (file.stem,)).fetchone():
+                    continue
+                try:
+                    row = decode(read_file(file, 512))
+                except (ValueError, RecursionError, OSError):
+                    raise ValueError("Invalid legacy denial. Check the private inbox.") from None
+                if (not isinstance(row, dict) or set(row) != {"id", "code"} or row["id"] != file.stem
+                        or not isinstance(row["code"], str) or row["code"] not in REJECTIONS):
+                    raise ValueError("Invalid legacy denial. Check the private inbox.")
+                self.db.execute("INSERT OR IGNORE INTO rejected VALUES (?,?)", (file.stem,row["code"]))
+            # An old implementation could have accepted a previously rejected retry.
+            # Never cancel a legitimate original when a *different* packet reused its ID.
+            for row in self.db.execute("""SELECT j.id,r.code FROM jobs j JOIN rejected r ON r.id=j.id
+                                          WHERE j.state='accepted' AND r.code!='ID_CONFLICT'""").fetchall():
+                self.transition(row["id"], "rejected", row["code"], "dsh")
 
     def close(self):
         self.db.close()
@@ -123,15 +181,37 @@ class Router:
             self.transition(uid, state, code, actor, result)
         self.publish(uid)
 
-    def publish(self, uid=None):
-        rows = self.db.execute("""SELECT d.id AS delivery,j.* FROM jobs j JOIN deliveries d ON d.job=j.id
-                                WHERE ? IS NULL OR j.id=?""", (uid, uid)).fetchall()
+    def publish_denial(self, uid, code):
+        name = uid + ".reject"
+        self.snapshots.add(name)
+        write(self.root/"in"/name, {"id": uid, "code": code}, repair=True)
+
+    def reject(self, uid, code):
+        # No rejected request body, digest, or model output is stored.
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO rejected VALUES (?,?)", (uid,code))
+        self.publish_denial(uid, code)
+        return code
+
+    def publish(self, uid=None, *, delivery=None):
+        sql = "SELECT d.id AS delivery,j.* FROM deliveries d JOIN jobs j ON d.job=j.id"
+        if delivery is not None:
+            rows = self.db.execute(sql + " WHERE d.id=?", (delivery,))
+        elif uid is not None:
+            rows = self.db.execute(sql + " WHERE d.job=?", (uid,))
+        else:
+            rows = self.db.execute(sql)
+            self.next_audit = time.monotonic() + 300
+            for denial in self.db.execute("SELECT id,code FROM rejected"):
+                self.publish_denial(denial["id"], denial["code"])
         for row in rows:
             receipt = dict(v=2, id=row["delivery"], job=row["id"], seq=row["seq"], state=row["state"],
                            code=row["code"], next=row["actor"], updated_at=row["updated"])
             if row["result"] is not None:
                 receipt["result"] = row["result"]
-            write(self.root/"in"/(row["delivery"]+".json"), receipt)
+            name = row["delivery"] + ".json"
+            self.snapshots.add(name)
+            write(self.root/"in"/name, receipt, repair=True)
             if row["state"] in ("unknown", "needs_decision", "failed") and row["actor"] == "host":
                 with self.db:
                     first = self.db.execute("UPDATE jobs SET notified=1 WHERE id=? AND notified=0",
@@ -144,15 +224,18 @@ class Router:
 
     def accept(self, data):
         uid = data["id"]
+        rejected = self.db.execute("SELECT code FROM rejected WHERE id=?", (uid,)).fetchone()
+        if rejected:
+            return rejected["code"]
         raw = canonical(data)
         digest = hashlib.sha256(raw.encode()).hexdigest()
         seen = self.db.execute("SELECT * FROM deliveries WHERE id=?", (uid,)).fetchone()
         if seen:
             if seen["digest"] != digest:
-                return "ID_CONFLICT"
+                return self.reject(uid, "ID_CONFLICT")
             return "DUPLICATE"
         if sensitive(data):
-            return "SENSITIVE_INPUT"
+            return self.reject(uid, "SENSITIVE_INPUT")
         identity = [data["target"], data["task"], data["context"]]
         key = hashlib.sha256(canonical(identity).encode()).hexdigest()
         last = self.db.execute("SELECT * FROM jobs WHERE task_key=? ORDER BY rowid DESC LIMIT 1",
@@ -162,7 +245,7 @@ class Router:
         link = last and (not previous or previous == last["previous"])
         if previous and not link and (
                 not last or previous != last["id"] or last["state"] not in RETRYABLE):
-            return "BAD_PREVIOUS"
+            return self.reject(uid, "BAD_PREVIOUS")
         job = last["id"] if link else uid
         with self.db:
             if not link:
@@ -173,26 +256,48 @@ class Router:
                 else:
                     self.transition(uid, "accepted", "ACCEPTED", "host")
             self.db.execute("INSERT INTO deliveries VALUES(?,?,?)", (uid, digest, job))
-        self.publish(job)
+        self.publish(delivery=uid)
         return "LINKED" if link else "NEW"
 
-    def scan(self):
-        for file in sorted((self.root/"out").iterdir()):
-            if not re.fullmatch(UUID + r"\.json", file.name):
-                continue
+    def scan(self, *, force=True):
+        """A service poll uses directory hints. Explicit scans also inspect in-place edits."""
+        self.discovery.poll()
+        for file, key in self.outbox.changed(force=force):
             try:
                 raw = read_file(file)
                 data = parse(raw, file.stem, self.clock())
             except (OSError, ValueError, RecursionError, OverflowError):
                 continue
-            result = self.accept(data)
-            if result in ("ID_CONFLICT", "BAD_PREVIOUS", "SENSITIVE_INPUT"):
-                # Separate rejection, never overwrite the first valid delivery.
-                write(self.root/"in"/(file.stem+".reject"), {"id": file.stem, "code": result})
-        self.publish()
+            self.accept(data)
+            self.outbox.remember(file, key)
+        current = stamp((self.root/"in").stat())
+        if time.monotonic() >= self.next_audit:
+            self.publish()
+        elif current != self.inbox_stamp:
+            missing = self.snapshots.difference(os.listdir(self.root/"in"))
+            for name in missing:
+                if name.endswith(".reject"):
+                    uid = name[:-7]
+                    row = self.db.execute("SELECT code FROM rejected WHERE id=?", (uid,)).fetchone()
+                    if row:
+                        self.publish_denial(uid, row["code"])
+                else:
+                    self.publish(delivery=name[:-5])
+        self.inbox_stamp = current
 
     def cancelled(self, uid):
         return bool(self.db.execute("SELECT 1 FROM cancel WHERE job=?", (uid,)).fetchone())
+
+    def check_worker(self, uid):
+        if self.stopping or self.cancelled(uid):
+            return True
+        # The model stream calls this at least every 250 ms, so discovery also works
+        # during a long turn. Discovery failure must not invalidate an active turn.
+        try:
+            self.discovery.poll(busy=True)
+        except OSError:
+            pass
+        return False
 
     def work(self):
         row = self.db.execute("SELECT * FROM jobs WHERE state='accepted' ORDER BY rowid LIMIT 1").fetchone()
@@ -232,7 +337,7 @@ class Router:
         try:
             answer = self.runner(self.root, self.route["binary"], {"input": data, "build": handler.build},
                                  lambda: self.change(uid, "running", "RUNNING"),
-                                 lambda: self.stopping or self.cancelled(uid))
+                                 lambda: self.check_worker(uid))
             outcome = handler.finish(answer, data, config)
         except Exception:
             self.change(uid, "unknown", "EXEC_UNCERTAIN")

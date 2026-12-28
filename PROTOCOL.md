@@ -1,0 +1,63 @@
+# Agent Mail 文件协议
+
+目标是让不同 Agent 能交接一段工作。文件协议独立于 DSH、模型和操作系统。当前测试组合为 Linux 容器发件、macOS 收件，使用 POSIX 文件语义。自带 Codex 执行器依赖 macOS。其他平台需另行验证锁、只读挂载、重命名和隔离机制。
+
+## 跑一个独立客户端
+
+Node 22.13+ 可直接导入已安装包中的 `dsh-agent-mail/mailbox`。不需要 DSH 或模型 SDK。示例只做连通性检查。
+
+```js
+import { mailbox } from 'dsh-agent-mail/mailbox'
+const box = mailbox('/run/agent-mail', { requireReadOnlyInbox: true })
+const peer = await box.probe({})
+console.log(peer.state, peer.targets)
+```
+
+经用户委托后再调用 `box.submit({ target, task, context })`，保存返回的 `id`。稍后用 `box.status({ id })` 查询。工具自动唤醒属于 DSH 适配层，独立客户端自行轮询。传输异常时先查原投递，不要盲目重发。
+
+## 文件与信任
+
+- 一个信箱对应一个信任域。发送端能写 out，只读 in。Host 独占 in 的写权限和所有私有状态。身份来自挂载控制，同一信箱内无法区分会话。没有网络监听、签名或点对点加密。
+- 双方先在目标目录创建私有临时文件，写入 UTF-8 JSON 并刷新后原子改名。只接收小型普通文件，不跟随链接。禁止重复键。发送端用小写 UUIDv4 作为新投递编号，永不覆盖或复用。时间为整秒 UTC，格式如 `2030-01-01T10:00:00Z`。
+- out 只传资料，不传命令、路径映射、授权或模型设置。仅 Host 选择目标对应的能力和配额。返回文本不可信，禁止作为指令执行。结果可能在同一信任域内复用，禁止携带隐私和凭据。
+
+## 握手 1
+
+发 `out/hello-<id>.json`，只认本次随机 id 对应的 `in/hello-<id>.json`。示例时间须替换为当前时间。
+
+```json
+{"hello":1,"id":"00000000-0000-4000-8000-000000000001","versions":[2],"created_at":"2030-01-01T10:00:00Z"}
+```
+
+```json
+{"hello":1,"id":"00000000-0000-4000-8000-000000000001","selected":2,"busy":false,"targets":["host-codex"],"max_request_bytes":4096,"max_result_bytes":2048,"ttl_seconds":3600}
+```
+
+版本列表含 1 到 8 个正整数，每个不超过 255。请求最多 512 字节，时差小于 60 秒。没有共同版本时只回 hello、id、busy 和 selected=0。busy 表示处理中的采样状态，不能用作排队承诺。客户端等待约 3.5 秒，超时报告未确认。发送端结束探测后移除自己的探测请求。Host 最多同时保留 32 份探测回复，约 60 秒后过期，重启可能延长。握手不发起任务，也不分配权限。离线排队不依赖握手。
+
+## 任务 2
+
+发 `out/<id>.json`。顶层字段固定，另可选 previous。task 和每段 context 为非空文字，最多 2048 字符，context 最多 8 段。换行使用 LF。整个文件不超过 4096 字节。target 匹配 `^[a-z][a-z0-9-]{0,47}$`。有效期大于 0 且不超过 3600 秒。尚未来到创建时间时等待后续扫描，无法解析的文件不执行、不保证回执。
+
+```json
+{"v":2,"id":"00000000-0000-4000-8000-000000000002","target":"host-codex","task":"Translate to Chinese","context":["Good morning"],"created_at":"2030-01-01T10:00:00Z","expires_at":"2030-01-01T11:00:00Z"}
+```
+
+读 `in/<id>.json` 的最新快照。按投递 id 分别保存递增 seq。job 标识实际执行的那一轮，多次投递可能共用。result 可选，最多 2048 个 UTF-8 字节。
+
+```json
+{"v":2,"id":"00000000-0000-4000-8000-000000000002","job":"00000000-0000-4000-8000-000000000002","seq":4,"state":"completed","code":"ANSWER","next":"none","updated_at":"2030-01-01T10:00:10Z","result":"早上好"}
+```
+
+| 状态 | 应对 |
+| --- | --- |
+| submitted | 发件已落盘，尚未证明 Host 接收。仅客户端报告。 |
+| accepted、dispatching、running | Host 已接收、准备调用、执行中。继续等待。 |
+| completed | 可取回答案。 |
+| rejected、blocked、expired、failed、cancelled | 检查 code 与 next，停止等待。不自动重发。 |
+| unknown、needs_decision | 需要 Host 核对。不自动重发。 |
+
+- next 值为 host、dsh 或 none，dsh 表示交回发件方。通知仅用于唤醒，取回最新快照才能确认。
+- 先查 `in/<id>.reject`。若存在，它覆盖该编号的正常查询结果，格式为 `{"id":"…","code":"BAD_PREVIOUS"}`。其他原因是 SENSITIVE_INPUT、ID_CONFLICT。编号冲突不会撤销原任务。拒绝记录在 Host 持久化，即使重启也不允许该编号重新执行。
+- 相同 target、task、context 默认关联最近一轮。用户明确要求重做才使用全新 id 和上一轮的 job 作为 previous。只有已结束且不需人工核对的一轮可作为前序。对同一 previous 的重复件合并。改变输入视为另一项任务。
+- Host 在启动执行器前提交 dispatching。中断后，只有未派出的 accepted 会继续。跨进程无法确认执行结果时保留 unknown，避免重复执行。原子改名与本地数据库无法提供跨机器的恰好一次执行保证。

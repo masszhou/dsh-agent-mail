@@ -1,26 +1,12 @@
 // Run in a disposable DSH image. Real agent loop and jobs, model supplied over stdin.
 import { createInterface } from 'node:readline'
 import assert from 'node:assert/strict'
-import { writeFile } from 'node:fs/promises'
-import * as mail from '../index.mjs'
-const load = path => import('/opt/dsh/' + path + '/lib/index.js')
-const { Context } = await load('vendor/cordis')
-const ctx = new Context()
-const llm = await load('packages/llm/llm')
-for (const path of ['llm/llm', 'core/session-store', 'session/session-data-persisted', 'session/session-projection',
-  'core/system-prompt', 'core/tools', 'core/tool-registry-native', 'core/agent', 'core/agent-loop',
-  'jobs/jobs-local', 'jobs/tool-jobs']) {
-  const mod = await load('packages/' + path)
-  await ctx.plugin(mod.default ?? mod, {})
-}
-const fiber = await ctx.plugin(mail)
-assert(ctx.tools.get('handoff_submit'))
-await assert.rejects(writeFile('/run/agent-mail/in/forged', 'x'), e => e.code === 'EROFS' || e.code === 'EACCES')
+import { ctx, llm, unload } from './runtime.mjs'
 const question = process.argv[2]
 const input = createInterface({ input: process.stdin })
 const decisions = input[Symbol.asyncIterator]()
 let reply
-let step = 0, submitted, final
+let step = 0, probed = false, submitted, final
 const timeout = setTimeout(() => { console.error('TIMEOUT', step); process.exit(1) }, 360000)
 class Driver extends llm.LlmAdapter {
   async resolveModel(provider, model) { return { provider, id: model, name: model } }
@@ -31,16 +17,23 @@ class Driver extends llm.LlmAdapter {
       const msg = options.messages.findLast(m => m.role === 'tool')
       return JSON.parse(msg.content[0].text)
     }
-    if (step === 2) {
+    const phase = step - Number(probed)
+    if (phase === 1 && probed) {
+      const probe = last()
+      assert.equal(probe.state, 'reachable')
+      assert(probe.targets.includes('host-codex'))
+      console.log('probe', probe.state, probe.protocol)
+    }
+    if (phase === 2) {
       submitted = last()
       console.log('submit', submitted.id, submitted.created_at, Boolean(submitted.jobId))
       assert(submitted.jobId)
     }
-    if (step === 4) {
+    if (phase === 4) {
       final = last()
       console.log('status', JSON.stringify(final))
     }
-    assert(step <= 4)
+    assert(phase <= 4)
     const tools = ctx.tools.getAll().filter(t => t.name.startsWith('handoff_'))
       .map(({name, description, parameters}) => ({name, description, parameters}))
     const messages = options.messages.filter(m => ['user','tool','assistant'].includes(m.role)).map(m => ({
@@ -49,15 +42,19 @@ class Driver extends llm.LlmAdapter {
     console.log('MODEL ' + JSON.stringify({tools, messages}))
     const {action, id, target, task, context, text} = JSON.parse((await decisions.next()).value)
     let block = { type: 'text', text }
-    if (action === 'handoff_submit') {
+    if (action === 'handoff_probe') {
       assert.equal(step, 1)
+      probed = true
+      block = call(action, {})
+    } else if (action === 'handoff_submit') {
+      assert.equal(phase, 1)
       assert.equal(target, 'host-codex')
       block = call(action, {target, task, context})
     } else if (action === 'handoff_status') {
-      assert.equal(step, 3)
+      assert.equal(phase, 3)
       assert.equal(id, submitted.id)
       block = call(action, {id})
-    } else if (step === 4) reply = text
+    } else if (phase === 4) reply = text
     yield { type: 'block-start', index: 0, blockType: block.type }
     yield block.name ? { type: 'tool-call-delta', index: 0, id: block.id, name: block.name, argumentsDelta: block.arguments }
       : { type: 'text-delta', index: 0, text: block.text }
@@ -70,7 +67,7 @@ const agent = await ctx.agentLoop.create('mail-smoke', { provider: 'local', mode
 await new Promise((resolve, reject) => {
   ctx.on('agent/status', e => {
     if (e.agent !== agent || e.status !== 'idle') return
-    if (step === 2 && submitted?.jobId) return
+    if (step - Number(probed) === 2 && submitted?.jobId) return
     if (final) return resolve()
     const events = agent.session.snapshotEvents()
     console.error(events.slice(-8).map(e => e.type), events.filter(e => e.type === 'tool/result').map(e => e.data.message.content[0]?.text?.slice(0,200)))
@@ -85,8 +82,5 @@ assert.match(reply, /10:15.*10:45/s)
 console.log('DSH answer', reply)
 input.close()
 process.stdin.unref()
-await fiber.dispose()
-assert.equal(ctx.tools.get('handoff_submit'), undefined)
-assert.equal(ctx.tools.get('handoff_status'), undefined)
+await unload()
 clearTimeout(timeout)
-console.log('unloaded')

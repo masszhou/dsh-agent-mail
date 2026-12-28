@@ -20,7 +20,7 @@ mkdir "$root" && mkdir "$root/bin" &&
 
 初始化只运行一次。`status` 显示 `loaded worker active` 表示服务运行中，`unloaded worker inactive` 表示已停用。前台调试可用 `serve`，Ctrl-C 停止。不要和后台服务同时运行。登录前或休眠期间允许积压，请求一小时后过期。
 
-旧版升级须先停用和导出，保留原目录以便回退。v2 使用新的请求协议和独立数据库，不自动转发旧请求。清空待办后再切换，插件和 Host 一起更新。
+从 0.2 升级到 0.3 时，先确认没有执行中任务，停服，备份整个私有目录。用可信副本更新 bin 下全部 Python 文件，保留 route.json、in、out 与 private，再启动并升级插件。无需再次 init。首次启动会从 in 导入旧版拒绝记录，切勿提前删除。0.2 以前的协议需要另建信箱，先停用、导出并核对待办，不要混用。
 
 ## Cell
 
@@ -28,10 +28,10 @@ mkdir "$root" && mkdir "$root/bin" &&
 
 1. 备份 Compose 配置与 DSH profile。将 [compose.mail.yaml](compose.mail.yaml) 的两个绑定加入目标服务。该模板假定服务名为 dsh，按实际情况调整。避免挂载整个信箱目录，尤其是 bin、private、route.json 与 evidence。
 2. 确认该 Cell 空闲再重建 dsh 服务。重建会中断连接和内存任务。确认容器用户可向 `/run/agent-mail/out` 写文件、可读 `/run/agent-mail/in` 且无法写入后者。不要放宽父目录权限。
-3. 在「插件 → 发现」刷新已有索引并安装「任务委托」。如需首次添加索引，在「管理索引源」添加 `git+https://github.com/masszhou/dsh-plugin-index.git`。安装后检查新会话能看到两个工具。
+3. 在「插件 → 发现」刷新已有索引并安装「任务委托」。如需首次添加索引，在「管理索引源」添加 `git+https://github.com/masszhou/dsh-plugin-index.git`。安装后检查新会话能看到 handoff_probe、handoff_submit 和 handoff_status。
 4. 回退时在空闲窗口停用插件、停止 Mac 服务、移除两个绑定并重建该服务。仅停 Mac 服务时，插件仍能排队。
 
-每个信箱只接一个 Cell。能读写同一挂载的进程共享身份，回执也在 Cell 内共享。不要把同一个信箱挂给不互信的 Cell。无需开放端口。
+每个信箱只接一个 Cell。能读写同一挂载的进程共享身份，回执也在 Cell 内共享。通过握手能确认此刻双向可达，不能鉴别对方身份。目标别名会发给对端，请使用通用名称。不要把同一个信箱挂给不互信的 Cell。无需开放端口。
 
 ## 委托与回执
 
@@ -57,6 +57,10 @@ Mac 私有目录的 `route.json` 控制目标、CLI 路径和调用上限。默�
 
 | 情况 | 操作 |
 | --- | --- |
+| unconfigured | 按返回的 code 检查缺少的目录、只读方向和权限。插件没有投递。 |
+| unconfirmed | 本次没有收到新回执。检查服务、两条挂载是否配对、时钟、版本和负载。旧 Host 不响应握手。勿自动重投。 |
+| incompatible | 两端没有共同协议，先对齐版本。 |
+| not_found | 当前信箱内找不到这个投递编号，核对编号和信箱。 |
 | 等不到答案 | `status` 检查服务，`status <id>` 查看时间线。检查挂载和 jobs 唤醒设置。 |
 | TARGET_DENIED / HOST_LIMIT | 核对 Host 允许的目标或等待额度恢复。不会自动重投。 |
 | MORE_CONTEXT_REQUIRED | 补充允许发送的文字，明确发起新任务。 |
