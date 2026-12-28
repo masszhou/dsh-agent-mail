@@ -299,6 +299,12 @@ async function reportSummary(path, row, evidence, expected) {
   // Reloads retain the Host receipt but may no longer have its original grant.
   if (deployment !== undefined || (completed && (expected?.staging || steps.some(step => step.action === 'deploy'))))
     requireValid(deployment?.removed === true)
+  const statuses = deployment?.post_delete_statuses
+  if (statuses !== undefined) requireValid(native && deployment.remote === true
+    && valid(deployment.resource_sha256, planId) && Array.isArray(statuses)
+    && statuses.length >= 3 && statuses.length <= 12
+    && statuses.every(n => Number.isInteger(n) && (n === 0 || (n >= 100 && n <= 599)))
+    && statuses.slice(-3).every(n => n === 404 || n === 410))
   if (native) {
     if (completed) requireValid(steps.at(-1)?.verified === true)
     if (deployment !== undefined) requireValid((!expected || expected.staging === true)
@@ -320,6 +326,7 @@ async function reportSummary(path, row, evidence, expected) {
     ...verifyTrace(report),
     ...(native && deployment?.remote ? { withdrawn_status: deployment.withdrawn_status } : {}),
     ...(native && deployment?.resource_sha256 ? { resource_sha256: deployment.resource_sha256 } : {}),
+    ...(statuses !== undefined ? { post_delete_statuses: statuses } : {}),
     ...(deployment ? { deployment_removed: deployment.removed === true } : {}) }
 }
 

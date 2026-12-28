@@ -624,6 +624,7 @@ test('host-cli staging binds native verification, HTTPS evidence and service cle
     invalidReport(await check({deployment:{...deploy,...bad}}))
   }
   invalidReport(await check({deployment:{...deploy,remote:true,withdrawn_status:404}}))
+  invalidReport(await check({deployment:{...deploy,post_delete_statuses:[404,410,404]}}))
   for (const remote of [undefined,false]) {
     const row = await check({deployment:{...deploy,remote}})
     assert.equal(row.state,'completed')
@@ -664,6 +665,19 @@ test('only native staging advertises remote access and remote cleanup needs a wi
     invalidReport(await mailbox(dir).status({id}))
   }
   const managed = {resource_sha256:hash('preview'),path:'/src/readme.txt',bytes:7,response_sha256:'2'.repeat(64)}
+  const tail = [404,410,404]
+  invalidReport(await send({post_delete_statuses:tail}))
+  invalidReport(await send({...managed,resource_sha256:'bad',post_delete_statuses:tail}))
+  for (const post_delete_statuses of [null,{},'404',[],[404,410],Array(13).fill(404),
+    [200,404,410],[404,0,410],[404,410,200],...[true,false,'404',null,99,-1,600,200.5].map(n => [n,...tail])]) {
+    invalidReport(await send({...managed,post_delete_statuses}))
+    invalidReport(await mailbox(dir).status({id}))
+  }
+  for (const post_delete_statuses of [tail,[200,0,100,599,404,410,410],[...Array(9).fill(200),...tail]]) {
+    const row = await send({...managed,post_delete_statuses})
+    assert.deepEqual(row.report_summary.post_delete_statuses,post_delete_statuses)
+    assert.deepEqual(await mailbox(dir).status({id}),row)
+  }
   for (const change of [{path:'/other'},{bytes:6},{response_sha256:hash('modified')}]) {
     invalidReport(await send({...managed,...change}))
     invalidReport(await mailbox(dir).status({id}))
@@ -672,6 +686,7 @@ test('only native staging advertises remote access and remote cleanup needs a wi
   for (const withdrawn_status of [404,410]) {
     const row = await send({...managed,withdrawn_status})
     assert.equal(row.report_summary.resource_sha256,hash('preview'))
+    assert(!('post_delete_statuses' in row.report_summary))
     assert.equal(row.state,'completed')
     assert.equal(row.report_summary.withdrawn_status,withdrawn_status)
     assert.equal(row.report_summary.deployment_removed,true)
@@ -814,12 +829,14 @@ test('an isolated deployment requires cleanup and supports reports alongside sha
   const doc = documentFor(id,evidence)
   const verify = doc.steps[0]
   doc.steps.unshift({...verify,action:'run',exit:1,verified:false},{...verify,action:'deploy',verified:false})
-  for (const [seq,deployment] of [undefined,{removed:false},{removed:true}].entries()) {
+  for (const [seq,deployment] of [undefined,{removed:false},
+    {removed:true,kind:'podman',remote:true,resource_sha256:hash('preview'),post_delete_statuses:[404,410,404]},
+    {removed:true}].entries()) {
     const raw = JSON.stringify({...doc,deployment})
     await writeFile(dir+'/in/report-'+id+'.json',raw)
     await respond(dir,delivery,{...delivered({...evidence,report:hash(raw)},attachment),seq:seq+1})
     const row = await box.status({id})
-    if (!deployment?.removed) invalidReport(row)
+    if (!deployment?.removed || deployment.post_delete_statuses) invalidReport(row)
     else {
       assert.equal(row.report_path,dir+'/in/report-'+id+'.json')
       assert.equal(row.returned_path,dir+'/in/delivery-'+id+'.json')

@@ -42,7 +42,7 @@ class Fixture(unittest.TestCase):
         self.enterContext(patch.object(preview.subprocess, "run", side_effect=self.invoke))
         self.witness = native.Witness(self.work, self.events.append, DOMAIN)
         # NativePreview constructs its own real Witness and exercises propagation separately.
-        self.witness.confirm_origin = Mock()
+        self.witness.confirm_origin = Mock(return_value=3)
         self.publication = preview.Publication(self.driver, DOMAIN, self.files, self.witness)
 
     def write(self, name, data):
@@ -163,7 +163,8 @@ class Publication(Fixture):
         self.publish()
         self.assertEqual(self.calls, [dict(action="publish",name=self.publication.name,
                                           files={"/"+NAME:BODY.decode()})])
-        self.assertEqual(self.read("published"), dict(state="live", origin="https://"+self.witness.domain))
+        self.assertEqual(self.read("published"), dict(state="live", origin="https://"+self.witness.domain,
+                                                      readiness_attempts=3))
         self.assertEqual(self.read("witness"), FACTS)
         self.write("publish", {"files":["other.txt"]})
         self.write("witness", dict(FACTS, status=500, bytes=999))
@@ -173,9 +174,10 @@ class Publication(Fixture):
         self.assertEqual(self.actions(), ["publish","withdraw","delete"])
         self.assertTrue(all(c["name"] == self.publication.name for c in self.calls))
         self.assertEqual(self.witness.result, FACTS)
-        self.assertEqual(self.read("retired"), dict(state="deleted",withdrawn_status=410))
-        self.assertEqual([r[1:3] for r in self.requests], [("GET","/"+NAME)]*2)
-        self.assertEqual(self.requests[1][3], {"Cache-Control":"no-cache"})
+        self.assertEqual(self.read("retired"), dict(state="deleted",withdrawn_status=410,
+                                                    post_delete_statuses=[410]*3))
+        self.assertEqual([r[1:3] for r in self.requests], [("GET","/"+NAME)]*5)
+        self.assertTrue(all(r[3] == {"Cache-Control":"no-cache"} for r in self.requests[1:]))
         self.assertEqual(self.events, ["HOST_PREVIEW_LIVE","HOST_HTTPS_VERIFIED",
                                        "HOST_PREVIEW_WITHDRAWN","HOST_PREVIEW_DELETED"])
         for path in self.work.glob("*.json"):
@@ -352,17 +354,47 @@ class NativePreview(Fixture):
         self.assertEqual(self.actions(), ["publish","withdraw","delete"])
         self.assertEqual(self.deployment, dict(FACTS, kind="host-cli", remote=True,
                          resource_sha256=hashlib.sha256(self.calls[0]["name"].encode()).hexdigest(),
-                         withdrawn_status=404, removed=True, tls_verified=True))
+                         withdrawn_status=404, post_delete_statuses=[404]*3, removed=True, tls_verified=True))
         self.assertNotIn(PRIVATE, str((self.deployment, result)))
         self.assertEqual(self.events[-1], "HOST_STAGE_REMOVED")
 
     def test_late_route_does_not_consume_the_requested_observation(self):
-        self.network_status = [OSError(),404,200,200]
+        self.network_status = [OSError(),404,200,200,500,200,200,200,200]
         self.assertEqual(self.run_operator("success")["outcome"],"done")
         self.assertEqual(self.network_status,[])
         self.assertEqual(self.events.count("HOST_HTTPS_VERIFIED"),1)
-        self.assertEqual(len(self.requests),5)
+        self.assertEqual(self.read("published")["readiness_attempts"],8)
+        self.assertEqual(len(self.requests),13)
         self.assertEqual(self.actions(),["publish","withdraw","delete"])
+
+    def test_interleaved_errors_never_mark_the_preview_ready(self):
+        self.network_status = [200,200,500]*4
+        with self.assertRaises(Uncertain):
+            self.run_operator("success")
+        self.assertNotIn("HOST_PREVIEW_LIVE", self.events)
+        self.assertFalse((self.work/"published.json").exists())
+        self.assertEqual(self.actions(),["publish","delete"])
+
+    def test_post_delete_requires_consecutive_observations_and_reports_all_attempts(self):
+        self.withdrawn = [410,404,410,200,404,410,OSError(),503,404,410,404]
+        self.assertEqual(self.run_operator("success")["outcome"],"done")
+        self.assertEqual(self.withdrawn,[])
+        observed = [404,410,200,404,410,0,503,404,410,404]
+        self.assertEqual(self.deployment["post_delete_statuses"],observed)
+        self.assertEqual(self.read("retired")["post_delete_statuses"],observed)
+        self.assertTrue(all(r[:3]==self.requests[0][:3] for r in self.requests))
+        self.assertEqual(self.actions(),["publish","withdraw","delete"])
+
+    def test_provider_deletion_alone_never_certifies_an_unstable_public_route(self):
+        self.withdrawn = [410] + [404,410,200]*4
+        with self.assertRaises(Uncertain):
+            self.run_operator("success")
+        self.assertEqual(self.withdrawn,[])
+        self.assertEqual(self.actions(),["publish","withdraw","delete"])
+        self.assertIn("HOST_PREVIEW_DELETED",self.events)
+        self.assertNotIn("HOST_STAGE_REMOVED",self.events)
+        self.assertFalse((self.work/"retired.json").exists())
+        self.assertEqual(self.deployment,{})
 
     def test_no_propagation_or_wrong_bytes_still_removes_the_preview(self):
         self.network_status = 404

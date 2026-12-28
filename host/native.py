@@ -206,6 +206,7 @@ class Witness:
         """
         end = time.monotonic() + 30
         expected = hashlib.sha256(body).hexdigest()
+        consecutive = 0
         for attempt in range(12):
             if stopping() or time.monotonic() >= end:
                 break
@@ -213,26 +214,36 @@ class Witness:
                 facts = preview.waiting(self.heartbeat, self._get, path)
             except (OSError, http.client.HTTPException):
                 facts = None
-            if facts and 200 <= facts["status"] < 300:
+            if facts and facts["status"] == 200:
                 if facts["response_sha256"] != expected or facts["bytes"] != len(body):
                     raise Uncertain()
-                return
+                consecutive += 1
+                if consecutive == 3:
+                    return attempt + 1
+            else:
+                consecutive = 0
             if attempt < 11:
-                preview.waiting(self.heartbeat, time.sleep, 2)
+                preview.waiting(self.heartbeat, time.sleep, 3)
         raise Uncertain()
 
     def withdrawal(self):
-        return preview.waiting(self.heartbeat, self._withdrawal)
+        status = self.retirement_status()
+        if status not in (404,410):
+            raise Uncertain()
+        return status
 
-    def _withdrawal(self):
+    def retirement_status(self):
+        return preview.waiting(self.heartbeat, self._retirement_status)
+
+    def _retirement_status(self):
         # A DNS error, TLS failure or transient outage is not proof of withdrawal.
         conn = http.client.HTTPSConnection(self.domain,timeout=8)
         try:
             conn.request("GET",self.result["path"],headers={"Cache-Control":"no-cache"})
             status = conn.getresponse().status
-            if status not in (404,410):
-                raise Uncertain()
-            return status
+            return status if 100 <= status <= 599 else 0
+        except (OSError, http.client.HTTPException):
+            return 0
         finally:
             conn.close()
 
@@ -332,9 +343,10 @@ def run(binary,work,request,started,stop,progress,*,audit,record,deployment=None
             result.update(outcome="needs_auth",summary="Sign in to the Host preview provider and resume.")
         elif witness.result:
             if publication:
-                if not publication.deleted or publication.status not in (404,410):
+                if not publication.deleted or publication.status not in (404,410) or not publication.post_delete:
                     raise Uncertain()
                 deployment.update(withdrawn_status=publication.status,
+                                  post_delete_statuses=publication.post_delete,
                                   resource_sha256=hashlib.sha256(publication.name.encode()).hexdigest())
             elif witness.domain:
                 deployment.update(withdrawn_status=witness.withdrawal())

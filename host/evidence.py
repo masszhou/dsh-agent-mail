@@ -183,6 +183,13 @@ def _deployment(value):
         resource = {"resource_sha256"} if "resource_sha256" in value else set()
         if resource:
             _require(remote is True and plans.match(plans.HEX, value["resource_sha256"]))
+        if "post_delete_statuses" in value:
+            statuses = value["post_delete_statuses"]
+            _require(resource and isinstance(statuses, list) and 3 <= len(statuses) <= 12
+                     and all(type(n) is int and (n == 0 or 100 <= n <= 599) for n in statuses)
+                     and all(n in (404, 410) for n in statuses[-3:]))
+            resource.add("post_delete_statuses")
+            value = dict(value, post_delete_statuses=list(statuses))
         _require(set(value) == {"kind","remote","path","status","bytes","response_sha256","removed",
                                 proof,"tls_verified"} | resource
                  and type(remote) is bool and value["removed"] is True
@@ -303,6 +310,8 @@ class Evidence:
         if not partial or deployment is not None:
             _require(bool(deployments) == (deployment is not None and not native))
         if deployment is not None:
+            if isinstance(deployment,dict) and "post_delete_statuses" in deployment:
+                _require(native and self._native)
             if not partial:
                 _require(steps and steps[-1]["verified"] and (native or any(step["exit"] == 0 for step in deployments)))
             report["deployment"] = _deployment(deployment)

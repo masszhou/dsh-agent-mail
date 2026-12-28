@@ -229,6 +229,36 @@ class ExecutionEvidence(Fixture):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 log.build(details, data)
 
+    def test_managed_preview_post_delete_checks_are_optional_and_bounded(self):
+        self.config["runtime"] = "host-cli"
+        log = self.recorder()
+        log.record("verify", "check service", 0, "ready", True)
+        remote = dict(kind="host-cli", remote=True, removed=True, tls_verified=True, bytes=2, status=200,
+                      response_sha256=sha(b"ok"), path="/ready", withdrawn_status=410)
+        managed = dict(remote, resource_sha256=sha(b"preview"))
+        self.assertEqual(log.build(self.details, managed)["deployment"], managed)
+        tail = [404, 410, 404]
+        for statuses in (tail, [200, 0, 100, 599, 410, 404, 410], [200]*9 + tail):
+            deployment = dict(managed, post_delete_statuses=statuses)
+            actual = log.build(self.details, deployment)["deployment"]
+            self.assertEqual(actual, deployment)
+            self.assertIsNot(actual["post_delete_statuses"], statuses)
+        for statuses in (None, {}, "404", tuple(tail), [], [404, 410], [404]*13, [200, 404, 410],
+                         [404, 0, 410], [404, 410, 200], *([n]+tail for n in
+                         (True, False, None, "404", 99, -1, 600, 200.5, 404.0))):
+            with self.subTest(statuses=statuses), self.assertRaises(ValueError):
+                log.build(self.details, dict(managed, post_delete_statuses=statuses))
+        local = dict(remote, remote=False, ports_closed=True)
+        local.pop("withdrawn_status")
+        for invalid in (remote, local, dict(managed, resource_sha256="bad"), dict(managed, kind="podman")):
+            with self.assertRaises(ValueError):
+                log.build(self.details, dict(invalid, post_delete_statuses=tail), partial=True)
+        self.config["runtime"] = "isolated-linux"
+        other = self.recorder()
+        other.record("verify", "check service", 0, "ready", True)
+        with self.assertRaises(ValueError):
+            other.build(self.details, dict(managed, post_delete_statuses=tail))
+
     def test_pinned_git_source_with_empty_binary_and_executable_files(self):
         files = {"😀": b"", "Ａ": b"\x00\xff", ".flags": b"", "bin/test": b"echo success"}
         meta = dict(revision="d"*40, tree="e"*40, executable=["bin/test"], files=len(files),

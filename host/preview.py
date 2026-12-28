@@ -27,15 +27,18 @@ service instead. One deployment per request. Follow this control interface in th
 1. Atomically write publish.json as {"files":["path/to/file.json"]} with your list of release
 files, relative to project/. Only original UTF-8 data from the approved public Git commit,
 1 MiB total, can be published. Each file will be available at / followed by its exact path.
-2. Wait up to 180 seconds for published.json with state=live and origin. Allow time for DNS
-and CDN propagation. Retry initial connection failures or 404s for up to 30 seconds before
-retiring the preview. Report transient failures. Do not print the origin. Require normal TLS and hostname validation.
+2. Wait up to 180 seconds for published.json with state=live and origin. readiness_attempts
+counts the Host's initial checks of the first file, ending with three correct 200s.
+Report any delay and test the public route yourself. Record first responses and failures.
+You may retry transient errors for up to 30 seconds. A retry cannot satisfy a first-attempt
+requirement. Do not print the origin. Require normal TLS and hostname validation.
 3. Exercise the real preview using independent client requests. Write ready.json containing
 {"path":"/path/to/file.json"} to request an independent GET. Wait for witness.json and verify
 its status, bytes and response_sha256 against the source. Never write these replies yourself.
 4. After verification atomically write retire.json with {"remove":true}. Wait up to 240 seconds
-for retired.json with state=deleted, withdrawn_status 404 or 410. The Host independently
-checks the same path before removal. Verify the removal evidence in your last shell command.
+for retired.json with state=deleted, withdrawn_status 404 or 410 and post_delete_statuses ending
+in three consecutive 404/410 responses on that same path. Zero means no usable HTTP response.
+Verify the removal evidence in your last shell command. Report any delay in withdrawal.
 If publication or testing fails still request removal. Never fake evidence. If state is auth
 request needs_auth. On any failure explain what remains. Write short observations without URLs.
 """
@@ -99,6 +102,7 @@ class Publication:
         self.name = witness.domain.split(".")[0]
         self.pending = self.attempted = self.live = self.deleted = self.auth = False
         self.status = None
+        self.post_delete = None
         self.paths = set()
         self.next = 0
         self.heartbeat = None
@@ -155,10 +159,11 @@ class Publication:
             self.live = True
             _require(not self.stopping())
             first = next(iter(chosen))
-            self.witness.confirm_origin(first, self.files[first[1:]], self.stopping)
+            attempts = self.witness.confirm_origin(first, self.files[first[1:]], self.stopping)
             _require(not self.stopping())
             self.witness.progress("HOST_PREVIEW_LIVE")
-            _reply(self.work,"published.json",dict(state="live",origin="https://"+host))
+            _reply(self.work,"published.json",dict(state="live",origin="https://"+host,
+                                                    readiness_attempts=attempts))
         if self.live:
             self.witness.poll()
             try:
@@ -167,6 +172,21 @@ class Publication:
                 return
             if retire==dict(remove=True):
                 self.cleanup()
+
+    def confirm_deleted(self):
+        # A provider may stop listing a deployment while an edge still serves it.
+        # Keep the whole sequence, including failures, for the receiving Cell.
+        observed = []
+        end = time.monotonic() + 40
+        for attempt in range(12):
+            _require(not self.stopping() and time.monotonic() < end)
+            observed.append(self.witness.retirement_status())
+            _require(not self.stopping())
+            if len(observed) >= 3 and all(s in (404,410) for s in observed[-3:]):
+                return observed
+            if attempt < 11:
+                waiting(self.heartbeat, time.sleep, 2)
+        raise Uncertain()
 
     def cleanup(self):
         if not self.pending:
@@ -195,4 +215,7 @@ class Publication:
             self.deleted = True
             self.pending = False
             self.witness.progress("HOST_PREVIEW_DELETED")
-        _reply(self.work,"retired.json",dict(state="deleted",withdrawn_status=self.status))
+        if self.status is not None:
+            self.post_delete = self.confirm_deleted()
+            _reply(self.work,"retired.json",dict(state="deleted",withdrawn_status=self.status,
+                                                  post_delete_statuses=self.post_delete))

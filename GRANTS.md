@@ -16,7 +16,7 @@ Host 为项目配置一次授权。DSH 遇到本端无法完成的工作时，�
 
 ## 开通一个项目
 
-以下示例授权 Mac 原生 CLI 检查一个 Git 项目。两端使用 0.9.2。在[已安装的 Host](SETUP.md#mac) 的信箱根目录中准备文件。目录权限 0700，文件权限 0600。仓库路径、分支和目标名均为示例。
+以下示例授权 Mac 原生 CLI 检查一个 Git 项目。两端使用 0.9.3。在[已安装的 Host](SETUP.md#mac) 的信箱根目录中准备文件。目录权限 0700，文件权限 0600。仓库路径、分支和目标名均为示例。
 
 ```sh
 cd "$HOME/Library/Application Support/AgentMailbox"
@@ -74,6 +74,8 @@ SSH 使用严格主机密钥检查、批处理和公钥认证，不加载个人 
 远程预览需要预先可用的专用工具、服务商权限、域名与 TLS 配置。预览可能公开并产生费用。配置字段不会创建账号或开通云资源。使用前确认目标环境允许创建、验证和删除一次性资源。无法确认清理时，先在服务商侧核对，禁止因超时重发。DNS 或 TLS 错误不能证明已经撤回。
 
 完成后检查[执行报告](PROTOCOL.md#执行报告)里的 `deployment`。要求 `tls_verified=true`、`removed=true`，核对实际 `path`、HTTP 2xx/3xx、`bytes`、`response_sha256` 与目标。原生 CLI 自主选择 Shell 命令，步骤只有 `run` 和 `verify`。Linux 部署另有 `deploy` 步骤。HTTPS 探针只能证明被观测路径的响应，业务结果和资源清理仍要独立检查。
+
+受管远程预览启动时，Host 连续三次读到首个文件的正确内容和 HTTP 200 才通知 Codex。此时 `published.json` 中的 `readiness_attempts` 是就绪检查总次数。Codex 仍须独立验证业务行为。回收时，Host 先确认撤回，再让驱动删除资源。删除后，Host 继续请求原 HTTPS 路径，收到连续三次 404 或 410 才交付完成回执。检查 `deployment.post_delete_statuses` 可以发现延迟生效的旧响应。其他网络节点可能有不同结果。
 
 ## 其他输入和运行环境
 
