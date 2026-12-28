@@ -16,7 +16,7 @@ Host 为项目配置一次授权。DSH 遇到本端无法完成的工作时，�
 
 ## 开通一个项目
 
-以下示例授权 Mac 原生 CLI 检查一个 Git 项目。两端使用 0.9.1。在[已安装的 Host](SETUP.md#mac) 的信箱根目录中准备文件。目录权限 0700，文件权限 0600。仓库路径、分支和目标名均为示例。
+以下示例授权 Mac 原生 CLI 检查一个 Git 项目。两端使用 0.9.2。在[已安装的 Host](SETUP.md#mac) 的信箱根目录中准备文件。目录权限 0700，文件权限 0600。仓库路径、分支和目标名均为示例。
 
 ```sh
 cd "$HOME/Library/Application Support/AgentMailbox"

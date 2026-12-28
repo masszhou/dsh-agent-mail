@@ -61,10 +61,17 @@ class Discovery:
         if current == self.last and tick < self.next_scan:
             return
         self.last = current
-        self.next_scan = tick + 5
+        # A client removes its unique request after reading the response or
+        # abandoning the probe. Retaining those replies for a full minute
+        # can otherwise starve a new delegation even with no probes in flight.
+        self.next_scan = tick + 2
+        names = {name for name in os.listdir(self.sender) if name.startswith("hello-")}
+        for name in self.live.keys() - names:
+            (self.receiver/name).unlink(missing_ok=True)
+            del self.live[name]
         if len(self.live) >= MAX_RESPONSES:
             return
-        for name in os.listdir(self.sender):
+        for name in sorted(names):
             if not name.startswith("hello-") or name in self.live:
                 continue
             match = self.name.fullmatch(name)

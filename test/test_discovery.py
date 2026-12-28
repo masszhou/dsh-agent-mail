@@ -104,6 +104,34 @@ class DiscoveryTest(unittest.TestCase):
         self.worker.scan(force=False)
         self.assertIn("ID_CONFLICT",receipt.with_suffix(".reject").read_text())
 
+    def test_consumed_probes_do_not_starve_the_next_delegation(self):
+        pending = self.hello()
+        for _ in range(3 * discovery.MAX_RESPONSES):
+            receipt = self.hello(versions=[2,5])
+            self.worker.discovery.poll(busy=True)
+            self.assertTrue(router.decode(receipt.read_bytes())["busy"])
+            self.assertTrue(pending.exists())
+            self.assertEqual(len(self.worker.discovery.live),2)
+            (self.root/"out"/receipt.name).unlink()
+            self.tick += .2
+        self.worker.discovery.poll()
+        self.assertEqual(list(self.worker.discovery.live),[pending.name])
+        self.assertEqual(list((self.root/"in").iterdir()),[pending])
+        self.assertFalse(self.worker.work())
+
+    def test_a_full_control_directory_reclaims_only_vacated_slots(self):
+        responses = [self.hello() for _ in range(discovery.MAX_RESPONSES)]
+        self.worker.discovery.poll()
+        waiting = self.hello()
+        self.worker.discovery.poll()
+        self.assertFalse(waiting.exists())
+        (self.root/"out"/responses[0].name).unlink()
+        self.worker.discovery.poll()
+        self.assertTrue(waiting.exists())
+        self.assertFalse(responses[0].exists())
+        self.assertTrue(all(path.exists() for path in responses[1:]))
+        self.assertEqual(len(self.worker.discovery.live),discovery.MAX_RESPONSES)
+
     def test_damaged_snapshot_and_coarse_timestamps_get_full_audit(self):
         uid = str(uuid.uuid4())
         path = self.root/"out"/(uid+".json")

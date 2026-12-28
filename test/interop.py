@@ -42,9 +42,9 @@ def command(root, image, script, *args, inbox=None):
 def exercise(root, image):
     def delayed_reply(_root, binary, invocation, started, stop):
         started()
-        before = len(router.discovery.live)
+        before = set(router.discovery.live)
         deadline = time.monotonic()+8
-        while len(router.discovery.live) == before:
+        while not router.discovery.live.keys() - before:
             assert not stop()
             assert time.monotonic() < deadline
             time.sleep(.05)
