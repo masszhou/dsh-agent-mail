@@ -52,7 +52,7 @@ def drive(root, image, live, grant, artifact, package):
 @contextlib.contextmanager
 def worker(root, route, live):
     if live:
-        with subprocess.Popen([*MAIL,"--root",str(root),"serve"]) as proc:
+        with subprocess.Popen([*MAIL,"--root",str(root),"serve","--no-notifications"]) as proc:
             try:
                 for _ in range(100):
                     assert proc.poll() is None

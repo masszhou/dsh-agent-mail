@@ -212,8 +212,10 @@ def authorize(root, route, path, now, *, predecessor=None, db=None):
         directory = root / "private/plans"
         directory.mkdir(mode=0o700, exist_ok=True)
         existing = records(root, route, now, include_expired=True)
+        projects = list((root/"private/grants").glob("*.json"))
+        require(not (root/"private/grants"/(m["target"]+".json")).exists())
         if predecessor is None:
-            require(len(existing) < MAX_ACTIVE and len(existing) + len(route["targets"]) < 128
+            require(len(existing) < MAX_ACTIVE and len(existing) + len(route["targets"]) + len(projects) < 128
                     and m["target"] not in existing)
         else:
             # A trusted local builder may advance the same channel after a

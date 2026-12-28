@@ -22,7 +22,8 @@ for (const path of ['llm/llm', 'core/session-store', 'session/session-data-persi
   await ctx.plugin(mod.default ?? mod, {})
 }
 let fiber = await ctx.plugin(mail)
-const names = ['handoff_submit','handoff_status','handoff_probe','handoff_retry','handoff_run','handoff_report']
+const names = ['handoff_submit','handoff_status','handoff_probe','handoff_retry','handoff_run','handoff_report',
+  'handoff_delegate','handoff_respond']
 for (const name of names) assert(ctx.tools.get(name))
 await assert.rejects(writeFile('/run/agent-mail/in/forged', 'x'), e => e.code === 'EROFS' || e.code === 'EACCES')
 

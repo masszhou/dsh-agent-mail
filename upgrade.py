@@ -19,8 +19,8 @@ from mail import DEFAULT, route_for
 import plans
 from router import UUID
 
-BACKUP = "before-0.7.0"
-MODULES = ("check", "diagnostics", "discovery", "forum", "history", "isolated",
+BACKUP = "before-0.8.0"
+MODULES = ("autonomous_cli", "delegation", "grants", "lab", "check", "diagnostics", "discovery", "forum", "history", "isolated",
            "gate", "mail", "operator_cli", "plans", "policy", "promotion", "workflow", "router", "scanner", "service")
 
 
@@ -28,7 +28,7 @@ def ready(root):
     inspect_dirs(root)
     config = route_for(root)
     report = snapshot(root, config)
-    if (report["attention"] or report["missing_receipts"] or report["pending_files"]
+    if (report["attention"] or report["awaiting_cell"] or report["missing_receipts"] or report["pending_files"]
             or any(report["jobs"][s] for s in ("accepted", "dispatching", "running"))):
         raise ValueError("Check pending work and receipts before switching versions.")
     return report["state"]
@@ -44,20 +44,22 @@ def check_code(path, root):
 
 
 def check_rollback(root, candidate):
+    if any((root / "private/grants").glob("*.json")):
+        raise ValueError("Revoke standing project grants before rollback.")
     if any((root / "private/plans").glob("*.json")):
         raise ValueError("Retire Host plans before rollback.")
     db = open_database(root, UUID, readonly=True)
     if db is None:
         return
     try:
-        if db.execute("SELECT 1 FROM jobs WHERE code='CELL_CHECK_REQUIRED' LIMIT 1").fetchone():
+        if db.execute("SELECT 1 FROM jobs WHERE code IN ('CELL_CHECK_REQUIRED','CELL_INPUT_REQUIRED') LIMIT 1").fetchone():
             raise ValueError("Let the current worker finish outstanding Cell checks before rollback.")
         # 0.5.1 predates the isolated checker and regenerates receipts without
         # execution evidence. Even a failed continuation needs its parent's mode.
         if not (candidate / "isolated.py").is_file() and db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution'").fetchone():
             if db.execute("""SELECT 1 FROM execution WHERE check_exit IS NOT NULL
-                          OR mode IN ('host-verify','host-release') LIMIT 1""").fetchone():
+                          OR mode IN ('host-verify','host-release','host-agent') LIMIT 1""").fetchone():
                 raise ValueError("Previous Host cannot preserve existing check or plan receipts.")
     finally:
         db.close()

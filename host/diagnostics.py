@@ -10,6 +10,7 @@ import stat
 from history import marker, open_database
 from router import UUID, now
 import plans
+import grants
 
 
 STATES = (
@@ -59,6 +60,7 @@ def snapshot(root, route):
     deliveries = set()
     denied = set()
     history = "new"
+    awaiting_cell = 0
     try:
         if db is not None:
             db.execute("BEGIN")
@@ -69,9 +71,12 @@ def snapshot(root, route):
                 if state not in jobs:
                     raise ValueError("HISTORY_STATE")
                 jobs[state] = count
+            awaiting_cell = db.execute("""SELECT count(*) FROM jobs
+                                            WHERE code IN ('CELL_INPUT_REQUIRED','CELL_CHECK_REQUIRED')""").fetchone()[0]
             deliveries = {row[0] for row in db.execute("SELECT id FROM deliveries")}
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rejected'").fetchone():
                 denied = {row[0] for row in db.execute("SELECT id FROM rejected")}
+        scopes = grants.records(root, route)
         active = plans.offers(plans.records(root, route, now()), db, now())
     finally:
         if db:
@@ -86,10 +91,12 @@ def snapshot(root, route):
         attention += jobs["running"] + jobs["dispatching"]
     return dict(
         active_plans=len(active),
+        awaiting_cell=awaiting_cell,
+        standing_grants=len(scopes),
         state="stopped" if lock == "free" else "locked",
         worker_lock=lock,
         history=history,
-        target_count=len(route["targets"]) + len(active),
+        target_count=len(route["targets"]) + len(active) + len(scopes),
         binary_executable=os.path.isfile(route["binary"]) and os.access(route["binary"], os.X_OK),
         jobs=jobs,
         denials=len(denied),

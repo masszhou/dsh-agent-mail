@@ -107,6 +107,10 @@ def stream(proc, started, stop, timeout):
                         continue
                     if item["type"] != "agent_message" or answer is not None:
                         raise Uncertain()
+                    # A CLI may emit progress prose before its schema response.
+                    # Never use that prose as evidence or model input.
+                    if not item["text"].lstrip().startswith("{"):
+                        continue
                     answer = item["text"]
                 elif kind == "item.started" and event["item"]["type"] in ("reasoning", "agent_message"):
                     continue
@@ -121,18 +125,18 @@ def execute(root, binary, invocation, started, stop, timeout=120):
     nonce = secrets.token_hex(16)
     schema, text = invocation["build"](invocation["input"], nonce)
     prompt = text.encode("utf-8")
-    with tempfile.TemporaryDirectory(dir="/private/tmp") as work:
+    with tempfile.TemporaryDirectory(dir="/private/tmp") as work, tempfile.TemporaryFile() as instructions:
+        instructions.write(prompt)
+        instructions.seek(0)
         schema_path = Path(work) / "schema.json"
         schema_path.write_text(json.dumps(schema))
         env = {"HOME": work, "CODEX_HOME": str(Path.home()/".codex"), "PATH": "/usr/bin:/bin:/opt/homebrew/bin"}
         if stop():
             raise Uncertain()
         with subprocess.Popen(arguments(binary, schema_path), cwd=work, env=env,
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stdin=instructions, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, start_new_session=True) as proc:
             try:
-                proc.stdin.write(prompt)
-                proc.stdin.close()
                 answer = stream(proc, started, stop, timeout)
             finally:
                 if proc.poll() is None:

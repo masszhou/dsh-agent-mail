@@ -1,8 +1,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, writeFile, readdir, readFile, rm } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdtemp, mkdir, writeFile, readdir, readFile, rename, rm, symlink, link } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { mailbox } from '../index.mjs'
+import { isPaused } from '../client.mjs'
 
 const task = { target: 'host-codex', task: 'Summarize', context: ['Data'] }
 async function setup(t) {
@@ -60,11 +62,12 @@ async function serveProbe(dir, reply) {
     if (file) {
       const hello = JSON.parse(await readFile(dir + '/out/' + file))
       assert.deepEqual(Object.keys(hello).sort(), ['created_at','hello','id','versions'])
-      assert.deepEqual(hello.versions,[2,3])
+      assert.deepEqual(hello.versions,[2,3,4])
       assert.equal(file, 'hello-' + hello.id + '.json')
       const row = { hello: 1, id: hello.id, selected: 2, busy: false, targets: ['editor'],
         max_request_bytes: 4096, max_result_bytes: 2048, ttl_seconds: 3600, ...reply }
-      await writeFile(dir + '/in/' + file, JSON.stringify(row))
+      await writeFile(dir + '/in/.' + file, JSON.stringify(row))
+      await rename(dir + '/in/.' + file, dir + '/in/' + file)
       return
     }
     await new Promise(resolve => setTimeout(resolve, 10))
@@ -187,7 +190,7 @@ test('probe exposes bounded aliases and plan IDs, never Host-only configuration'
   const info = await exchange(dir,peer,box.probe({}))
   assert.equal(info.protocol,3)
   assert.deepEqual(info.plans,[plan])
-  for (const extra of [{selected:2}, {selected:4}, {access:['text-only']}, {plans:[plan,plan]}, {plans:[null]}, {plans:null}, {plans:'run'}]) {
+  for (const extra of [{selected:2}, {selected:5}, {access:['text-only']}, {plans:[plan,plan]}, {plans:[null]}, {plans:null}, {plans:'run'}]) {
     await assert.rejects(exchange(dir,{...peer,...extra},box.probe({})), /INVALID_HANDOFF/)
   }
   for (const extra of [{id:'a'.repeat(63)}, {revision:'HEAD'}, {project:'../elsewhere'},
@@ -319,6 +322,475 @@ test('Host proof must match real local delivery, paused approval resumes same ID
   assert.deepEqual((await mailbox(dir).status({id})).evidence,proof)
   await writeFile(dir+'/out/'+id+'.json',JSON.stringify({v:2,id,target:args.target,context:[],task:'fake'}))
   await assert.rejects(mailbox(dir).status({id}),/INVALID_HANDOFF/)
+})
+
+function grantOffer(scope = 'deliver', runtime = 'macos') {
+  const grant = { target:'worker', id:'4'.repeat(64), project:'sample', scope, runtime }
+  const peer = { selected:4, targets:[grant.target], access:['host-agent'], grants:[grant] }
+  const args = { target:grant.target, grant:grant.id, intent:scope, task:'Verify the sample', context:['test input'] }
+  const evidence = { target:args.target, grant:args.grant, project:grant.project, intent:args.intent, runtime,
+    snapshot:'a'.repeat(64), commands:1, trace:'b'.repeat(64), summary:'Sample output' }
+  if (runtime==='isolated-linux') evidence.cleanup='removed'
+  return { grant, peer, args, evidence }
+}
+
+function cellOffer(scope = 'inspect', runtime = 'macos') {
+  const offer = grantOffer(scope, runtime)
+  offer.grant.input = 'cell'
+  return offer
+}
+
+async function stageBundle(dir, bytes = '{"src/sample.txt": "合成测试内容"}\n') {
+  const bundle = createHash('sha256').update(bytes).digest('hex')
+  const file = dir + '/out/bundle-' + bundle + '.json'
+  await writeFile(file + '.tmp', bytes)
+  await rename(file + '.tmp', file)
+  return bundle
+}
+
+function shareOffer(input = false) {
+  const offer = input ? cellOffer('deliver', 'isolated-linux') : grantOffer()
+  offer.grant.share = 'cell'
+  return offer
+}
+
+function delivered(evidence, bytes) {
+  const proof = {...evidence, artifact:'9'.repeat(64)}
+  if (bytes !== undefined) proof.returned = createHash('sha256').update(bytes).digest('hex')
+  return {mode:'host-agent',state:'completed',code:'AGENT_DELIVERED',check_exit:0,next:'none',
+    result:JSON.stringify(proof)}
+}
+
+function unverified(receipt) {
+  assert.equal(receipt.state, 'unconfirmed')
+  assert.equal(receipt.code, 'RETURN_UNVERIFIED')
+  assert.equal(receipt.next, 'host')
+  assert.match(receipt.reason, /Do not use the file or resubmit/)
+  assert(!('returned_path' in receipt || 'evidence' in receipt || 'result' in receipt))
+}
+
+test('only a deliver grant can advertise read-only return, independent of input source', async t => {
+  const [dir, box] = await setup(t)
+  for (const input of [false, true]) {
+    const { grant, peer, args } = shareOffer(input)
+    const info = await exchange(dir, peer, box.probe({}))
+    assert.deepEqual(info.grants, [grant])
+    assert.match(info.access[0].scope, /no UI/)
+    for (const change of [{scope:'inspect'}, {share:'host'}, {share:null}, {share:true}]) {
+      await assert.rejects(exchange(dir, {...peer, grants:[{...grant,...change}]}, box.probe({})), /INVALID_HANDOFF/)
+    }
+    await assert.rejects(box.delegate({...args, share:'cell'}), /INVALID_HANDOFF/)
+  }
+  assert.deepEqual(await readdir(dir + '/out'), [])
+})
+
+test('shared delivery uses the job ID and verifies the bytes again, including on cached reads', async t => {
+  const [dir, box] = await setup(t)
+  const { peer, args, evidence } = shareOffer()
+  const delivery = await exchange(dir, peer, box.delegate(args))
+  const { id } = delivery
+  const job = '00000000-0000-4000-8000-000000000003'
+  const path = dir + '/in/delivery-' + job + '.json'
+  const alias = dir + '/in/delivery-' + id + '.json'
+  const bytes = '{"notes/report.txt": "合成文件正文"}\n'
+  await writeFile(alias, bytes)
+  await respond(dir, delivery, {...delivered(evidence, bytes), job})
+  unverified(await box.status({id}))
+  assert.equal((await box.retry({id})).code, 'NOT_RETRYABLE')
+  await writeFile(path, bytes)
+  for (const client of [box, mailbox(dir)]) {
+    const status = await client.status({id})
+    assert.equal(status.state, 'completed')
+    assert.equal(status.returned_path, path)
+    assert.equal(status.evidence.returned, createHash('sha256').update(bytes).digest('hex'))
+    assert.match(status.reason, /read-only/)
+    assert.match(status.reason, /independently verify/)
+    assert.match(status.reason, /Never execute/)
+    assert(!JSON.stringify(status).includes('合成文件正文'))
+  }
+  await writeFile(path, bytes.trimEnd())
+  unverified(await box.status({id}))
+  await rm(path)
+  await symlink(alias, path)
+  unverified(await box.status({id}))
+  await rm(path)
+  await link(alias, path)
+  unverified(await box.status({id}))
+  await rm(alias)
+  assert.equal((await box.status({id})).returned_path, path)
+  await rm(dir + '/in/' + id + '.json')
+  await rm(path)
+  const cached = await box.status({id})
+  assert.equal(cached.cached, true)
+  unverified(cached)
+  assert.deepEqual(await readdir(dir + '/out'), [id + '.json'])
+})
+
+test('shared receipt needs a valid digest and bounded UTF-8 data with safe relative file names', async t => {
+  const [dir, box] = await setup(t)
+  const { peer, args, evidence } = shareOffer()
+  const delivery = await exchange(dir, peer, box.delegate(args))
+  const { id } = delivery
+  const path = dir + '/in/delivery-' + id + '.json'
+  for (const returned of [undefined, 'A'.repeat(64), '1'.repeat(63), null, 1]) {
+    await respond(dir, delivery, delivered({...evidence,returned}))
+    unverified(await box.status({id}))
+  }
+  for (const bytes of ['bad JSON', '[]', '{}', '{"../note.txt":"private"}', '{"x.txt":1}', Buffer.from([255]),
+    JSON.stringify({'large.txt':'x'.repeat(4 * 1024 * 1024)})]) {
+    await writeFile(path, bytes)
+    await respond(dir, delivery, delivered(evidence, bytes))
+    unverified(await mailbox(dir).status({id}))
+  }
+  const local = grantOffer()
+  const old = await exchange(dir, local.peer, box.delegate(local.args))
+  await respond(dir, old, delivered(local.evidence, '{"note.txt":"private"}'))
+  unverified(await box.status({id:old.id}))
+  await respond(dir, old, delivered(local.evidence))
+  const status = await box.status({id:old.id})
+  assert.equal(status.state, 'completed')
+  assert.match(status.reason, /Host only/)
+  assert(!('returned_path' in status || 'returned' in status.evidence))
+})
+
+test('a bundled follow-up retains the share policy and exposes only the verified final attachment', async t => {
+  const [dir, box] = await setup(t)
+  const { peer, args, evidence } = shareOffer(true)
+  const bundle = await stageBundle(dir)
+  const first = await exchange(dir, peer, box.delegate({...args,bundle}))
+  const need = {mode:'host-agent',code:'CELL_INPUT_REQUIRED'}
+  const input = {...evidence,bundle}
+  await respond(dir, first, {...need,result:JSON.stringify({...input,returned:'a'.repeat(64)})})
+  await assert.rejects(box.status({id:first.id}), /INVALID_HANDOFF/)
+  await respond(dir, first, {...need,result:JSON.stringify(input)})
+  const reply = {id:first.id, reply:'Synthetic check'}
+  const changed = cellOffer('deliver','isolated-linux').peer
+  assert.equal((await exchange(dir, changed, box.respond(reply))).code, 'GRANT_UNAVAILABLE')
+  const next = await exchange(dir, peer, mailbox(dir).respond(reply))
+  const bytes = '{"result.json":"{}"}'
+  const path = dir + '/in/delivery-' + next.id + '.json'
+  await writeFile(path, bytes)
+  await respond(dir, next, delivered(input, bytes))
+  const receipt = await mailbox(dir).status({id:next.id})
+  assert.equal(receipt.returned_path, path)
+  assert.equal(receipt.evidence.bundle, bundle)
+  assert(!JSON.stringify(receipt).includes('result.json'))
+  const inspect = await exchange(dir, peer, box.delegate({...args, bundle, intent:'inspect'}))
+  await respond(dir, inspect, {mode:'host-agent',state:'completed',code:'AGENT_EXECUTED',check_exit:0,next:'none',
+    result:JSON.stringify({...input,intent:'inspect',returned:'b'.repeat(64)})})
+  await assert.rejects(box.status({id:inspect.id}), /INVALID_HANDOFF/)
+})
+
+test('only an explicit Cell grant accepts a candidate and Host grants retain the original envelope', async t => {
+  const [dir, box] = await setup(t)
+  const { grant, peer, args } = cellOffer()
+  const legacy = grantOffer('inspect').peer
+  const info = await exchange(dir, peer, box.probe({}))
+  assert.deepEqual(info.grants, [grant])
+  assert.match(info.bundle_instructions, /\/run\/agent-mail\/out\/bundle-<hash>\.json/)
+  assert.match(info.bundle_instructions, /4 MiB/)
+  assert(!('bundle_instructions' in await exchange(dir, legacy, box.probe({}))))
+  for (const input of ['host', '', 'other', null, false]) {
+    await assert.rejects(exchange(dir, {...peer, grants:[{...grant,input}]}, box.probe({})), /INVALID_HANDOFF/)
+  }
+  for (const bundle of ['A'.repeat(64), 'a'.repeat(63), 'a'.repeat(65), '../file', null, false, 1, []]) {
+    await assert.rejects(box.delegate({...args,bundle}), /INVALID_HANDOFF/)
+  }
+  for (const request of [args, {...args,bundle:''}]) {
+    const result = await exchange(dir, peer, box.delegate(request))
+    assert.equal(result.code, 'BUNDLE_REQUIRED')
+    assert.equal(result.sent, false)
+  }
+  assert.deepEqual(await readdir(dir + '/out'), [])
+  const bundle = await stageBundle(dir)
+  const denied = await exchange(dir, legacy, box.delegate({...args,bundle}))
+  assert.equal(denied.code, 'BUNDLE_NOT_ALLOWED')
+  assert.equal(denied.sent, false)
+  const old = await exchange(dir, legacy, box.delegate({...args,bundle:''}))
+  const letter = JSON.parse(await readFile(dir + '/out/' + old.id + '.json'))
+  assert.equal(letter.task, 'delegate:' + grant.id + ':inspect')
+  const evidence = {...grantOffer('inspect').evidence,bundle}
+  await respond(dir, old, {mode:'host-agent',code:'CELL_INPUT_REQUIRED',result:JSON.stringify(evidence)})
+  await assert.rejects(box.status({id:old.id}), /INVALID_HANDOFF/)
+  await assert.rejects(mailbox(dir).status({id:old.id}), /INVALID_HANDOFF/)
+})
+
+test('missing, corrupt or unsafe Cell bundles leave no delivery or parser details behind', async t => {
+  const [dir, box] = await setup(t)
+  const { peer, args } = cellOffer()
+  const reject = async bundle => {
+    const failed = await exchange(dir, peer, box.delegate({...args,bundle}))
+    assert.equal(failed.sent, false)
+    assert.equal(failed.code, 'BUNDLE_UNAVAILABLE')
+    assert(!JSON.stringify(failed).includes('fixture-content'))
+  }
+  await reject('0'.repeat(64))
+  const digest = await stageBundle(dir)
+  const file = dir + '/out/bundle-' + digest + '.json'
+  await writeFile(file, '{"other.txt":"fixture-content"}')
+  await reject(digest)
+  await rename(file, file + '.old')
+  await symlink(file + '.old', file)
+  await reject(digest)
+  for (const raw of ['not JSON fixture-content', '[]', '{}', '{"empty.txt":""}', '{"sample.txt":5}',
+    Buffer.from([255]), JSON.stringify({'a.txt':'x'.repeat(4 * 1024 * 1024)}),
+    JSON.stringify({'sample.txt':'password=fixture-content'})]) {
+    await reject(await stageBundle(dir, raw))
+  }
+  for (const path of ['.hidden', 'dir/../x', '/file.txt', 'a//file', 'a\\b', 'a/AGENTS.md',
+    'AGENTS.override.md', 'node_modules/file', 'dir/secret.txt', 'key.pem']) {
+    await reject(await stageBundle(dir, JSON.stringify({[path]:'fixture-content'})))
+  }
+  assert((await readdir(dir + '/out')).every(name => name.startsWith('bundle-')))
+})
+
+test('Cell bundle binds the exact initial bytes to inspection evidence without sending the file text', async t => {
+  const [dir, box] = await setup(t)
+  const { peer, args, evidence } = cellOffer()
+  const bundle = await stageBundle(dir)
+  const delivery = await exchange(dir, peer, box.delegate({...args,bundle}))
+  const { id } = delivery
+  const path = dir + '/out/' + id + '.json'
+  const letter = JSON.parse(await readFile(path))
+  assert.equal(letter.task, 'delegate:' + args.grant + ':inspect:' + bundle)
+  assert.deepEqual(letter.context, [args.task, ...args.context])
+  assert(!JSON.stringify({delivery,letter}).includes('合成测试内容'))
+  const success = {mode:'host-agent',state:'completed',code:'AGENT_EXECUTED',check_exit:0,next:'none'}
+  for (const bad of [undefined, '', 'f'.repeat(64), null]) {
+    await respond(dir, delivery, {...success,result:JSON.stringify({...evidence,bundle:bad})})
+    await assert.rejects(box.status({id}), /INVALID_HANDOFF/)
+    await assert.rejects(mailbox(dir).status({id}), /INVALID_HANDOFF/)
+  }
+  const proof = {...evidence,bundle}
+  await respond(dir, delivery, {...success,result:JSON.stringify(proof)})
+  assert.deepEqual((await box.status({id})).evidence, proof)
+  assert.deepEqual((await mailbox(dir).status({id})).evidence, proof)
+  for (const changed of [letter.task + ':extra', letter.task.replace(bundle, 'b'.repeat(64))]) {
+    await writeFile(path, JSON.stringify({...letter,task:changed}))
+    await assert.rejects(box.status({id}), /INVALID_HANDOFF/)
+    await assert.rejects(mailbox(dir).status({id}), /INVALID_HANDOFF/)
+  }
+})
+
+test('Cell bundle follows two answers through restarts and cannot change in a question or delivery', async t => {
+  const [dir, box] = await setup(t)
+  const { peer, args, evidence } = cellOffer('deliver','isolated-linux')
+  const bundle = await stageBundle(dir)
+  const first = await exchange(dir, peer, box.delegate({...args,bundle}))
+  let current = first
+  for (const reply of ['First result', 'Second result']) {
+    const { id } = current
+    const need = {mode:'host-agent',code:'CELL_INPUT_REQUIRED'}
+    for (const bad of [undefined, 'e'.repeat(64)]) {
+      await respond(dir, current, {...need,result:JSON.stringify({...evidence,bundle:bad})})
+      await assert.rejects(mailbox(dir).status({id}), /INVALID_HANDOFF/)
+    }
+    await respond(dir, current, {...need,result:JSON.stringify({...evidence,bundle})})
+    assert.equal((await mailbox(dir).status({id})).cell_request.bundle, bundle)
+    await assert.rejects(mailbox(dir).respond({id,reply,bundle}), /INVALID_HANDOFF/)
+    const legacy = grantOffer('deliver','isolated-linux').peer
+    assert.equal((await exchange(dir, legacy, mailbox(dir).respond({id,reply}))).sent, false)
+    const resumed = mailbox(dir)
+    await writeFile(dir + '/out/bundle-' + bundle + '.json', '{"other.txt":"different"}')
+    assert.equal((await exchange(dir, peer, resumed.respond({id,reply}))).code,'BUNDLE_UNAVAILABLE')
+    await stageBundle(dir)
+    const next = await exchange(dir, peer, resumed.respond({id,reply}))
+    const answer = JSON.parse(await readFile(dir + '/out/' + next.id + '.json'))
+    assert.equal(answer.task, 'respond:' + args.grant + ':' + id)
+    const sent = {mode:'host-agent',code:'CELL_RESPONDED',seq:3,result:JSON.stringify({continuation:next.id})}
+    await respond(dir, current, sent)
+    assert.equal((await mailbox(dir).status({id})).continuation, next.id)
+    await respond(dir, next, {...need,result:JSON.stringify({...evidence,bundle:'f'.repeat(64)})})
+    await assert.rejects(resumed.status({id:next.id}), /INVALID_HANDOFF/)
+    current = next
+  }
+  const { id } = current
+  const success = {mode:'host-agent',state:'completed',code:'AGENT_DELIVERED',check_exit:0,next:'none'}
+  const proof = {...evidence,artifact:'9'.repeat(64),bundle}
+  for (const bad of [undefined, 'e'.repeat(64)]) {
+    await respond(dir, current, {...success,result:JSON.stringify({...proof,bundle:bad})})
+    await assert.rejects(mailbox(dir).status({id}), /INVALID_HANDOFF/)
+  }
+  await respond(dir, current, {...success,result:JSON.stringify(proof)})
+  assert.deepEqual((await mailbox(dir).status({id})).evidence, proof)
+  const initial = dir + '/out/' + first.id + '.json'
+  const raw = await readFile(initial, 'utf8')
+  await writeFile(initial, raw.replace(bundle, 'e'.repeat(64)))
+  await assert.rejects(mailbox(dir).status({id}), /INVALID_HANDOFF/)
+})
+
+test('discovery v4 allows plans and grants side by side, with a closed runtime and scope', async t => {
+  const [dir, box] = await setup(t)
+  const { grant, peer } = grantOffer()
+  const { plan } = offer()
+  const both = { ...peer, plans:[plan], targets:[plan.target,grant.target], access:['host-verify','host-agent'] }
+  const info = await exchange(dir,both,box.probe({}))
+  assert.equal(info.protocol,4)
+  assert.deepEqual(info.plans,[plan])
+  assert.deepEqual(info.grants,[grant])
+  const missing = { ...grant, runtime:undefined }
+  await assert.rejects(exchange(dir,{...peer,grants:[missing]},box.probe({})), /INVALID_HANDOFF/)
+  for (const bad of [{selected:2}, {selected:3}, {access:['text-only']}, {grants:[grant,grant]},
+    {targets:[grant.target,'alias'], access:['host-agent','host-agent'], grants:[grant,{...grant,target:'alias'}]},
+    {grants:[]}, {grants:null}, {grants:[null]}]) {
+    await assert.rejects(exchange(dir,{...peer,...bad},box.probe({})), /INVALID_HANDOFF/)
+  }
+  for (const bad of [{id:'4'.repeat(63)}, {id:'A'.repeat(64)}, {target:'other'}, {project:'../outside'},
+    {scope:'upgrade'}, {runtime:null}, {runtime:'remote'}, {path:'internal'}]) {
+    await assert.rejects(exchange(dir,{...peer,grants:[{...grant,...bad}]},box.probe({})), /INVALID_HANDOFF/)
+  }
+  assert.deepEqual(await readdir(dir+'/out'),[])
+})
+
+test('a project request never falls back to text, accepts extra privileges or sends obvious secrets', async t => {
+  const [dir, box] = await setup(t)
+  const { grant, peer, args } = grantOffer()
+  for (const bad of [{target:'../x'}, {grant:7}, {intent:'publish'}, {previous:'x'}, {plan:'x'},
+    {runtime:'macos'}, {context:Array(8).fill('x')}, {context:[false]}, {task:''}, {task:'x'.repeat(2049)}]) {
+    await assert.rejects(box.delegate({...args,...bad}), /INVALID_HANDOFF/)
+  }
+  for (const token of ['delegate:'+grant.id+':inspect', 'respond:'+grant.id+':00000000-0000-4000-8000-000000000001']) {
+    await assert.rejects(box.submit({...task,task:token}), /INVALID_HANDOFF/)
+  }
+  for (const bad of [{task:'api_key=synthetic'}, {context:['Authorization: sample']}]) {
+    assert.equal((await box.delegate({...args,...bad})).code,'SENSITIVE_INPUT')
+  }
+  for (const fresh of [{}, offer().peer, grantOffer('inspect').peer,
+    {...peer,grants:[{...grant,id:'2'.repeat(64)}]}]) {
+    const failed = await exchange(dir,fresh,box.delegate(args))
+    assert.equal(failed.code,'GRANT_UNAVAILABLE')
+    assert.equal(failed.sent,false)
+  }
+  assert.equal((await box.delegate(args,{timeout:10})).sent,false)
+  await assert.rejects(exchange(dir,peer,box.delegate({...args,task:'界'.repeat(1800)})), /INVALID_HANDOFF/)
+  assert.deepEqual(await readdir(dir+'/out'),[])
+})
+
+test('natural-language requests use the v2 envelope and lock inspect to the original intent', async t => {
+  const [dir, box] = await setup(t)
+  const { peer, args, evidence } = grantOffer('deliver','isolated-linux')
+  const task = '读取数据\r\n运行测试'
+  const context = Array(7).fill('context')
+  const delivery = await exchange(dir,peer,box.delegate({...args,intent:'inspect',task,context}))
+  const { id } = delivery
+  const record = JSON.parse(await readFile(dir+'/out/'+id+'.json'))
+  assert.equal(record.v,2)
+  assert.equal(record.task,'delegate:'+args.grant+':inspect')
+  assert.deepEqual(record.context,['读取数据\n运行测试', ...context])
+  assert(!('previous' in record))
+  const save = extra => respond(dir,delivery,{mode:'host-agent',state:'completed',code:'AGENT_EXECUTED',
+    check_exit:0,next:'none',result:JSON.stringify({...evidence,intent:'inspect'}),...extra})
+  for (const bad of [{mode:'host-verify'}, {mode:'text-only'}, {mode:undefined}, {code:'ANSWER'},
+    {code:'AGENT_DELIVERED'}, {state:'running'}, {check_exit:false}, {check_exit:3}, {check_exit:undefined},
+    {next:'host'}, {result:undefined}, {result:'not JSON'}, {result:JSON.stringify(evidence)}]) {
+    await save(bad)
+    await assert.rejects(box.status({id}),/INVALID_HANDOFF/)
+  }
+  for (const bad of [{cleanup:undefined}, {cleanup:'unknown'}, {commands:0}, {commands:1.5}, {commands:true}, {trace:'x'}, {artifact:'c'.repeat(64)},
+    {target:'other'}, {grant:'f'.repeat(64)}, {project:'wrong'}, {snapshot:'t'.repeat(64)}, {summary:'\u202e'},
+    {summary:'界'.repeat(400)}, {command:'no'}]) {
+    await save({result:JSON.stringify({...evidence,intent:'inspect',...bad})})
+    await assert.rejects(box.status({id}),/INVALID_HANDOFF/)
+  }
+  await save({})
+  const answer = await box.status({id})
+  assert.deepEqual(answer.evidence,{...evidence,intent:'inspect'})
+  assert.equal(answer.trust,'untrusted_data')
+  assert(!('result' in answer))
+  assert.equal((await box.retry({id})).code,'NOT_RETRYABLE')
+  await writeFile(dir+'/out/'+id+'.json', JSON.stringify({...record,context:['Different goal']}))
+  await assert.rejects(box.status({id}),/INVALID_HANDOFF/)
+  await writeFile(dir+'/out/'+id+'.json', JSON.stringify({...record,task:'delegate:'+args.grant+':deliver'}))
+  await assert.rejects(mailbox(dir).status({id}),/INVALID_HANDOFF/)
+})
+
+test('two one-use follow-ups retain intent, project and snapshot through reload without trusting text', async t => {
+  const [dir, box] = await setup(t)
+  const { peer, grant, args, evidence } = grantOffer()
+  const first = await exchange(dir,peer,box.delegate(args))
+  const input = { ...evidence,commands:0,summary:'Untrusted question' }
+  const need = {mode:'host-agent',code:'CELL_INPUT_REQUIRED',result:JSON.stringify(input)}
+  const reply = {id:first.id,reply:'Cell observation'}
+  assert.equal((await box.respond(reply)).code,'NOT_RESPONDABLE')
+  await respond(dir,first,need)
+  const requested = await box.status({id:first.id})
+  assert.deepEqual(requested.cell_request,input)
+  assert.equal(requested.trust,'untrusted_data')
+  assert.equal((await box.report({id:first.id,outcome:'passed'})).code,'NOT_REPORTABLE')
+  for (const bad of [{id:'bad'}, {grant:'x'}, {reply:' '}, {previous:first.id}, {intent:'deliver'}]) {
+    await assert.rejects(box.respond({...reply,...bad}),/INVALID_HANDOFF/)
+  }
+  assert.equal((await box.respond({...reply,reply:'password=synthetic'})).code,'SENSITIVE_INPUT')
+  for (const change of [{project:'other'}, {scope:'inspect'}, {runtime:'isolated-linux'}, {id:'a'.repeat(64)}]) {
+    const failed = await exchange(dir,{...peer,grants:[{...grant,...change}]},box.respond(reply))
+    assert.equal(failed.code,'GRANT_UNAVAILABLE')
+  }
+  const pair = await exchange(dir,peer,Promise.all([box.respond(reply),box.respond(reply)]))
+  const second = pair.find(d=>d.state==='submitted')
+  assert.equal(pair.find(d=>!d.id).code,'RESPONSE_IN_PROGRESS')
+  assert.equal((await box.respond(reply)).continuation,second.id)
+  const letter = JSON.parse(await readFile(dir+'/out/'+second.id+'.json'))
+  assert.equal(letter.task,'respond:'+grant.id+':'+first.id)
+  assert.deepEqual(letter.context,[reply.reply])
+  assert(!('previous' in letter))
+  const sent = {mode:'host-agent',seq:3,code:'CELL_RESPONDED'}
+  for (const continuation of ['other',first.id]) {
+    await respond(dir,first,{...sent,result:JSON.stringify({continuation})})
+    await assert.rejects(box.status({id:first.id}),/INVALID_HANDOFF/)
+  }
+  await respond(dir,first,{...sent,result:JSON.stringify({continuation:second.id})})
+  assert.deepEqual(await mailbox(dir).respond(reply), {state:'not_sent',code:'CELL_RESPONDED',continuation:second.id,sent:false})
+  await respond(dir,second,{...need,result:JSON.stringify({...input,snapshot:'0'.repeat(64)})})
+  await assert.rejects(box.status({id:second.id}),/INVALID_HANDOFF/)
+  await respond(dir,second,need)
+  const reload = mailbox(dir)
+  const third = await exchange(dir,peer,reload.respond({id:second.id,reply:'Additional observation'}))
+  await respond(dir,third,need)
+  await assert.rejects(reload.status({id:third.id}),/INVALID_HANDOFF/)
+  await respond(dir,third,{mode:'host-agent',code:'CELL_INPUT_LIMIT',result:'Additional context missing'})
+  const limited = await mailbox(dir).status({id:third.id})
+  assert.equal(limited.trust,'untrusted_data')
+  assert(!limited.cell_request)
+  assert.equal((await mailbox(dir).respond({id:third.id,reply:'Reply'})).code,'NOT_RESPONDABLE')
+  const success = {mode:'host-agent',state:'completed',next:'none',check_exit:0,code:'AGENT_DELIVERED'}
+  await respond(dir,third,{...success,result:JSON.stringify(evidence)})
+  await assert.rejects(reload.status({id:third.id}),/INVALID_HANDOFF/)
+  const final = {...evidence,artifact:'9'.repeat(64)}
+  await respond(dir,third,{...success,result:JSON.stringify(final)})
+  assert.deepEqual((await mailbox(dir).status({id:third.id})).evidence, final)
+  assert.equal((await reload.retry({id:third.id})).code,'NOT_RETRYABLE')
+  assert.equal((await readdir(dir+'/out')).length,3)
+})
+
+test('project questions bind the parent job rather than its alias, and messages never authorize work', async t => {
+  const [dir, box] = await setup(t)
+  const { peer,args,evidence } = grantOffer('inspect')
+  const delivery = await exchange(dir,peer,box.delegate(args))
+  const { id } = delivery
+  const job = '00000000-0000-4000-8000-000000000001'
+  let seq = 0
+  const save = changes => respond(dir,delivery,{mode:'host-agent',job,next:'host',seq:++seq,...changes})
+  for (const code of ['HOST_AUTH_REQUIRED','ROADMAP_REQUIRED']) {
+    await save({state:'needs_decision',code,result:'Untrusted message'})
+    const paused = await box.status({id})
+    assert(isPaused(paused))
+    assert.equal(paused.trust,'untrusted_data')
+    assert.equal((await box.respond({id,reply:'reply'})).code,'NOT_RESPONDABLE')
+    await save({state:'accepted',code:'HOST_RESUMED'})
+    assert.equal((await box.status({id})).state,'accepted')
+  }
+  await save({code:'CELL_INPUT_REQUIRED',next:'dsh',result:JSON.stringify(evidence)})
+  const answer = await exchange(dir,peer,box.respond({id,reply:'Reply'}))
+  const letter = JSON.parse(await readFile(dir+'/out/'+answer.id+'.json'))
+  assert.equal(letter.task,'respond:'+args.grant+':'+job)
+  await respond(dir,answer,{mode:'host-agent',code:'AGENT_BLOCKED',next:'host',check_exit:1,result:'Partial'})
+  const blocked = await box.status({id:answer.id})
+  assert.equal(blocked.trust,'untrusted_data')
+  assert.equal(blocked.result,'Partial')
+  assert(!blocked.evidence)
+  assert.equal((await box.retry({id:answer.id})).code,'NOT_RETRYABLE')
+  await rm(dir+'/in/'+id+'.json')
+  assert.equal((await box.respond({id,reply:'Another reply'})).code,'NOT_RESPONDABLE')
 })
 
 test('receipt reader refuses symlinks, oversized files and broken UTF-8', async t => {

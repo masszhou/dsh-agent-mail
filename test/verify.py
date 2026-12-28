@@ -28,7 +28,7 @@ def main():
     python("test/recovery.py", "--rounds", "12", "--limit", "4")
     python("test/endurance.py")
     if args.image:
-        for case in ("interop", "provider", "checks", "cross_language", "offline", "resume", "two_cells", "pause", "flow"):
+        for case in ("interop", "provider", "checks", "cross_language", "offline", "resume", "two_cells", "pause", "flow", "standing"):
             print("Isolated integration", case, flush=True)
             python(f"test/{case}.py", args.image)
     print("Fixture suite passed", "with containers" if args.image else "without containers")

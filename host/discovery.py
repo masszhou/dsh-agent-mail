@@ -8,6 +8,7 @@ import time
 from check import decode, read_file
 from policy import PUBLIC_ACCESS
 import plans
+import grants as projects
 from scanner import stamp
 
 MAX_RESPONSES = 32
@@ -48,7 +49,7 @@ class Discovery:
         # interpret plan modes, so only expose them to an opt-in peer.
         if 2 not in data["versions"]:
             return 0
-        return 3 if 3 in data["versions"] else 2
+        return max(v for v in data["versions"] if v in (2, 3, 4))
 
     def poll(self, busy=False):
         tick = self.monotonic()
@@ -78,12 +79,15 @@ class Discovery:
                 continue
             reply = dict(hello=1, id=uid, selected=version, busy=busy)
             if version:
-                grants = plans.active(self.sender.parent, self.route, self.clock()) if version == 3 else {}
+                grants = plans.active(self.sender.parent, self.route, self.clock()) if version >= 3 else {}
                 grants = plans.offers(grants, self.db, self.clock())
-                if not grants:
-                    reply["selected"] = 2
-                targets = sorted(set(self.route["targets"]) | set(grants))
-                access = [plans.mode(grants[name]["manifest"]) if name in grants else
+                # Negotiate independently of whether single-use plans have finished.
+                scopes = projects.active(self.sender.parent, self.route) if version >= 4 else {}
+                if version >= 4:
+                    reply["grants"] = [projects.public(record) for record in scopes.values()]
+                targets = sorted(set(self.route["targets"]) | set(grants) | set(scopes))
+                access = [projects.MODE if name in scopes else
+                          plans.mode(grants[name]["manifest"]) if name in grants else
                           PUBLIC_ACCESS[self.route["targets"][name]["handler"]] for name in targets]
                 if grants:
                     reply["plans"] = [plans.public(record) for record in grants.values()]

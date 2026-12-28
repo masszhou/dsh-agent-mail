@@ -13,6 +13,7 @@ from datetime import datetime, timezone, timedelta
 from check import decode, execute, read_file
 from discovery import Discovery
 import workflow
+import delegation
 from history import enroll, open_database
 from scanner import Outbox, stamp
 from policy import HANDLERS, PUBLIC_ACCESS, TARGET, valid_text, sensitive, validate
@@ -104,6 +105,7 @@ def connect(root):
       CREATE INDEX IF NOT EXISTS events_by_state_stamp ON events(state,stamp);
     """)
     workflow.setup(db)
+    delegation.setup(db)
     return db
 
 
@@ -201,6 +203,12 @@ class Router:
             if check_exit is not None:
                 self.db.execute("UPDATE execution SET check_exit=? WHERE job=?", (check_exit,uid))
             self.transition(uid, state, code, actor, result)
+            parent = None
+            if state in ("expired","cancelled"):
+                row = self.db.execute("SELECT request FROM jobs WHERE id=?", (uid,)).fetchone()
+                parent = delegation.end_response(self, json.loads(row[0]), state)
+        if parent:
+            self.publish(parent)
         self.publish(uid)
 
     def publish_denial(self, uid, code):
@@ -235,6 +243,8 @@ class Router:
             for key in ("mode","check_exit"):
                 if row[key] is not None:
                     receipt[key] = row[key]
+            if row["code"] == "AGENT_DELIVERED" and row["mode"] == "host-agent":
+                delegation.restore(self.root, row["id"], row["result"], write)
             name = row["delivery"] + ".json"
             self.snapshots.add(name)
             write(self.root/"in"/name, receipt, repair=True)
@@ -263,7 +273,7 @@ class Router:
         if sensitive(data):
             return self.reject(uid, "SENSITIVE_INPUT")
         # Do not let an invalid retry replace the dedup link to the original plan.
-        if "previous" in data and RESERVED.fullmatch(data["task"]):
+        if "previous" in data and (RESERVED.fullmatch(data["task"]) or delegation.reserved(data["task"])):
             return self.reject(uid, "BAD_PREVIOUS")
         identity = [data["target"], data["task"], data["context"]]
         key = hashlib.sha256(canonical(identity).encode()).hexdigest()
@@ -272,19 +282,25 @@ class Router:
         previous = data.get("previous")
         expired = data["expires_at"] <= self.clock()
         link = last and (not previous or previous == last["previous"])
+        if link and not previous and not delegation.same_snapshot(self, data, last):
+            link = False
         if previous and not link and (
                 not last or previous != last["id"] or last["state"] not in RETRYABLE):
             return self.reject(uid, "BAD_PREVIOUS")
         job = last["id"] if link else uid
+        parent = None
         with self.db:
             if not link:
                 self.db.execute("INSERT INTO jobs(id,source,task_key,request,previous) VALUES(?,?,?,?,?)",
                                 (uid, "cell", key, raw, previous))
                 if expired:
                     self.transition(uid, "expired", "EXPIRED", "dsh")
+                    parent = delegation.end_response(self, data, "expired")
                 else:
                     self.transition(uid, "accepted", "ACCEPTED", "host")
             self.db.execute("INSERT INTO deliveries VALUES(?,?,?)", (uid, digest, job))
+        if parent:
+            self.publish(parent)
         self.publish(delivery=uid)
         return "LINKED" if link else "NEW"
 
@@ -332,6 +348,7 @@ class Router:
         return False
 
     def work(self):
+        delegation.pause_check(self)
         workflow.resume(self)
         row = self.db.execute("""SELECT * FROM jobs WHERE state='accepted'
                                ORDER BY (code='WAITING_CAPACITY'), rowid LIMIT 1""").fetchone()
@@ -350,6 +367,8 @@ class Router:
         count = self.db.execute("""SELECT COUNT(*) FROM events WHERE state='dispatching'
                                 AND code='DISPATCHING' AND stamp>?""",
                                 (cutoff,)).fetchone()[0]
+        if delegation.reserved(request["task"]):
+            return delegation.handle(self, request, count >= self.route["hourly_limit"])
         reserved = RESERVED.fullmatch(request["task"])
         if reserved or row["code"] == "HOST_RESUMED":
             return workflow.handle(self, request, count >= self.route["hourly_limit"])

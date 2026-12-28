@@ -34,8 +34,8 @@ def exercise(root, image, api, scenario):
                 if proc.poll() is None:
                     proc.terminate()
         assert len(calls) == (0 if scenario == "rejected" else 1)
-        assert len(list((root / "out").glob("*.json"))) == 1
-        assert worker.db.execute("SELECT COUNT(*) FROM rejected").fetchone()[0] == (scenario == "rejected")
+        assert len(list((root / "out").glob("*.json"))) == (scenario != "rejected")
+        assert worker.db.execute("SELECT COUNT(*) FROM rejected").fetchone()[0] == 0
     finally:
         worker.close()
 

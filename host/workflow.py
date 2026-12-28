@@ -8,6 +8,7 @@ import gate
 import plans
 import promotion
 from check import Uncertain
+from policy import SENSITIVE, valid_text
 
 
 def setup(db):
@@ -18,6 +19,8 @@ def setup(db):
         job TEXT PRIMARY KEY, destination TEXT NOT NULL, pins TEXT NOT NULL, summary TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS resolutions(
         job TEXT PRIMARY KEY, seq INTEGER NOT NULL, consumed INTEGER DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS product_decisions(
+        job TEXT PRIMARY KEY, seq INTEGER NOT NULL, choice TEXT NOT NULL);
     """)
 
 
@@ -43,16 +46,28 @@ def continuation(router, job, plan, parent, summary):
     return True
 
 
-def resolve(db, uid, seq):
+def resolve(db, uid, seq, decision=None):
     """Local operator asserts a *specific* outstanding decision was addressed outside mail."""
+    if decision is not None and not (valid_text(decision) and decision.isprintable()
+                                     and len(decision.encode()) <= 512 and not SENSITIVE.search(decision)):
+        raise ValueError("Provide one non-sensitive product choice, at most 512 UTF-8 bytes")
     with db:
         n = db.execute("""INSERT OR REPLACE INTO resolutions(job,seq)
             SELECT id,seq FROM jobs WHERE id=? AND seq=? AND state='needs_decision'
             AND code IN ('HOST_AUTH_REQUIRED','ROADMAP_REQUIRED')
-            AND id IN (SELECT origin FROM plan_runs UNION SELECT continuation FROM plan_runs)""",
-                       (uid, seq)).rowcount
+            AND NOT EXISTS (SELECT 1 FROM resolutions WHERE job=? AND seq=?)
+            AND id IN (SELECT origin FROM plan_runs UNION SELECT continuation FROM plan_runs
+                       UNION SELECT job FROM agent_runs)""",
+                       (uid, seq, uid, seq)).rowcount
         if n != 1:
-            raise ValueError("No matching paused Host plan")
+            raise ValueError("No matching paused Host job")
+        if decision is not None:
+            n = db.execute("""INSERT OR REPLACE INTO product_decisions(job,seq,choice)
+                SELECT j.id,j.seq,? FROM jobs j JOIN agent_runs a ON a.job=j.id
+                WHERE j.id=? AND j.seq=? AND j.code='ROADMAP_REQUIRED'""",
+                (decision, uid, seq)).rowcount
+            if n != 1:
+                raise ValueError("Product choices only apply to delegated roadmap decisions")
 
 
 def resume(router):

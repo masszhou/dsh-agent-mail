@@ -39,7 +39,7 @@ class DiscoveryTest(unittest.TestCase):
         receipt = self.hello(versions=[1, 2, 3])
         self.worker.scan(force=False)
         response = router.decode(receipt.read_bytes())
-        self.assertEqual(response, dict(hello=1,id=receipt.stem[6:],selected=2,busy=False,
+        self.assertEqual(response, dict(hello=1,id=receipt.stem[6:],selected=3,busy=False,
                                        targets=["analyst","editor"],access=["text-only","text-only"],max_request_bytes=4096,
                                        max_result_bytes=2048,ttl_seconds=3600))
         self.assertFalse(self.worker.work())

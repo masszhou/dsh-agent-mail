@@ -18,7 +18,8 @@ INVALID = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\ufeff\u202a-\u202e\u2066-\u2
 SENSITIVE = re.compile(
     r"(?i)(?:-----BEGIN [^\n]*PRIVATE KEY|\b(?:sk-|gh[pousr]_|github_pat_)[a-z0-9_-]{12,}"
     r"|\b(?:password|api[_-]?key|(?:access|refresh)[_-]?token|client[_-]?secret|authorization)[\"']?\s*[:=]\s*\S+"
-    r"|\bbearer\s+\S{8,}|://[^/\s]+:[^/\s]+@|/Users/[^/\s]+/|/home/[^/\s]+/)"
+    r"|\bbearer\s+\S{8,}|://[^/\s]+:[^/\s]+@|/(?:Users|home|private|Volumes|var/folders|tmp)/"
+    r"|\b[a-z0-9][a-z0-9-]{0,62}\.local(?=[/\s:?#\x22\x27]|$))"
 )
 
 

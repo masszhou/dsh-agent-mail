@@ -2,9 +2,25 @@
 
 ## 一条命令回归
 
-在可信源码副本运行 `python3 -B test/verify.py`。加 `--image localhost/example-dsh:latest` 会再运行九组一次性、无外网的容器测试，需要本地 DSH 镜像含 Python 3.11+、Node 和原生 pi-ai 适配器。两种模式都不会调用真实模型。真实模型验收和长测单独运行。
+在可信源码副本运行 `python3 -B test/verify.py`。加 `--image localhost/example-dsh:latest` 会再运行十组一次性、无外网的容器测试，需要本地 DSH 镜像含 Python 3.11+、Node 和原生 pi-ai 适配器。两种模式都不会调用真实模型。真实模型验收和长测单独运行。
 
 复核安装包时，设置 `MAIL_TEST_PACKAGE` 为独立安装的 `node_modules/dsh-agent-mail` 绝对路径。DSH 工具测试会比对包内容并按包名加载。应从索引锁定的提交安装并使用同一提交的可信测试副本。
+
+## 自主选题的真实委托
+
+在可信 Mac 副本运行。准备私有的无敏感信息项目导出和一个**尚不存在**的本机证据目录。使用已登录的 Codex CLI，模型调用可能计费。不要指定题目、答案、命令或计划。
+
+```sh
+python3 -EsB test/blind.py localhost/example-dsh:latest "$EXPORT" "$EVIDENCE" --project sample --cell-input
+```
+
+- 默认只给跨平台发布质量目标，没有指定平台、工具、任务或验收步骤。选择在本地独立解决是可能的，但无法验收跨端委托。此时脚本会明确失败。
+- 使用新的隔离信箱和原生 DSH agent loop、工具、jobs 和通知。Cell 断网，通过独立适配器使用真实模型选择工具和参数。Host 使用另一独立的 Codex 进程。可用 `--model` 指定 Cell 的模型。没有脚本生成任务或模拟唤醒。
+- `--cell-input` 让 DSH 现场选择并打包所需的原始文件。省略该参数时由 Host 提供相同副本。加 `--goal FILE` 可对照验收已知任务，此时不能算作盲测。加 `--runtime-image ID` 可选择已核验的 Linux 离线镜像。
+- 先记录 `before.json`，再读取 `choices.jsonl` 和 `after.json`。核对授权、零计划、真实启动、最后验证命令、产物散列、唤醒、原会话收取及独立检查。仅模型选择超时时可在工具调度前重试推理。已投递的任务不能据此重跑。
+- 脚本检查了过程证据。还要逐项核对原始目标、返回文件和最终回答。交付一份失败诊断、跳过实际测量或验证目标不一致都不能算业务验收成功。证据目录包含原始素材和模型输出，只能本机保留，不要提交。
+- Cell 可能自行生成测试数据。提交内容与原文件不完全相同时，脚本保留收发验证结果，在 `after.json` 的 `unverified_inputs` 中记录差异文件的摘要，以状态码 2 退出。这种情况仍须独立重建用例、核对源码关系并复现实测结果。
+- 离线回归 `test/standing.py` 另用同一授权测试两端重启、不同目标及双向补充。该脚本使用模拟模型和执行器。
 
 ## 无网络、无模型
 
@@ -72,7 +88,7 @@ python3 -B test/two_cells.py localhost/example-dsh:latest
 python3 -EsB test/flow.py localhost/example-dsh:latest
 python3 -EsB test/flow.py localhost/example-dsh:latest --live
 npm pack --ignore-scripts
-python3 -EsB test/flow.py localhost/example-dsh:latest --live --package dsh-agent-mail-0.7.0.tgz
+python3 -EsB test/flow.py localhost/example-dsh:latest --live --package dsh-agent-mail-0.8.0.tgz
 ```
 
 第一条使用脚本决策和替代执行器，仍实际运行 DSH 原生工具、任务通知和临时文件发布。加 `--live` 后会通过本机登录的 Codex CLI 调用模型，可能计费。断网 Cell 使用 DSH 原生模型接口和本地适配器选择工具，另一独立的 CLI 进程在 Mac 运行检查。演练不接入生产模型路由。包测试先对照源码逐项核对归档内容，检查 Linux 和 Mac 两侧证据以及切换后的原始字节。测试结束清理临时目录。

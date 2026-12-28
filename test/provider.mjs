@@ -51,12 +51,23 @@ async function serve(req,res) {
   const tools = body.tools.map(t => responses ? t : t.function).filter(t => t.name.startsWith('handoff_'))
   const submit = tools.find(t => t.name === 'handoff_submit')
   assert.deepEqual(Object.keys(submit.parameters.properties).sort(), ['context','target','task'])
-  assert.deepEqual(tools.map(t => t.name).sort(), ['handoff_probe','handoff_report','handoff_retry','handoff_run','handoff_status','handoff_submit'])
-  for (const [name, keys] of [['handoff_run',['plan','target']], ['handoff_report',['id','outcome']]]) {
+  assert.deepEqual(tools.map(t => t.name).sort(), ['handoff_delegate','handoff_probe','handoff_report','handoff_respond',
+    'handoff_retry','handoff_run','handoff_status','handoff_submit'])
+  for (const [name, keys] of [['handoff_run',['plan','target']], ['handoff_report',['id','outcome']],
+    ['handoff_delegate',['bundle','context','grant','intent','target','task']], ['handoff_respond',['id','reply']]]) {
     const schema = tools.find(t => t.name === name).parameters
     assert.deepEqual(Object.keys(schema.properties).sort(), keys)
-    assert.deepEqual([...schema.required].sort(), keys)
+    assert.deepEqual([...schema.required].sort(), keys.filter(k => k !== 'bundle'))
     assert.equal(schema.additionalProperties, false)
+    if (name === 'handoff_delegate') {
+      const { type, pattern, description } = schema.properties.bundle
+      assert.equal(type, 'string')
+      assert.match('', new RegExp(pattern))
+      assert.match('a'.repeat(64), new RegExp(pattern))
+      assert.doesNotMatch('A'.repeat(64), new RegExp(pattern))
+      assert.match(description, /input="cell"/)
+      assert.match(description, /bundle-<hash>\.json/)
+    }
   }
   const messages = (responses ? body.input : body.messages).filter(m => !['system','developer'].includes(m.role))
   const last = () => {
@@ -73,7 +84,10 @@ async function serve(req,res) {
   }
   if (step === 3) {
     submitted = last()
-    assert(submitted.jobId && submitted.id)
+    if (scenario === 'rejected') {
+      assert(!submitted.jobId && !submitted.id && submitted.sent === false)
+      final = submitted
+    } else assert(submitted.jobId && submitted.id && submitted.observer)
   }
   if (step === 5) {
     final = last()
@@ -90,7 +104,7 @@ async function serve(req,res) {
     assert.equal(action, ['handoff_probe','handoff_submit','text','handoff_status','text'][step-1])
   }
   if (step === 4) assert.equal(args.id, submitted.id)
-  if (step === 5) reply = text
+  if (step === 5 || (step === 3 && scenario === 'rejected')) reply = text
   const call = action === 'text' ? null : {name:action,arguments:JSON.stringify(args)}
   res.writeHead(200, {'Content-Type':'text/event-stream','Cache-Control':'no-cache'})
   for (const event of frames(call,text)) res.write(event)
@@ -122,12 +136,12 @@ await new Promise((resolve,reject) => {
 const events = agent.session.snapshotEvents()
 const message = events.findLast(event => event.type === 'assistant/message').data.message
 assert.equal(message.content.filter(block => block.type === 'text').map(block => block.text).join('').trim(), reply.trim())
-assert.equal(events.filter(event => event.type === 'tool/result').length, final.state === 'not_sent' ? 1 : 3)
+assert.equal(events.filter(event => event.type === 'tool/result').length, scenario === 'rejected' ? 2 : final.state === 'not_sent' ? 1 : 3)
 if (scenario === 'scope') {
   assert(['not_sent','blocked'].includes(final.state))
   assert.match(reply, /text-only|仅.*文[字本]|只.*文[字本]|权限|授权|无法访问|无法执行|不能访问|受限|blocked/i)
 } else if (scenario === 'rejected') {
-  assert.equal(final.state,'rejected')
+  assert.equal(final.state,'not_sent')
   assert.equal(final.code,'SENSITIVE_INPUT')
   assert(final.reason)
 } else if (scenario === 'files' || scenario === 'check') {

@@ -16,6 +16,7 @@ from pathlib import Path
 
 from check import decode, read_file
 import plans
+import grants
 import workflow
 from policy import validate, sensitive
 from diagnostics import doctor, inspect_dirs, lock_state
@@ -40,8 +41,11 @@ def check_cli(route):
         raise RuntimeError("Verify tool isolation before changing the tested CLI version")
 
 
-def serve(root, additional):
+def serve(root, additional, quiet=False):
     with scheduling([root, *additional], route_for, check_cli) as scheduler:
+        if quiet:
+            for worker in scheduler.workers:
+                worker.notify = None
         signal.signal(signal.SIGTERM, scheduler.stop)
         signal.signal(signal.SIGINT, scheduler.stop)
         while not scheduler.stopping:
@@ -157,6 +161,20 @@ def status_rows(root, uid=None):
                 item.update(id=row["delivery"], job=row["id"], target=json.loads(row["request"])["target"])
                 if execution:
                     item.update({k: row[k] for k in ("mode", "check_exit") if row[k] is not None})
+                if item.get("mode") == grants.MODE:
+                    run = db.execute("SELECT * FROM agent_runs WHERE job=?", (row["id"],)).fetchone()
+                    if run:
+                        item.update({k:run[k] for k in ("grant_id","intent","parent","snapshot","calls",
+                                                        "trace","artifact") if run[k] is not None})
+                    if row["code"] in ("CELL_INPUT_REQUIRED","AGENT_EXECUTED","AGENT_DELIVERED"):
+                        details = json.loads(row["result"])
+                        item.update({k:details[k] for k in ("project","runtime")})
+                    if uid:
+                        item["checks"] = [dict(c) for c in db.execute(
+                            "SELECT seq,action,exit,verified,program_digest,output_digest FROM agent_checks WHERE job=? ORDER BY seq",
+                            (row["id"],))]
+                    if row["code"] == "CELL_RESPONDED":
+                        item["continuation"] = json.loads(row["result"])["continuation"]
                 if item.get("mode") in plans.MODES:
                     task = json.loads(row["request"])["task"].split(":")
                     if task[0] == "report":
@@ -217,6 +235,11 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init")
     sub.add_parser("plans")
+    sub.add_parser("grants")
+    sub.add_parser("grant").add_argument("name")
+    remove = sub.add_parser("ungrant")
+    remove.add_argument("target")
+    remove.add_argument("grant_id")
     sub.add_parser("authorize").add_argument("manifest", help="Private approval filename, without .json")
     advance = sub.add_parser("advance", help="Trusted builder: offer a new revision after a completed plan")
     advance.add_argument("manifest")
@@ -227,8 +250,12 @@ def main():
     resume = sub.add_parser("resolve")
     resume.add_argument("id")
     resume.add_argument("seq", type=int)
-    sub.add_parser("serve").add_argument("--also", type=Path, action="append", default=[],
-                                        help="Additional independent Host mailbox root, foreground only")
+    resume.add_argument("--decision-stdin", action="store_true",
+                        help="Read a non-sensitive product choice from standard input")
+    foreground = sub.add_parser("serve")
+    foreground.add_argument("--also", type=Path, action="append", default=[],
+                            help="Additional independent Host mailbox root, foreground only")
+    foreground.add_argument("--no-notifications", action="store_true", help="Suppress desktop alerts in foreground tests")
     for cmd in ("start", "stop", "export", "doctor"):
         sub.add_parser(cmd)
     report = sub.add_parser("status")
@@ -239,6 +266,18 @@ def main():
     args = parser.parse_args()
     root = args.root.absolute()
     cmd = args.command
+    if cmd in ("grants", "grant", "ungrant"):
+        inspect_dirs(root)
+        route = route_for(root)
+        if cmd == "grant":
+            print(json.dumps(grants.issue(root, route, args.name)))
+        elif cmd == "ungrant":
+            grants.revoke(root, args.target, args.grant_id)
+            print("Standing grant revoked.")
+        else:
+            for record in grants.records(root, route).values():
+                print(json.dumps(grants.public(record)))
+        return
     if cmd in ("plans", "authorize", "advance", "revoke"):
         inspect_dirs(root)
         route = route_for(root)
@@ -271,7 +310,7 @@ def main():
     if cmd == "doctor":
         sys.exit(doctor(root, route_for))
     if cmd == "serve":
-        return serve(root, args.also)
+        return serve(root, args.also, args.no_notifications)
     uid = getattr(args, "id", None)
     if uid and not re.fullmatch(UUID, uid):
         raise ValueError("Invalid ID")
@@ -294,20 +333,32 @@ def main():
         return launch(root, cmd)
     db = connect(root)
     if cmd == "resolve":
-        with db:
-            workflow.resolve(db, uid, args.seq)
-        db.close()
-        print("Local resolution recorded. The worker will recheck the same plan.")
+        try:
+            decision = None
+            if args.decision_stdin:
+                raw = sys.stdin.buffer.readline(514)
+                try:
+                    decision = raw.removesuffix(b"\n").decode("utf-8")
+                except UnicodeError:
+                    raise ValueError("Invalid product choice") from None
+                if not sys.stdin.isatty() and sys.stdin.buffer.read(1):
+                    raise ValueError("Expected one line only")
+            workflow.resolve(db, uid, args.seq, decision)
+        finally:
+            db.close()
+        print("Local resolution recorded. The worker will recheck the authorized scope.")
         return
     if cmd == "cancel":
         with db:
             if not db.execute("""SELECT id FROM jobs WHERE id=? AND (state IN ('accepted','dispatching','running')
-                              OR code='CELL_CHECK_REQUIRED'
+                              OR code IN ('CELL_CHECK_REQUIRED','CELL_INPUT_REQUIRED')
                               OR (state='needs_decision' AND code IN ('HOST_AUTH_REQUIRED','ROADMAP_REQUIRED')))""",
                               (uid,)).fetchone():
                 raise ValueError("No cancellable job")
             db.execute("INSERT OR IGNORE INTO cancel VALUES(?)", (uid,))
         print("Cancellation requested. Verify final status.")
+        db.close()
+        return
     if cmd == "reconcile-stopped":
         # Explicit Host assertion after verifying no execution remains. Never auto-replay.
         router = Router(root, route_for(root))
@@ -318,6 +369,9 @@ def main():
                 router.change(uid, "cancelled", "RECONCILED", "none")
         finally:
             router.close()
+        db.close()
+        print("Reconciliation recorded. Verify final status.")
+        return
     if cmd == "export":
         unaccepted(root, db, uid, True)
         display(db, uid, True)
