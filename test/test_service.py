@@ -11,6 +11,8 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
 import router
 import service
+import grants
+import preview
 
 CLOCK = "2030-01-01T10:00:00Z"
 
@@ -108,6 +110,83 @@ class SeparateCells(unittest.TestCase):
         with patch.object(scheduler.workers[1].discovery, "poll", side_effect=OSError()):
             self.assertTrue(scheduler.tick())
         self.assertEqual(self.calls, ["red"])
+
+    def install_driver(self, idx, *, target='sample', recovery=True):
+        root = self.roots[idx]
+        driver = self.root/"driver.py"
+        driver.write_text("""import json,sys,time
+assert json.load(sys.stdin)=={"action":"recover"}
+time.sleep(.4)
+print(json.dumps(dict(state="recovered", removed=2, pending=1, detail="private")))
+""")
+        driver.chmod(0o600)
+        config = dict(target=target, project="demo", scope="inspect", runtime="host-cli",
+                      input="git", repository="https://github.com/example/sample.git",
+                      ref="refs/heads/main", report=True, staging=True, preview_domain="preview.invalid",
+                      preview_driver=str(driver), brief="Temporary preview")
+        if recovery:
+            config.update(preview_recovery=True)
+        intake = root/"private/approvals"
+        intake.mkdir(exist_ok=True, mode=0o700)
+        router.write(intake/"example.json", config)
+        return grants.issue(root, self.routes[root], "example")
+
+    def test_idle_only_opt_in_recovery_keeps_all_mailboxes_responsive(self):
+        scheduler = self.serve()
+        grant = self.install_driver(0)
+        for field in ("preview_driver", "preview_recovery"):
+            self.assertNotIn(field,grant)
+        token = uid()
+        name = "hello-"+token+".json"
+        for root in self.roots:
+            router.write(root/"out"/name, dict(hello=1,id=token,created_at=CLOCK,versions=[2]))
+        scheduler.recover_idle()
+        for root in self.roots:
+            self.assertTrue(json.loads((root/"in"/name).read_bytes())["busy"])
+        summary = self.roots[0]/"private/preview-recovery.json"
+        stats = json.loads(summary.read_bytes())
+        self.assertIs(type(stats.pop("checked_at")), int)
+        self.assertEqual(stats,dict(drivers=1,removed=2,pending=1,errors=0))
+        self.assertFalse((self.roots[1]/"private/preview-recovery.json").exists())
+        with patch.object(preview,"recover") as run:
+            scheduler.recover_idle()
+            grants.revoke(self.roots[0], grant["target"], grant["id"])
+            scheduler.next_recovery = 0
+            scheduler.recover_idle()
+            self.install_driver(0,recovery=False)
+            scheduler.next_recovery = 0
+            scheduler.recover_idle()
+            run.assert_not_called()
+
+    def test_recovery_rechecks_each_grant_and_refuses_a_shared_directory(self):
+        scheduler = self.serve()
+        self.install_driver(0)
+        with self.assertRaises(ValueError):
+            self.install_driver(0,target="other",recovery=False)
+        self.install_driver(1)
+        with patch.object(preview,"recover") as run:
+            scheduler.recover_idle()
+            run.assert_not_called()
+        for root in self.roots:
+            self.assertEqual(json.loads((root/"private/preview-recovery.json").read_bytes())["errors"],1)
+
+    def test_recovery_failure_is_local_and_nonfatal(self):
+        scheduler = self.serve()
+        self.install_driver(0)
+        for value in ({"state":"error"}, {"state":"recovered","pending":False,"removed":-1},
+                      {"state":"recovered","pending":0,"removed":True}):
+            scheduler.next_recovery = 0
+            with patch.object(preview,"_driver",return_value=value):
+                scheduler.recover_idle()
+            stats = json.loads((self.roots[0]/"private/preview-recovery.json").read_bytes())
+            self.assertEqual((stats["errors"],stats["removed"]),(1,0))
+        self.submit(1,uid(),"next")
+        self.assertTrue(scheduler.tick())
+        scheduler.next_recovery = 0
+        scheduler.stop()
+        with patch.object(preview,"recover") as run:
+            scheduler.recover_idle()
+            run.assert_not_called()
 
     def test_reject_duplicate_alias_nested_and_insecure_paths(self):
         red, blue = self.roots

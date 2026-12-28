@@ -3,6 +3,7 @@
 The Host selects the repository and branch. No checkout, filters, submodules,
 project configuration or project programs run during acquisition.
 """
+from contextvars import ContextVar
 import hashlib
 import ipaddress
 import os
@@ -33,11 +34,37 @@ SSH_COMMAND = ("/usr/bin/ssh -F /dev/null -oBatchMode=yes -oStrictHostKeyCheckin
                "-oUpdateHostKeys=no -oClearAllForwardings=yes -oConnectTimeout=12 "
                "-oIdentityFile=none -oForwardAgent=no -oForwardX11=no "
                "-oPreferredAuthentications=publickey -oRequestTTY=no")
+_PROGRESS = ContextVar("git_source_progress", default=None)
 
 
 def _require(condition):
     if not condition:
         raise ValueError("Invalid Git source or unsupported snapshot")
+
+
+def monitored(config, revision, stop, **options):
+    """Keep the caller's mailbox responsive on its own SQLite thread during acquisition."""
+    next_check = 0
+
+    def check():
+        nonlocal next_check
+        now = time.monotonic()
+        if now >= next_check:
+            next_check = now + .2
+            _require(not stop())
+
+    token = _PROGRESS.set(check)
+    try:
+        check()
+        return acquire(config, revision, **options)
+    finally:
+        _PROGRESS.reset(token)
+
+
+def _poll():
+    check = _PROGRESS.get()
+    if check is not None:
+        check()
 
 
 def validate(config):
@@ -59,6 +86,7 @@ def validate(config):
 
 
 def _owned(path, directory=True):
+    _poll()
     info = path.lstat()
     _require(info.st_uid == os.getuid() and not info.st_mode & 0o022 and
              (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)))
@@ -115,6 +143,7 @@ def _check_pack(view):
 
 
 def _git(view, *args, limit=128, data=b"", online=False):
+    _poll()
     # No inherited Git variables, credential helpers, askpass, proxy or HOME.
     env = dict(PATH="/usr/bin:/bin", HOME=str(view), XDG_CONFIG_HOME=str(view), TMPDIR=str(view),
                LC_ALL="C", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
@@ -147,6 +176,7 @@ def _git(view, *args, limit=128, data=b"", online=False):
                 with selectors.DefaultSelector() as selector:
                     selector.register(proc.stdout, selectors.EVENT_READ)
                     while True:
+                        _poll()
                         _require(time.monotonic() < deadline)
                         if online:
                             _check_pack(view)
@@ -157,7 +187,16 @@ def _git(view, *args, limit=128, data=b"", online=False):
                             break
                         output.extend(chunk)
                         _require(len(output) <= limit)
-                _require(proc.wait(timeout=3) == 0)
+                # Git may close stdout while still waiting on its transport.
+                exited_by = time.monotonic() + 3
+                while proc.poll() is None:
+                    _poll()
+                    _require(time.monotonic() < exited_by)
+                    try:
+                        proc.wait(timeout=.1)
+                    except subprocess.TimeoutExpired:
+                        continue
+                _require(proc.returncode == 0)
                 if online:
                     _check_pack(view)
             finally:
@@ -260,6 +299,7 @@ def _tree(view, tree):
     trees = {b"": (tree, bytearray())}
     total = 0
     for record in records[:-1].split(b"\0"):
+        _poll()
         header, _, raw = record.partition(b"\t")
         name = validate_path(raw)
         key = unicodedata.normalize("NFD", name).casefold()
@@ -289,6 +329,7 @@ def _tree(view, tree):
     files = {}
     offset = 0
     for name, oid, size in blobs:
+        _poll()
         header = f"{oid} blob {size}\n".encode()
         _require(raw.startswith(header, offset))
         offset += len(header)
@@ -319,6 +360,7 @@ def _checkout(target, commit, body, trees, blobs, files):
         written = set()
 
         def write_object(oid, kind, data):
+            _poll()
             if oid in written:
                 return
             path = git / "objects" / oid[:2] / oid[2:]

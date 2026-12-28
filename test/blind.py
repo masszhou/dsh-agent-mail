@@ -159,6 +159,7 @@ def run(args):
                 assert report["deployment"]["tls_verified"]
                 if args.preview_driver:
                     assert report["deployment"]["remote"] and report["deployment"]["withdrawn_status"] in (404,410)
+                    assert len(report["deployment"]["resource_sha256"]) == 64
                 else:
                     assert report["deployment"]["ports_closed"]
                 if not args.native:

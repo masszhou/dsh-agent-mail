@@ -2,6 +2,7 @@
 import hashlib
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -339,6 +340,38 @@ class Fixture(unittest.TestCase):
             with patch.dict(os.environ,env,clear=True), patch.object(source.subprocess, "Popen") as popen:
                 self.rejected(dict(self.config, repository=SSH_URL))
                 popen.assert_not_called()
+
+    def test_silent_fetch_and_post_eof_wait_are_interruptible_without_network(self):
+        popen = subprocess.Popen
+        for close in (False, True):
+            processes, beats = [], []
+
+            def slow_fetch(args, **kwargs):
+                self.assertIn("fetch", args)
+                self.assertEqual(kwargs["env"]["GIT_ALLOW_PROTOCOL"], "ssh")
+                script = ("import os; os.close(1); " if close else "") + "import time; time.sleep(5)"
+                proc = popen([sys.executable, "-EsB", "-c", script], **kwargs)
+                processes.append(proc)
+                return proc
+
+            def stop():
+                beats.append(len(processes))
+                return bool(processes)
+
+            with self.subTest(closed_stdout=close), patch.dict(os.environ, SSH_AUTH_SOCK="/unused"), \
+                    patch.object(source.subprocess, "Popen", side_effect=slow_fetch):
+                with self.assertRaises(ValueError):
+                    source.monitored(dict(self.config, repository=SSH_URL), None, stop)
+                self.assertEqual(len(processes), 1)
+                self.assertEqual(processes[0].returncode, -signal.SIGKILL)
+                self.assertEqual((beats[0], beats[-1]), (0, 1))
+            # A cancelled fetch cannot poison the next, independent acquisition.
+            self.assertEqual(source.acquire(self.config)[1]["revision"], self.tip)
+
+    def test_cancelled_before_fetch_does_not_start_a_command(self):
+        with patch.object(source.subprocess, "Popen") as run, self.assertRaises(ValueError):
+            source.monitored(dict(self.config, repository=URL), None, lambda: True)
+        run.assert_not_called()
 
 
 if __name__ == "__main__":

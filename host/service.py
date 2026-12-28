@@ -1,10 +1,16 @@
 """One serial executor, independent mailboxes. No routing based on sender fields."""
 
 from contextlib import ExitStack, contextmanager
+from pathlib import Path
 import os
 import stat
+import subprocess
+import time
 
-from router import Router
+from check import Uncertain
+import grants
+import preview
+from router import Router, write
 
 
 def separate_roots(roots):
@@ -36,6 +42,7 @@ class Scheduler:
         self.workers = tuple(workers)
         self.cursor = 0
         self.stopping = False
+        self.next_recovery = 0
         if len(self.workers) > 1:
             for worker in self.workers:
                 worker.busy_poll = self.busy_poll
@@ -63,6 +70,43 @@ class Scheduler:
             if worker.work():
                 return True
         return False
+
+    def recover_idle(self):
+        """Only dispatch opted-in drivers between jobs, serially with publication."""
+        if self.stopping or time.monotonic() < self.next_recovery:
+            return
+        self.next_recovery = time.monotonic() + 300
+        active = [(w, key, row) for w in self.workers
+                  for key, row in grants.active(w.root, w.route).items()
+                  if "preview_driver" in row["config"]]
+        folders = [Path(row["config"]["preview_driver"]).parent for _, _, row in active]
+        for worker in self.workers:
+            summary = dict(drivers=0, removed=0, pending=0, errors=0)
+            for owner, key, row in active:
+                if self.stopping:
+                    return
+                if owner is not worker or not row["config"].get("preview_recovery"):
+                    continue
+                if grants.active(owner.root, owner.route).get(key) != row:
+                    continue
+                summary["drivers"] += 1
+                path = Path(row["config"]["preview_driver"])
+                if folders.count(path.parent) != 1:
+                    summary["errors"] += 1
+                    continue
+                try:
+                    removed, pending = preview.recover(path, self.busy_poll)
+                    summary["removed"] += removed
+                    summary["pending"] += pending
+                except (Uncertain, OSError, subprocess.SubprocessError, ValueError, RecursionError):
+                    summary["errors"] += 1
+            if summary["drivers"]:
+                try:
+                    write(worker.root/"private/preview-recovery.json",
+                          dict(summary, checked_at=int(time.time())), repair=True)
+                except OSError:
+                    # Monitoring is best effort. Driver ownership is durable separately.
+                    pass
 
 
 @contextmanager

@@ -284,6 +284,10 @@ class Router:
         link = last and (not previous or previous == last["previous"])
         if link and not previous and not delegation.same_snapshot(self, data, last):
             link = False
+        # A shutdown interrupted the lookup. Recheck the envelope on restart
+        # rather than recording a new job on an inconclusive comparison.
+        if self.stopping:
+            return "DEFERRED"
         if previous and not link and (
                 not last or previous != last["id"] or last["state"] not in RETRYABLE):
             return self.reject(uid, "BAD_PREVIOUS")
@@ -334,8 +338,6 @@ class Router:
         return bool(self.db.execute("SELECT 1 FROM cancel WHERE job=?", (uid,)).fetchone())
 
     def check_worker(self, uid):
-        if self.stopping or self.cancelled(uid):
-            return True
         # The model stream calls this at least every 250 ms, so discovery also works
         # during a long turn. Discovery failure must not invalidate an active turn.
         try:
@@ -345,7 +347,7 @@ class Router:
                 self.busy_poll()
         except OSError:
             pass
-        return False
+        return self.stopping or self.cancelled(uid)
 
     def work(self):
         delegation.pause_check(self)

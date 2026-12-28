@@ -659,12 +659,19 @@ test('only native staging advertises remote access and remote cleanup needs a wi
   }
   invalidReport(await send({remote:false,withdrawn_status:undefined,ports_closed:true}))
   for (const bad of [{withdrawn_status:undefined,ports_closed:true},{withdrawn_status:200},{withdrawn_status:'404'},
-    {withdrawn_status:500},{removed:false},{tls_verified:false}]) {
+    {withdrawn_status:500},{removed:false},{tls_verified:false},{resource_sha256:'invalid'}]) {
     invalidReport(await send(bad))
     invalidReport(await mailbox(dir).status({id}))
   }
+  const managed = {resource_sha256:hash('preview'),path:'/src/readme.txt',bytes:7,response_sha256:'2'.repeat(64)}
+  for (const change of [{path:'/other'},{bytes:6},{response_sha256:hash('modified')}]) {
+    invalidReport(await send({...managed,...change}))
+    invalidReport(await mailbox(dir).status({id}))
+  }
+  assert.equal((await send({})).state,'completed')
   for (const withdrawn_status of [404,410]) {
-    const row = await send({withdrawn_status})
+    const row = await send({...managed,withdrawn_status})
+    assert.equal(row.report_summary.resource_sha256,hash('preview'))
     assert.equal(row.state,'completed')
     assert.equal(row.report_summary.withdrawn_status,withdrawn_status)
     assert.equal(row.report_summary.deployment_removed,true)
@@ -1149,6 +1156,23 @@ test('discovery v4 allows plans and grants side by side, with a closed runtime a
   assert.deepEqual(await readdir(dir+'/out'),[])
 })
 
+test('preflight indicates rejected fields without echoing them and allows correction before delivery',async t=>{
+  const [dir,box] = await setup(t)
+  const {peer,args} = grantOffer()
+  const failed = await box.delegate({...args,task:'Authorization: sample',context:['ok','api_key=synthetic']})
+  assert.equal(failed.sent,false)
+  assert.deepEqual(failed.fields,['task','context[1]'])
+  assert.doesNotMatch(JSON.stringify(failed),/sample|synthetic/)
+  const large = await exchange(dir,peer,box.delegate({...args,task:'测'.repeat(1600)}))
+  assert.equal(large.code,'REQUEST_TOO_LARGE')
+  assert.equal(large.sent,false)
+  assert(large.bytes>4096)
+  assert.deepEqual(await readdir(dir+'/out'),[])
+  const accepted = await exchange(dir,peer,box.delegate(args))
+  assert.equal(accepted.state,'submitted')
+  assert.deepEqual(await readdir(dir+'/out'),[accepted.id+'.json'])
+})
+
 test('a project request never falls back to text, accepts extra privileges or sends obvious secrets', async t => {
   const [dir, box] = await setup(t)
   const { grant, peer, args } = grantOffer()
@@ -1169,7 +1193,12 @@ test('a project request never falls back to text, accepts extra privileges or se
     assert.equal(failed.sent,false)
   }
   assert.equal((await box.delegate(args,{timeout:10})).sent,false)
-  await assert.rejects(exchange(dir,peer,box.delegate({...args,task:'界'.repeat(1800)})), /INVALID_HANDOFF/)
+  const oversized = await exchange(dir,peer,box.delegate({...args,task:'界'.repeat(1800)}))
+  assert.equal(oversized.code,'REQUEST_TOO_LARGE')
+  assert.equal(oversized.state,'not_sent')
+  assert.equal(oversized.sent,false)
+  assert.equal(oversized.id,undefined)
+  assert(oversized.bytes>5400)
   assert.deepEqual(await readdir(dir+'/out'),[])
 })
 

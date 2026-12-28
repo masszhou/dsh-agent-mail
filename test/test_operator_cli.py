@@ -28,6 +28,14 @@ def result(outcome="ready", **kwargs):
 
 
 class EventChecks(unittest.TestCase):
+    def test_expired_turn_cannot_trigger_more_operator_side_effects(self):
+        read, write = os.pipe()
+        os.close(write)
+        with os.fdopen(read,"rb") as stream:
+            proc = type("Process", (), {"stdout":stream})
+            with self.assertRaises(cli.Uncertain):
+                list(cli._events(proc, lambda:self.fail("expired turn was polled"),time.monotonic()-1))
+
     def verdict(self, *items):
         started = []
         value = cli._disposition([*START, *items, END], "sample", lambda: started.append(True))

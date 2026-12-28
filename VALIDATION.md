@@ -1,4 +1,4 @@
-# 0.9.0 验证
+# 0.9.1 验证
 
 | 要回答的问题 | 对应检查 |
 | --- | --- |
@@ -6,6 +6,7 @@
 | DSH 能否自己决定委托、接收结果 | 使用独立 Cell 和临时信箱，观察工具调用、唤醒与收件。探测成功只证明通信可用 |
 | Mac 是否执行了指定版本的测试 | 核对 Git 提交、树、文件摘要、步骤、实际测试输出与清理记录 |
 | 是否完成预期部署 | 核对部署位置、独立 HTTPS 观测、业务条件及撤回。回环测试、模拟响应均不能证明云环境可用 |
+| 后台中断后能否恢复 | 在专用测试授权下中断一次预览，重启后确认租期内未误删、到期后服务商已无对应版本，再检查原地址。恢复测试不代替正常交付 |
 
 ## 一条命令回归
 
@@ -43,7 +44,7 @@ python3 -EsB test/blind.py localhost/example-dsh:latest "$CELL_REPO" "$EVIDENCE"
 
 - `--native` 要与 `--staging-repository` 和 `--goal` 一起使用。不加 `--cell-input`。需要额外只读工具时可重复指定 `--tools DIRECTORY`。要另测离线 Linux，换用 `--runtime-image IMAGE_ID`，不要同时传 `--native`。
 - 默认检查本地分支。若添加 `--tracking`，本地仓库须已更新到相同的 origin 跟踪分支。远端读取仅限[授权的 Git 来源](GRANTS.md#git-输入)。SSH 测试需要事先独立完成主机身份核验，并让发起测试的 Host 进程可用已授权的 agent。离线 Git 测试只验证参数和读取隔离。
-- 这个脚本检查本地临时部署。远程预览需另行获得专用非生产环境授权。在该环境独立核对新建资源、HTTPS 业务检查、服务商侧删除以及同一路径的 404 或 410。没有真实目标环境证据时，标为未验收。
+- 默认检查本地临时部署。已获准发布公开 Git 文件时可加 `--preview-driver "$DRIVER" --preview-domain "$DOMAIN"` 做真实远程预览。在专用非生产环境独立核对新建资源、HTTPS 业务检查、服务商侧删除以及同一路径的 404 或 410。以资源名称摘要关联复查。没有真实目标环境证据时，标为未验收。
 
 ## 复核执行证据
 
@@ -119,7 +120,7 @@ python3 -B test/two_cells.py localhost/example-dsh:latest
 python3 -EsB test/flow.py localhost/example-dsh:latest
 python3 -EsB test/flow.py localhost/example-dsh:latest --live
 npm pack --ignore-scripts
-python3 -EsB test/flow.py localhost/example-dsh:latest --live --package dsh-agent-mail-0.9.0.tgz
+python3 -EsB test/flow.py localhost/example-dsh:latest --live --package dsh-agent-mail-0.9.1.tgz
 ```
 
 第一条使用脚本决策和替代执行器，仍实际运行 DSH 原生工具、任务通知和临时文件发布。加 `--live` 后会通过本机登录的 Codex CLI 调用模型，可能计费。断网 Cell 使用 DSH 原生模型接口和本地适配器选择工具，另一独立的 CLI 进程在 Mac 运行检查。演练不接入生产模型路由。包测试先对照源码逐项核对归档内容，检查 Linux 和 Mac 两侧证据以及切换后的原始字节。测试结束清理临时目录。

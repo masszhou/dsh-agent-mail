@@ -140,6 +140,7 @@ class Witness:
         self.result = None
         self.next = 0
         self.allowed_paths = None
+        self.heartbeat = None
         self.domain = "am-"+secrets.token_hex(10)+"."+preview_domain if preview_domain else None
         if self.domain:
             return
@@ -159,26 +160,11 @@ class Witness:
                 return
             if self.allowed_paths is not None and path not in self.allowed_paths:
                 return
-            self.result = None
             if self.domain:
-                conn = http.client.HTTPSConnection(self.domain,timeout=5)
                 self.next += 2
-            else:
-                public = read_file(self.work/"ca.pem",32768).decode("ascii")
-                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-                ctx.load_verify_locations(cadata=public)
-                conn = http.client.HTTPSConnection("127.0.0.1",self.port,context=ctx,timeout=2)
-            try:
-                conn.request("GET",path,headers={"Accept-Encoding":"identity","Connection":"close"})
-                resp = conn.getresponse()
-                if not 200<=resp.status<400:
-                    return
-                raw = resp.read(33554433)
-                if len(raw)>33554432 or resp.length:
-                    return
-                facts = dict(path=path,status=resp.status,bytes=len(raw),response_sha256=hashlib.sha256(raw).hexdigest())
-            finally:
-                conn.close()
+            facts = preview.waiting(self.heartbeat, self._get, path)
+            if not facts:
+                return
         except (ValueError,TypeError,OSError,KeyError,http.client.HTTPException):
             return
         with tempfile.NamedTemporaryFile(mode="w",dir=self.work,delete=False) as out:
@@ -187,12 +173,58 @@ class Witness:
         self.result = facts
         self.progress("HOST_HTTPS_VERIFIED")
 
+    def _get(self, path):
+        if self.domain:
+            conn = http.client.HTTPSConnection(self.domain,timeout=5)
+        else:
+            public = read_file(self.work/"ca.pem",32768).decode("ascii")
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.load_verify_locations(cadata=public)
+            conn = http.client.HTTPSConnection("127.0.0.1",self.port,context=ctx,timeout=2)
+        try:
+            conn.request("GET",path,headers={"Accept-Encoding":"identity","Connection":"close"})
+            resp = conn.getresponse()
+            if not 200<=resp.status<400:
+                return
+            raw = resp.read(33554433)
+            if len(raw)>33554432 or resp.length:
+                return
+            return dict(path=path,status=resp.status,bytes=len(raw),response_sha256=hashlib.sha256(raw).hexdigest())
+        finally:
+            conn.close()
+
     def closed(self):
         with socket.socket() as sock:
             sock.settimeout(1)
             return sock.connect_ex(("127.0.0.1", self.port)) == errno.ECONNREFUSED
 
+    def confirm_origin(self, path, body, stopping):
+        """A successful provider write may precede propagation to the new route.
+
+        This check creates no witness. The CLI must still request a fresh
+        independent observation when testing its chosen release path.
+        """
+        end = time.monotonic() + 30
+        expected = hashlib.sha256(body).hexdigest()
+        for attempt in range(12):
+            if stopping() or time.monotonic() >= end:
+                break
+            try:
+                facts = preview.waiting(self.heartbeat, self._get, path)
+            except (OSError, http.client.HTTPException):
+                facts = None
+            if facts and 200 <= facts["status"] < 300:
+                if facts["response_sha256"] != expected or facts["bytes"] != len(body):
+                    raise Uncertain()
+                return
+            if attempt < 11:
+                preview.waiting(self.heartbeat, time.sleep, 2)
+        raise Uncertain()
+
     def withdrawal(self):
+        return preview.waiting(self.heartbeat, self._withdrawal)
+
+    def _withdrawal(self):
         # A DNS error, TLS failure or transient outage is not proof of withdrawal.
         conn = http.client.HTTPSConnection(self.domain,timeout=8)
         try:
@@ -249,8 +281,11 @@ def run(binary,work,request,started,stop,progress,*,audit,record,deployment=None
         host.update(port=witness.port)
     else:
         host["deployment"] = "Build and test only. Do not deploy."
+    def stopping():
+        return time.monotonic() >= deadline or stop()
+
     def halt():
-        if stop():
+        if stopping():
             return True
         if delivery:
             delivery.poll()
@@ -258,7 +293,7 @@ def run(binary,work,request,started,stop,progress,*,audit,record,deployment=None
             publication.poll()
         elif witness:
             witness.poll()
-        return False
+        return time.monotonic() >= deadline
 
     prompt = json.dumps(dict(nonce=nonce,host=host,untrusted_cell=cell),ensure_ascii=False)
     with tempfile.TemporaryDirectory(dir="/private/tmp") as home, tempfile.TemporaryFile() as instructions:
@@ -269,7 +304,11 @@ def run(binary,work,request,started,stop,progress,*,audit,record,deployment=None
         env = dict(HOME=home,CODEX_HOME=str(Path.home()/".codex"),PATH="/opt/homebrew/bin:/usr/bin:/bin")
         args = arguments(binary,work,schema,tools,witness is not None,bool(preview_domain),bool(publication))
         deadline = time.monotonic()+timeout
-        if stop():
+        if witness:
+            witness.heartbeat = stop
+        if publication:
+            publication.heartbeat, publication.stopping = stop, stopping
+        if stopping():
             raise Uncertain()
         with contextlib.ExitStack() as cleanup:
             if publication:
@@ -284,7 +323,7 @@ def run(binary,work,request,started,stop,progress,*,audit,record,deployment=None
                     os.killpg(proc.pid,signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-    if stop():
+    if stopping():
         raise Uncertain()
     if witness:
         if not witness.domain and not witness.closed():
@@ -295,7 +334,8 @@ def run(binary,work,request,started,stop,progress,*,audit,record,deployment=None
             if publication:
                 if not publication.deleted or publication.status not in (404,410):
                     raise Uncertain()
-                deployment.update(withdrawn_status=publication.status)
+                deployment.update(withdrawn_status=publication.status,
+                                  resource_sha256=hashlib.sha256(publication.name.encode()).hexdigest())
             elif witness.domain:
                 deployment.update(withdrawn_status=witness.withdrawal())
             else:

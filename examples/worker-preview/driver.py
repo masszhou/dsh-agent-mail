@@ -17,6 +17,7 @@ CLI = ROOT / "node_modules/wrangler/bin/wrangler.js"
 STATE = ROOT / ".ownership"
 PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 LIMIT = 1024 * 1024
+LEASE = 45 * 60  # Longer than one Host CLI execution.
 DEADLINE = float("inf")
 NAME = re.compile(r"am-[a-f0-9]{20}")
 OWNER = re.compile(r"[a-f0-9]{20}")
@@ -111,6 +112,11 @@ def load(name):
     row=json.loads(path.read_bytes(),object_pairs_hook=unique)
     require(row["name"]==name and OWNER.fullmatch(row["owner"])
             and row["phase"] in ("publishing","live","withdrawing","withdrawn","deleting","deleted"),"LOCAL_STATE")
+    # Older drivers recorded neither a lease nor a delayed deletion check.
+    row.setdefault("lease_until",int(info.st_mtime)+LEASE)
+    require(type(row["lease_until"]) is int and row["lease_until"]>0
+            and type(row.get("last_check",0)) is int
+            and type(row.get("recheck",True)) is bool,"LOCAL_STATE")
     return row
 
 
@@ -192,41 +198,30 @@ def deploy(work,name,row,script,withdraw=False):
             time.sleep(wait)
         entries=versions(work,name)
         if entries and ownership(entries,row)==tag:
-            row.update(phase="withdrawn" if withdraw else "live",host=host,withdrawn=withdraw)
+            row.update(phase="withdrawn" if withdraw else "live",host=host,withdrawn=withdraw,
+                       lease_until=int(time.time())+LEASE)
             save(name,row)
             return {"state":"withdrawn"} if withdraw else {"state":"live","host":host}
     raise Problem("DEPLOY_UNCONFIRMED")
 
 
-def run(work,action,name,script):
+def configure(work,name):
     config=dict(name=name,main="worker.mjs",compatibility_date="2025-01-01",workers_dev=True,
                 preview_urls=False,send_metrics=False,observability={"enabled":False})
     (work/"wrangler.json").write_text(dumps(config),encoding="utf-8")
-    row=load(name)
-    if action=="publish":
-        require(row is None,"ALREADY_RESERVED")
-        require(versions(work,name) is None,"NAME_EXISTS")
-        row=dict(name=name,owner=secrets.token_hex(10),phase="publishing",withdrawn=False)
-        # Save authority before the only call that can create a Worker.
-        save(name,row)
-        return deploy(work,name,row,script)
-    require(row is not None,"NOT_OWNED")
-    if row["phase"]=="deleted":
-        require(action=="delete" and versions(work,name) is None,"NAME_REUSED")
-        return {"state":"deleted"}
+
+
+def remove(work,name,row,*,recovery=False):
     entries=versions(work,name)
+    # A provider might commit a timed-out upload after an initial absent read.
+    # Keep one delayed check for ambiguous writes and pre-lease tombstones.
+    recheck=row.get("recheck",row["phase"] in ("publishing","withdrawing","deleting","deleted"))
+    if row["phase"]=="deleted" and not recheck:
+        require(entries is None,"NAME_REUSED")
+        return False
     if entries is not None:
-        latest=ownership(entries,row)
-    if action=="withdraw":
-        require(entries is not None,"ALREADY_ABSENT")
-        require(row["phase"]!="deleting","DELETE_PENDING")
-        if row["phase"]=="withdrawn" and latest==tags(row)[1]:
-            return {"state":"withdrawn"}
-        row.update(phase="withdrawing")
-        save(name,row)
-        return deploy(work,name,row,script,True)
-    if entries is not None:
-        row.update(phase="deleting")
+        ownership(entries,row)
+        row.update(phase="deleting",recheck=recheck)
         save(name,row)
         execute(work,name,"delete",name)
     # A CLI success or a missing local file is never deletion evidence.
@@ -235,21 +230,89 @@ def run(work,action,name,script):
             time.sleep(wait)
         remaining=versions(work,name)
         if remaining is None:
-            row.update(phase="deleted")
+            row.update(phase="deleted",recheck=recheck and not recovery)
             save(name,row)
-            return {"state":"deleted"}
+            return entries is not None
         ownership(remaining,row)
     raise Problem("DELETE_UNCONFIRMED")
+
+
+def recover(work):
+    # Only local ownership records can contribute a candidate. Never enumerate
+    # the account. Rotate retries so a single provider failure cannot starve others.
+    due=[]
+    removed=pending=0
+    for path in STATE.glob("am-*.json"):
+        if not NAME.fullmatch(path.stem):
+            continue
+        try:
+            row=load(path.stem)
+            if row["phase"]=="deleted" and not row.get("recheck",True):
+                continue
+            if row["lease_until"]<=time.time():
+                due.append(row)
+        except (Problem,OSError,ValueError,TypeError,KeyError,RecursionError):
+            pending+=1
+    due.sort(key=lambda row:(row.get("last_check",0),row["lease_until"],row["name"]))
+    for i,row in enumerate(due):
+        if i>=5 or DEADLINE-time.monotonic()<5:
+            pending+=len(due)-i
+            break
+        try:
+            name=row["name"]
+            row["last_check"]=int(time.time())
+            save(name,row)
+            folder=work/name
+            folder.mkdir(mode=0o700)
+            configure(folder,name)
+            if remove(folder,name,row,recovery=True):
+                removed+=1
+        except Problem as exc:
+            if str(exc)=="AUTH":
+                raise Problem("AUTH_REQUIRED_CLEANUP")
+            pending+=1
+        except (OSError,ValueError,TypeError,KeyError,RecursionError):
+            pending+=1
+    return {"state":"recovered","removed":removed,"pending":pending}
+
+
+def run(work,action,name,script):
+    configure(work,name)
+    row=load(name)
+    if action=="publish":
+        require(row is None,"ALREADY_RESERVED")
+        require(versions(work,name) is None,"NAME_EXISTS")
+        row=dict(name=name,owner=secrets.token_hex(10),phase="publishing",withdrawn=False,
+                 lease_until=int(time.time())+LEASE)
+        # Save authority before the only call that can create a Worker.
+        save(name,row)
+        return deploy(work,name,row,script)
+    require(row is not None,"NOT_OWNED")
+    if action=="delete":
+        remove(work,name,row)
+        return {"state":"deleted"}
+    require(row["phase"] not in ("deleting","deleted"),"DELETE_PENDING")
+    entries=versions(work,name)
+    require(entries is not None,"ALREADY_ABSENT")
+    latest=ownership(entries,row)
+    if row["phase"]=="withdrawn" and latest==tags(row)[1]:
+        return {"state":"withdrawn"}
+    row.update(phase="withdrawing",lease_until=int(time.time())+LEASE)
+    save(name,row)
+    return deploy(work,name,row,script,True)
 
 
 def handle(data):
     require(isinstance(data,dict))
     action=data.get("action")
     name=data.get("name")
-    require(action in ("publish","withdraw","delete") and isinstance(name,str) and NAME.fullmatch(name))
-    require(set(data)==({"action","name","files"} if action=="publish" else {"action","name"}))
-    require(action!="publish" or isinstance(data["files"],dict))
-    script=source(data.get("files"))
+    if action=="recover":
+        require(set(data)=={"action"})
+    else:
+        require(action in ("publish","withdraw","delete") and isinstance(name,str) and NAME.fullmatch(name))
+        require(set(data)==({"action","name","files"} if action=="publish" else {"action","name"}))
+        require(action!="publish" or isinstance(data["files"],dict))
+        script=source(data.get("files"))
     STATE.mkdir(mode=0o700,exist_ok=True)
     for folder in (ROOT,STATE):
         info=folder.lstat()
@@ -261,6 +324,8 @@ def handle(data):
         except BlockingIOError:
             raise Problem("BUSY")
         with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
+            if action=="recover":
+                return recover(Path(tmp))
             try:
                 return run(Path(tmp),action,name,script)
             except Problem as exc:

@@ -24,6 +24,7 @@ FILES = {"/data.json": '{"value":"offline"}', "/text.txt": 'quote " slash \\ new
 PUBLISH = dict(action="publish",name=NAME,files=FILES)
 WITHDRAW = dict(action="withdraw",name=NAME)
 DELETE = dict(action="delete",name=NAME)
+RECOVER = dict(action="recover")
 
 
 class Provider:
@@ -84,6 +85,109 @@ class Preview(unittest.TestCase):
         with self.assertRaises(driver.Problem) as failure:
             driver.handle(data)
         self.assertEqual(str(failure.exception),code)
+
+    def recovery(self, clock, removed=0, pending=0):
+        # Host schedules this operation only with an active preview_recovery=true grant.
+        with patch.object(driver.time,"time",return_value=clock):
+            self.assertEqual(driver.handle(RECOVER),
+                             dict(state="recovered",removed=removed,pending=pending))
+
+    def test_expired_crash_recovers_without_touching_live_jobs(self):
+        now=int(driver.time.time())
+        driver.handle(PUBLISH)
+        deadline=driver.load(NAME)["lease_until"]
+        self.assertGreaterEqual(deadline-now,40*60)
+        self.cli.calls.clear()
+        self.recovery(deadline-1)
+        self.assertEqual(self.cli.calls,[])
+        self.recovery(deadline+1,removed=1)
+        self.assertEqual(self.cli.calls,["versions","delete","versions"])
+        self.cli.calls.clear()
+        self.recovery(deadline+100)
+        self.assertEqual(self.cli.calls,[])
+
+    def test_publish_timeout_followed_by_late_provider_commit(self):
+        self.cli.fault="interrupted"
+        self.error(PUBLISH,"DEPLOY_FAILED")
+        versions,self.cli.versions=self.cli.versions,None
+        self.cli.fault=None
+        self.assertEqual(driver.handle(DELETE),dict(state="deleted"))
+        row=driver.load(NAME)
+        self.assertTrue(row["recheck"])
+        self.cli.versions=versions
+        self.recovery(row["lease_until"]-1)
+        self.assertEqual(self.cli.calls.count("delete"),0)
+        self.recovery(row["lease_until"]+1,removed=1)
+        self.assertFalse(driver.load(NAME)["recheck"])
+        self.assertIsNone(self.cli.versions)
+
+    def test_legacy_deleted_record_has_one_delayed_check(self):
+        driver.handle(PUBLISH)
+        row=driver.load(NAME)
+        row.pop("lease_until")
+        row.update(phase="deleted")
+        driver.save(NAME,row)
+        last=int((driver.STATE/(NAME+".json")).stat().st_mtime)
+        self.cli.calls.clear()
+        self.recovery(last+driver.LEASE-1)
+        self.assertFalse(self.cli.calls)
+        self.recovery(last+driver.LEASE+1,removed=1)
+        self.recovery(last+driver.LEASE+1000)
+        self.assertEqual(self.cli.calls.count("delete"),1)
+
+    def test_recovery_rechecks_all_remote_tags_and_defers_unconfirmed_deletes(self):
+        driver.handle(PUBLISH)
+        when=driver.load(NAME)["lease_until"]+1
+        self.cli.versions.append({"annotations":{"workers/tag":"unknown"}})
+        self.recovery(when,pending=1)
+        self.assertNotIn("delete",self.cli.calls)
+        self.cli.versions.pop()
+        self.cli.fault="silent"
+        self.recovery(when+1,pending=1)
+        self.cli.fault="auth"
+        with patch.object(driver.time,"time",return_value=when+2):
+            self.error(RECOVER,"AUTH_REQUIRED_CLEANUP")
+        self.cli.fault=None
+        self.recovery(when+3,removed=1)
+
+    def test_ordinary_deletion_does_not_schedule_a_second_remote_call(self):
+        driver.handle(PUBLISH)
+        driver.handle(WITHDRAW)
+        driver.handle(DELETE)
+        self.cli.calls.clear()
+        self.recovery(driver.load(NAME)["lease_until"]+100)
+        self.assertFalse(self.cli.calls)
+
+    def test_no_remote_lookup_without_valid_local_authority(self):
+        # preview_recovery is a Host grant setting. A request cannot opt itself in.
+        self.error(dict(RECOVER,preview_recovery=True),"INVALID")
+        self.error(dict(RECOVER,name=NAME),"INVALID")
+        self.error(dict(RECOVER,files=FILES),"INVALID")
+        self.recovery(1)
+        invalid=driver.STATE/(NAME+".json")
+        invalid.write_text("{}")
+        invalid.chmod(0o600)
+        self.recovery(10**10,pending=1)
+        invalid.unlink()
+        invalid.symlink_to(self.root/"missing")
+        self.recovery(10**10,pending=1)
+        self.assertFalse(self.cli.calls)
+
+    def test_bounded_recovery_rotates_retries(self):
+        self.recovery(1)
+        for n in range(7):
+            key="am-"+format(n,"020x")
+            driver.save(key,dict(name=key,owner="a"*20,phase="live",lease_until=1))
+        calls=[]
+        def absent(work,*args):
+            self.assertEqual(args[:3],("versions","list","--name"))
+            calls.append(args[3])
+            return 1,"","Unknown worker "+args[3]+" [code: 10007]"
+        with patch.object(driver,"invoke",side_effect=absent):
+            self.recovery(100,pending=2)
+            self.assertEqual(len(set(calls)),5)
+            self.recovery(200)
+            self.assertEqual(len(set(calls)),7)
 
     def test_live_withdraw_delete_and_replay(self):
         self.assertEqual(driver.handle(PUBLISH),dict(state="live",host=HOST))

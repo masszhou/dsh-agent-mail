@@ -50,6 +50,7 @@ def serve(root, additional, quiet=False):
         signal.signal(signal.SIGINT, scheduler.stop)
         while not scheduler.stopping:
             if not scheduler.tick():
+                scheduler.recover_idle()
                 time.sleep(1)
 
 

@@ -4,6 +4,7 @@ The Host supplies an independent provider driver and DNS suffix. The operator
 chooses the release files and checks. Neither the operator nor the Cell gets
 the provider login, a path into the Host or a way to send arbitrary payloads.
 """
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -27,7 +28,8 @@ service instead. One deployment per request. Follow this control interface in th
 files, relative to project/. Only original UTF-8 data from the approved public Git commit,
 1 MiB total, can be published. Each file will be available at / followed by its exact path.
 2. Wait up to 180 seconds for published.json with state=live and origin. Allow time for DNS
-and CDN propagation. Do not print the origin. Require normal TLS and hostname validation.
+and CDN propagation. Retry initial connection failures or 404s for up to 30 seconds before
+retiring the preview. Report transient failures. Do not print the origin. Require normal TLS and hostname validation.
 3. Exercise the real preview using independent client requests. Write ready.json containing
 {"path":"/path/to/file.json"} to request an independent GET. Wait for witness.json and verify
 its status, bytes and response_sha256 against the source. Never write these replies yourself.
@@ -50,6 +52,43 @@ def _require(ok):
         raise Uncertain()
 
 
+def waiting(heartbeat, operation, *args):
+    """Keep the serial router responsive while a blocking operation settles.
+
+    Never abandon a provider write on cancellation. Its result and the cleanup
+    of any side effects must be handled in order by the caller.
+    """
+    if heartbeat is None:
+        return operation(*args)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        job = pool.submit(operation, *args)
+        while not concurrent.futures.wait([job], timeout=.2).done:
+            heartbeat()
+        return job.result()
+
+
+def _driver(path, request):
+    info = path.lstat()
+    _require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022
+             and path.resolve() == path)
+    env = dict(PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", HOME=str(Path.home()),
+               LANG="en_US.UTF-8", CI="true")
+    result = subprocess.run([sys.executable,"-EsB",str(path)],cwd=path.parent,
+                            env=env, input=json.dumps(request).encode(),
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=150)
+    _require(result.returncode == 0 and len(result.stdout)<=4096)
+    value = decode(result.stdout)
+    _require(isinstance(value,dict))
+    return value
+
+
+def recover(path, heartbeat):
+    reply = waiting(heartbeat, _driver, Path(path), {"action":"recover"})
+    _require(reply.get("state") == "recovered")
+    _require(all(type(reply.get(k)) is int and reply[k] >= 0 for k in ("removed", "pending")))
+    return reply["removed"], reply["pending"]
+
+
 class Publication:
     def __init__(self, path, domain, files, witness):
         self.path = Path(path)
@@ -62,20 +101,11 @@ class Publication:
         self.status = None
         self.paths = set()
         self.next = 0
+        self.heartbeat = None
+        self.stopping = lambda: False
 
     def call(self, action, **data):
-        info = self.path.lstat()
-        _require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022
-                 and self.path.resolve() == self.path)
-        env = dict(PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", HOME=str(Path.home()),
-                   LANG="en_US.UTF-8", CI="true")
-        result = subprocess.run([sys.executable,"-EsB",str(self.path)],cwd=self.path.parent,
-                                env=env, input=json.dumps(dict(action=action,name=self.name,**data)).encode(),
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=150)
-        _require(result.returncode == 0 and len(result.stdout)<=4096)
-        value = decode(result.stdout)
-        _require(isinstance(value,dict))
-        return value
+        return waiting(self.heartbeat, _driver, self.path, dict(action=action,name=self.name,**data))
 
     def selection(self):
         names = decode(read_file(self.work/"publish.json",16384))["files"]
@@ -107,6 +137,7 @@ class Publication:
                 self.attempted = True
                 _reply(self.work,"published.json",dict(state="invalid_selection"))
                 return
+            _require(not self.stopping())
             self.attempted = self.pending = True
             response = self.call("publish",files=chosen)
             if response.get("state")=="auth":
@@ -122,6 +153,10 @@ class Publication:
             self.paths = set(chosen)
             self.witness.allowed_paths = self.paths
             self.live = True
+            _require(not self.stopping())
+            first = next(iter(chosen))
+            self.witness.confirm_origin(first, self.files[first[1:]], self.stopping)
+            _require(not self.stopping())
             self.witness.progress("HOST_PREVIEW_LIVE")
             _reply(self.work,"published.json",dict(state="live",origin="https://"+host))
         if self.live:
@@ -137,7 +172,7 @@ class Publication:
         if not self.pending:
             return
         try:
-            if self.live and self.witness.result:
+            if self.live and self.witness.result and not self.stopping():
                 facts = self.witness.result
                 _require(facts["path"] in self.paths)
                 expected = self.files[facts["path"][1:]]
@@ -145,13 +180,14 @@ class Publication:
                          and facts["bytes"] == len(expected))
                 _require(self.call("withdraw").get("state")=="withdrawn")
                 for attempt in range(15):
+                    _require(not self.stopping())
                     try:
                         self.status = self.witness.withdrawal()
                         break
                     except (OSError,Uncertain):
                         if attempt==14:
                             raise Uncertain()
-                        time.sleep(2)
+                        waiting(self.heartbeat, time.sleep, 2)
                 self.witness.progress("HOST_PREVIEW_WITHDRAWN")
         finally:
             self.live = False

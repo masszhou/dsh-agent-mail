@@ -43,6 +43,9 @@ def validate(config, route):
                             for part in domain.split(".")))
             if "preview_driver" in config:
                 fields.add("preview_driver")
+                if "preview_recovery" in config:
+                    fields.add("preview_recovery")
+                    require(config["preview_recovery"] is True)
                 path = config["preview_driver"]
                 require(isinstance(path,str) and Path(path).is_absolute() and ".." not in Path(path).parts
                         and len(Path(path).parts)>=4 and ":" not in path and valid_text(path)
@@ -148,6 +151,11 @@ def issue(root, route, name):
             require(existing[target]["config"] == config)
             return public(existing[target])
         others = list((root/"private/plans").glob("*.json"))
+        if "preview_driver" in config:
+            for other in existing.values():
+                previous = other["config"]
+                if "preview_driver" in previous and (config.get("preview_recovery") or previous.get("preview_recovery")):
+                    require(Path(config["preview_driver"]).parent != Path(previous["preview_driver"]).parent)
         require(len(existing) < LIMIT and len(existing) + len(others) + len(route["targets"]) < 128)
         require(not (root/"private/plans"/(target+".json")).exists())
         record = dict(config=config, generation=secrets.token_hex(32))

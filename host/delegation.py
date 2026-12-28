@@ -62,7 +62,10 @@ def same_snapshot(router, req, last):
             pin = router.db.execute("SELECT revision FROM source_pins WHERE job=?",(last["id"],)).fetchone()
             if not available_retry and bundle and pin and pin[0] == bundle:
                 return True
-            _, info = git_source.acquire(record["config"],bundle)
+            def stop():
+                return (router.check_worker(req["id"])
+                        or grants.active(router.root,router.route).get(req["target"]) != record)
+            _, info = git_source.monitored(record["config"],bundle,stop)
             return bool(not available_retry and pin and isinstance(info,dict)
                         and plans.match(r"[a-f0-9]{40}",info.get("revision"))
                         and pin[0] == info["revision"])
@@ -268,6 +271,13 @@ def _handle(router, req, quota_full, preparation):
         return (router.check_worker(uid)
                 or grants.active(router.root, router.route).get(target) != record)
 
+    def interrupted():
+        if router.cancelled(uid):
+            return change("cancelled", "CANCELLED", "none")
+        if router.stopping:
+            return False  # Still accepted, no dispatch. Resume safely on the next launch.
+        return change("blocked", "GRANT_UNAVAILABLE")
+
     data, bundle = build_input(router.db, row, config, req)
     meta = None
     try:
@@ -283,7 +293,7 @@ def _handle(router, req, quota_full, preparation):
                     return change("blocked","PROJECT_CHANGED")
                 requested = pinned
             opts = {"checkout":preparation/"checkout"} if direct else {}
-            files, meta = git_source.acquire(config,requested,**opts)
+            files, meta = git_source.monitored(config,requested,stop,**opts)
             if (not isinstance(meta,dict) or not all(plans.match(r"[a-f0-9]{40}",meta.get(k))
                                                        for k in ("revision","tree"))
                     or meta.get("ref") != config["ref"] or meta.get("files") != len(files)
@@ -298,12 +308,14 @@ def _handle(router, req, quota_full, preparation):
         else:
             files = grants.candidate(router.root,config,bundle)
     except (OSError,ValueError):
+        if config.get("input") == "git" and stop():
+            return interrupted()
         return change("blocked", "PROJECT_UNAVAILABLE")
     snapshot = grants.fingerprint(files)
     if row["snapshot"] is not None and row["snapshot"] != snapshot:
         return change("blocked", "PROJECT_CHANGED")
     if stop():
-        return change("blocked", "GRANT_UNAVAILABLE")
+        return interrupted()
     with router.db:
         if meta:
             router.db.execute("INSERT OR IGNORE INTO source_pins VALUES(?,?)",(uid,meta["revision"]))

@@ -180,8 +180,11 @@ def _deployment(value):
     if isinstance(value,dict) and value.get("kind") == "host-cli":
         remote = value.get("remote")
         proof = "withdrawn_status" if remote else "ports_closed"
+        resource = {"resource_sha256"} if "resource_sha256" in value else set()
+        if resource:
+            _require(remote is True and plans.match(plans.HEX, value["resource_sha256"]))
         _require(set(value) == {"kind","remote","path","status","bytes","response_sha256","removed",
-                                proof,"tls_verified"}
+                                proof,"tls_verified"} | resource
                  and type(remote) is bool and value["removed"] is True
                  and (type(value[proof]) is int and value[proof] in (404,410) if remote else value[proof] is True)
                  and value["tls_verified"] is True and type(value["bytes"]) is int and 0<=value["bytes"]<=33554432

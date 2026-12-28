@@ -1,8 +1,11 @@
 """Offline Host CLI acceptance through real mailboxes, grants, audit rows and reports."""
 import hashlib
 import json
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 if __package__:
     from . import test_autonomous_cli as stream, test_delegation as fixture
@@ -171,6 +174,100 @@ class NativeMailbox(unittest.TestCase):
         self.assertEqual(host.receipt(first["id"]),first)
         self.assertEqual(self.send()["job"],next_task["job"])
         self.assertEqual(self.operator.call_count,2)
+
+    def test_discovery_stays_busy_during_git_checkout_and_dedup(self):
+        host = self.host
+        host.issue()
+        popen = subprocess.Popen
+        calls = []
+
+        def delayed(*args, **kwargs):
+            # Queue a real hello only once acquisition is underway. No scan()
+            # may run here, since it could admit a second delivery recursively.
+            uid = str(uuid4())
+            fixture.router.write(host.root/"out"/("hello-"+uid+".json"),
+                                 dict(hello=1,id=uid,versions=[2,5],created_at=host.now))
+            def wait_for_hello(_command, **options):
+                return popen([sys.executable, "-EsB", "-c", "import time; time.sleep(.4)"], **options)
+            with patch.object(subprocess, "Popen", side_effect=wait_for_hello):
+                git_source._git(host.root,"rev-parse","HEAD")
+            reply = host.receipt("hello-"+uid)
+            self.assertEqual((reply["selected"],reply["busy"]), (5,True))
+            calls.append("checkout" in kwargs)
+            return self.checkout(*args, **kwargs)
+
+        self.acquire.side_effect = delayed
+        first = self.send()
+        self.assertEqual(first["code"], "AGENT_EXECUTED")
+        self.assertEqual(self.send()["job"], first["job"])
+        self.assertEqual(calls, [True,False])
+        self.operator.assert_called_once()
+
+    def test_cancel_during_acquisition_never_dispatches_or_publishes(self):
+        host = self.host
+        host.issue()
+        pending = self.send(run=False)
+        def cancelled(*args, **kwargs):
+            host.command("cancel",pending["id"])
+            raise ValueError("Interrupted synthetic checkout")
+        self.acquire.side_effect = cancelled
+        host.worker.work()
+        row = host.receipt(pending["id"])
+        self.assertEqual((row["state"],row["code"],row["next"]), ("cancelled","CANCELLED","none"))
+        self.assertFalse(self.report(row).exists())
+        self.assertFalse(host.worker.db.execute("SELECT 1 FROM source_pins").fetchone())
+        self.operator.assert_not_called()
+
+    def test_revocation_during_acquisition_prevents_dispatch(self):
+        host = self.host
+        host.issue()
+        def revoked(*args, **kwargs):
+            fixture.grants.revoke(host.root,host.config["target"],host.key)
+            raise ValueError("Synthetic grant withdrawal")
+        self.acquire.side_effect = revoked
+        row = self.send()
+        self.assertEqual((row["state"],row["code"]), ("blocked","GRANT_UNAVAILABLE"))
+        self.assertFalse(host.worker.db.execute("SELECT 1 FROM source_pins").fetchone())
+        self.operator.assert_not_called()
+
+    def test_shutdown_during_acquisition_preserves_pending_delivery(self):
+        host = self.host
+        host.issue()
+        pending = self.send(run=False)
+        def stopping(*args, **kwargs):
+            host.worker.stopping = True
+            raise ValueError("Stopping synthetic checkout")
+        self.acquire.side_effect = stopping
+        self.assertFalse(host.worker.work())
+        self.assertEqual(host.receipt(pending["id"])["state"], "accepted")
+        self.operator.assert_not_called()
+        self.acquire.side_effect = self.checkout
+        host.restart()
+        self.assertTrue(host.worker.work())
+        self.assertEqual(host.receipt(pending["id"])["code"], "AGENT_EXECUTED")
+        self.operator.assert_called_once()
+
+    def test_shutdown_during_ref_dedup_rechecks_on_restart_without_redispatch(self):
+        host = self.host
+        host.issue()
+        original = self.send()
+        incoming = str(uuid4())
+        packet = json.loads((host.root/"out"/(original["id"]+".json")).read_bytes())
+        fixture.router.write(host.root/"out"/(incoming+".json"), dict(packet,id=incoming))
+        def stopping(*args, **kwargs):
+            host.worker.stopping = True
+            raise ValueError("Interrupted synthetic comparison")
+        self.acquire.side_effect = stopping
+        host.worker.scan()
+        self.assertFalse((host.root/"in"/(incoming+".json")).exists())
+        self.assertEqual(host.worker.db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0],1)
+        self.acquire.side_effect = self.checkout
+        host.restart()
+        host.worker.scan()
+        self.assertFalse(host.worker.work())
+        self.assertEqual(host.receipt(incoming)["job"], original["job"])
+        self.assertEqual(host.receipt(original["id"]), original)
+        self.operator.assert_called_once()
 
     def test_auto_ref_dedup_needs_a_complete_revision_from_the_source_reader(self):
         self.host.issue()

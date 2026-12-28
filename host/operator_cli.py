@@ -75,7 +75,7 @@ def _events(proc, stop, deadline):
         buf = b""
         size = 0
         while True:
-            _require(not stop() and time.monotonic() < deadline)
+            _require(time.monotonic() < deadline and not stop())
             if not selector.select(0.2):
                 continue
             block = os.read(proc.stdout.fileno(), 16384)
@@ -90,9 +90,9 @@ def _events(proc, stop, deadline):
             _require(len(buf) <= 1024 * 1024)
         _require(not buf.strip())
     while proc.poll() is None:
-        _require(not stop() and time.monotonic() < deadline)
+        _require(time.monotonic() < deadline and not stop())
         time.sleep(0.05)
-    _require(proc.returncode == 0 and not stop())
+    _require(proc.returncode == 0 and time.monotonic() < deadline and not stop())
 
 
 def _disposition(events, nonce, started):

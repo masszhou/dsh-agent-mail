@@ -41,6 +41,8 @@ class Fixture(unittest.TestCase):
         self.enterContext(patch.object(native.http.client, "HTTPSConnection", side_effect=self.connect))
         self.enterContext(patch.object(preview.subprocess, "run", side_effect=self.invoke))
         self.witness = native.Witness(self.work, self.events.append, DOMAIN)
+        # NativePreview constructs its own real Witness and exercises propagation separately.
+        self.witness.confirm_origin = Mock()
         self.publication = preview.Publication(self.driver, DOMAIN, self.files, self.witness)
 
     def write(self, name, data):
@@ -79,6 +81,8 @@ class Fixture(unittest.TestCase):
         def request(method, path, headers):
             self.requests.append((domain,method,path,headers))
             code = self.withdrawn if headers.get("Cache-Control") == "no-cache" else self.network_status
+            if isinstance(code,list):
+                code = code.pop(0)
             if isinstance(code, BaseException):
                 raise code
             response = Mock(status=code, length=self.remaining)
@@ -104,6 +108,13 @@ class Publication(Fixture):
                       preview_driver=str(self.driver), brief="Temporary preview of approved files")
         route = {"targets":{}}
         grants.validate(config, route)
+        grants.validate(dict(config,preview_recovery=True), route)
+        for option in (False, 1, "true", None):
+            with self.assertRaises(ValueError):
+                grants.validate(dict(config,preview_recovery=option),route)
+        with self.assertRaises(ValueError):
+            grants.validate(dict({k:v for k,v in config.items() if k != "preview_driver"},
+                                 preview_recovery=True),route)
         public = grants.public(dict(config=config, generation="e"*64))
         self.assertTrue(public["remote"])
         for field in ("preview_driver", "preview_domain", "repository", "brief"):
@@ -130,6 +141,20 @@ class Publication(Fixture):
         with self.assertRaises(Uncertain):
             self.publication.call("publish")
         self.assertFalse(self.calls)
+
+    def test_expired_before_publication_and_cancelled_during_publication(self):
+        self.publication.stopping = lambda: True
+        with self.assertRaises(Uncertain):
+            self.publish()
+        self.publication.cleanup()
+        self.assertEqual(self.actions(),[])
+        self.publication.stopping = lambda: bool(self.calls)
+        with self.assertRaises(Uncertain):
+            self.poll()
+        self.publication.cleanup()
+        self.assertEqual(self.actions(),["publish","delete"])
+        self.assertFalse(self.requests)
+        self.assertEqual(self.events,["HOST_PREVIEW_DELETED"])
 
     def test_selects_pinned_bytes_once_and_never_takes_operator_content(self):
         staged = self.work/"project"/NAME
@@ -326,9 +351,32 @@ class NativePreview(Fixture):
         self.assertEqual(result["outcome"], "done")
         self.assertEqual(self.actions(), ["publish","withdraw","delete"])
         self.assertEqual(self.deployment, dict(FACTS, kind="host-cli", remote=True,
+                         resource_sha256=hashlib.sha256(self.calls[0]["name"].encode()).hexdigest(),
                          withdrawn_status=404, removed=True, tls_verified=True))
         self.assertNotIn(PRIVATE, str((self.deployment, result)))
         self.assertEqual(self.events[-1], "HOST_STAGE_REMOVED")
+
+    def test_late_route_does_not_consume_the_requested_observation(self):
+        self.network_status = [OSError(),404,200,200]
+        self.assertEqual(self.run_operator("success")["outcome"],"done")
+        self.assertEqual(self.network_status,[])
+        self.assertEqual(self.events.count("HOST_HTTPS_VERIFIED"),1)
+        self.assertEqual(len(self.requests),5)
+        self.assertEqual(self.actions(),["publish","withdraw","delete"])
+
+    def test_no_propagation_or_wrong_bytes_still_removes_the_preview(self):
+        self.network_status = 404
+        with self.assertRaises(Uncertain):
+            self.run_operator("success")
+        self.assertEqual(self.actions(),["publish","delete"])
+        self.assertNotIn("HOST_PREVIEW_LIVE",self.events)
+        self.assertFalse((self.work/"published.json").exists())
+        self.network_status = 200
+        self.body = b"stale"
+        with self.assertRaises(Uncertain):
+            self.witness = native.Witness(self.work,self.events.append,DOMAIN)
+            self.witness.confirm_origin("/"+NAME,BODY,lambda:False)
+        self.assertFalse((self.work/"witness.json").exists())
 
     def test_model_cannot_certify_itself_even_with_a_successful_final_command(self):
         result = self.run_operator("forged")

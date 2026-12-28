@@ -307,6 +307,10 @@ async function reportSummary(path, row, evidence, expected) {
       && (deployment.remote === undefined || typeof deployment.remote === 'boolean')
       && (!expected || (deployment.remote === true) === (expected.remote === true))
       && (deployment.remote === true ? [404,410].includes(deployment.withdrawn_status) : deployment.ports_closed === true)
+      && (deployment.resource_sha256 === undefined ||
+        (deployment.remote === true && valid(deployment.resource_sha256, planId)
+          && source.some(file => '/' + file.path === deployment.path && file.size === deployment.bytes
+            && file.sha256 === deployment.response_sha256)))
       && Number.isSafeInteger(deployment.bytes) && deployment.bytes >= 0
       && Number.isInteger(deployment.status) && deployment.status >= 200 && deployment.status < 400
       && valid(deployment.response_sha256, planId) && valid(deployment.path, '^/[a-zA-Z0-9./_~-]{0,240}$'))
@@ -315,6 +319,7 @@ async function reportSummary(path, row, evidence, expected) {
     verified_steps: steps.filter(s => s.verified).length,
     ...verifyTrace(report),
     ...(native && deployment?.remote ? { withdrawn_status: deployment.withdrawn_status } : {}),
+    ...(native && deployment?.resource_sha256 ? { resource_sha256: deployment.resource_sha256 } : {}),
     ...(deployment ? { deployment_removed: deployment.removed === true } : {}) }
 }
 
@@ -621,7 +626,10 @@ export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
     if ([request.task,...request.context].some(s => sensitive.test(s)))
       return { state: 'not_sent', code: 'SENSITIVE_INPUT', sent: false, reason: 'Potentially sensitive data. Nothing sent.' }
     const raw = JSON.stringify(request)
-    requireValid(Buffer.byteLength(raw) <= 4096)
+    const bytes = Buffer.byteLength(raw)
+    if (planned && bytes > 4096) return { state:'not_sent', code:'REQUEST_TOO_LARGE', sent:false, bytes,
+      reason:'No delivery was created. Shorten the request to fit the 4096 UTF-8 byte envelope, preserving the goal and acceptance criteria.' }
+    requireValid(bytes <= 4096)
     await send(base, id + '.json', raw)
     return { id, state: 'submitted', created_at: request.created_at }
   }
@@ -658,8 +666,9 @@ export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
   }
 
   async function assign({ target, grant, intent, project, bundle, revision, tree }, context, options, parent) {
-    if (context.some(s => sensitive.test(s)))
-      return { state: 'not_sent', code: 'SENSITIVE_INPUT', sent: false, reason: 'Potentially sensitive data. Nothing sent.' }
+    const fields = context.flatMap((s, i) => sensitive.test(s) ? [parent ? 'reply' : i ? 'context[' + (i-1) + ']' : 'task'] : [])
+    if (fields.length) return { state:'not_sent', code:'SENSITIVE_INPUT', sent:false, fields,
+      reason:'No delivery was created. Remove credentials, private paths, identifiers and literal authentication headers from the indicated fields. Describe the expected behavior in plain words and retry the same goal. Never encode or resend a secret.' }
     const source = parent && (expected.get(parent.id) ?? await agentOrigin(base, parent))
     const peer = await probe(base, {}, options)
     options?.signal?.throwIfAborted()
@@ -687,6 +696,7 @@ export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
     const request = parent ? 'respond:' + grant + ':' + parent.job
       : 'delegate:' + grant + ':' + intent + (suffix ? ':' + suffix : '')
     const delivery = await deliver({ target, task: request, context }, true)
+    if (!delivery.id) return delivery
     remember(delivery.id, { ...offered, mode: agentMode, intent, bundle, pin,
       ...(parent && revision ? { revision, tree } : {}), parent: parent?.job, digest: contextDigest(context),
       snapshot: parent?.cell_request.snapshot, depth: parent ? source.depth + 1 : 0 })
