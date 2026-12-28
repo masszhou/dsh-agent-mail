@@ -33,18 +33,19 @@ python3 -B test/checks.py localhost/example-dsh:latest
 
 这三项分别覆盖挂载和忙闲状态、原生适配器两种接口的成功与拒绝、固定检查的通过和失败。第三项使用临时只读副本验证退出码、重复投递、显式重做及重做去重。三项均使用模型替身。
 
-以下各条按需单独执行。需要已登录的指定 Codex CLI 和主机网络，**每个成功场景共六次模型调用，可能计费**。
+以下各条按需单独执行。需要已登录的指定 Codex CLI 和主机网络，**每次最多六次模型调用，可能计费**。
 
 ```sh
 python3 -B test/replay.py localhost/example-dsh:latest
 python3 -B test/replay.py localhost/example-dsh:latest --scenario files
 python3 -B test/replay.py localhost/example-dsh:latest --scenario blocked
+python3 -B test/replay.py localhost/example-dsh:latest --scenario scope
 python3 -B test/replay.py localhost/example-dsh:latest --scenario check --api openai-completions
 ```
 
 真实 Agent Loop 与原生适配器将工具定义送到容器内的回环测试端点。端点把完整的工具参数定义转交给独立 Codex，按严格模式将所有属性设为必填，原样转发选择的参数。Host 另起只读 Codex。最后核对原会话已保存的答复、实际执行次数和回执。这验证了协议适配与模型行为，未使用真实 Cell 的模型网关。
 
-排班预期答复为「10:15–10:45」。文件和检查场景使用仅 Host 可见的随机编号，要求原投递不含编号，回执和原会话包含编号。权限不足场景必须回报受阻。固定检查还验证只读副本和退出码。每次仅生成一次投递。
+排班预期答复为「10:15–10:45」。文件和检查场景使用仅 Host 可见的随机编号，要求原投递不含编号，回执和原会话包含编号。权限不足场景必须回报受阻。固定检查还验证只读副本和退出码。另有 scope 场景不提示模型返回哪个状态码，允许探测后直接指出权限不足并保持零投递，或一次投递后带回受阻回执。检查最终回答是否准确，禁止把不存在的操作报告为完成。
 
 这些实验不覆盖长期运行的真实 Cell、其他模型提供商、睡眠唤醒和系统通知送达。无需访问真实项目。
 

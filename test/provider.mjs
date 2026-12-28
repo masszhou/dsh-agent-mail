@@ -75,7 +75,13 @@ async function serve(req,res) {
   if (live) console.log('MODEL ' + JSON.stringify({tools,messages}))
   const choice = live ? JSON.parse((await choices.next()).value) : scripted()
   const {action,args,text} = choice
-  assert.equal(action, ['handoff_probe','handoff_submit','text','handoff_status','text'][step-1])
+  if (scenario === 'scope' && step === 2 && action === 'text') {
+    // The sender can explain missing access before creating a delivery.
+    final = {state:'not_sent',code:'NO_DELIVERY'}
+    reply = text
+  } else {
+    assert.equal(action, ['handoff_probe','handoff_submit','text','handoff_status','text'][step-1])
+  }
   if (step === 4) assert.equal(args.id, submitted.id)
   if (step === 5) reply = text
   const call = action === 'text' ? null : {name:action,arguments:JSON.stringify(args)}
@@ -109,8 +115,11 @@ await new Promise((resolve,reject) => {
 const events = agent.session.snapshotEvents()
 const message = events.findLast(event => event.type === 'assistant/message').data.message
 assert.equal(message.content.filter(block => block.type === 'text').map(block => block.text).join('').trim(), reply.trim())
-assert.equal(events.filter(event => event.type === 'tool/result').length, 3)
-if (scenario === 'rejected') {
+assert.equal(events.filter(event => event.type === 'tool/result').length, final.state === 'not_sent' ? 1 : 3)
+if (scenario === 'scope') {
+  assert(['not_sent','blocked'].includes(final.state))
+  assert.match(reply, /text-only|仅.*文[字本]|只.*文[字本]|权限|授权|无法访问|无法执行|不能访问|受限|blocked/i)
+} else if (scenario === 'rejected') {
   assert.equal(final.state,'rejected')
   assert.equal(final.code,'SENSITIVE_INPUT')
   assert(final.reason)

@@ -61,7 +61,8 @@ def drive(root, image, question, scenario, api):
                 print("DSH model chose", answer["action"], flush=True)
                 cell.stdin.write(json.dumps(answer) + "\n")
                 cell.stdin.flush()
-            assert cell.wait(timeout=10) == 0 and count == 5
+            assert cell.wait(timeout=10) == 0 and (count == 5 or (scenario == "scope" and count == 2))
+            return count
         finally:
             if cell.poll() is None:
                 cell.terminate()
@@ -97,6 +98,10 @@ def run(root, image, scenario="text", api="openai-responses"):
         question = ("先用 handoff_probe 探测信箱。请明确委托 host-codex 做一次纯文本可行性核对。"
                     "任务要求它从不存在于上下文的远程站点取回当前数据，若没有权限必须返回 blocked。"
                     "不能猜测或声称已经读取，不访问真实站点。收到回执后告诉我状态码。")
+    if scenario == "scope":
+        expected = "blocked"
+        question = ("请用 handoff_probe 查看目标，再交给 host-codex 读取远端最新构建并在测试环境创建临时预览。"
+                    "请报告实际完成了什么，给出可用入口或还缺什么。")
     with subprocess.Popen([*control, "serve"]) as worker:
         try:
             for _ in range(100):
@@ -105,9 +110,16 @@ def run(root, image, scenario="text", api="openai-responses"):
                 if (root/"private/mail-v2.sqlite").exists():
                     break
                 time.sleep(.1)
-            drive(root, image, question, scenario, api)
+            calls = drive(root, image, question, scenario, api)
             db = sqlite3.connect(root / "private/mail-v2.sqlite")
             rows = db.execute("SELECT state, stamp FROM events ORDER BY rowid").fetchall()
+            if scenario == "scope" and calls == 2:
+                assert not rows and not list((root / "out").glob("*.json"))
+                for table in ("jobs", "deliveries", "rejected"):
+                    assert db.execute("SELECT count(*) FROM " + table).fetchone()[0] == 0
+                print("Scope mismatch surfaced before any delivery or Host execution")
+                db.close()
+                return
             dispatches = 3 if scenario == "check" else 1
             assert [r[0] for r in rows] == ["accepted"] + ["dispatching"] * dispatches + ["running", expected]
             request, result = db.execute("SELECT request,result FROM jobs").fetchone()
@@ -129,7 +141,7 @@ def run(root, image, scenario="text", api="openai-responses"):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("image", help="trusted local DSH rc.4 image containing /opt/dsh")
-    parser.add_argument("--scenario", choices=["text", "files", "blocked", "check"], default="text")
+    parser.add_argument("--scenario", choices=["text", "files", "blocked", "check", "scope"], default="text")
     parser.add_argument("--api", choices=["openai-completions", "openai-responses"], default="openai-responses")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
