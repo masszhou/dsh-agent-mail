@@ -76,12 +76,72 @@ test('probe requires the same fresh nonce and filters unexpected fields', async 
   const [info] = await Promise.all([box.probe({}), serveProbe(dir, {private: 'hidden'})])
   assert.equal(info.state, 'reachable')
   assert.deepEqual(info.targets, ['editor'])
+  assert.equal(info.access[0].mode, 'unknown')
+  const [capable] = await Promise.all([box.probe({}), serveProbe(dir, {access:['files-read']})])
+  assert.equal(capable.access[0].mode, 'files-read')
+  for (const access of [[], ['operator'], ['text-only','files-read'], ['__proto__'], false]) {
+    await assert.rejects(Promise.all([box.probe({}), serveProbe(dir, {access})]), /INVALID_HANDOFF/)
+  }
   assert(!('private' in info))
   assert.deepEqual(await readdir(dir + '/out'), [])
   await assert.rejects(Promise.all([box.probe({}), serveProbe(dir, {id:'wrong'})]))
   await assert.rejects(Promise.all([box.probe({}), serveProbe(dir, {targets:['../x']})]))
   const [incompatible] = await Promise.all([box.probe({}), serveProbe(dir, {selected:0})])
   assert.equal(incompatible.state, 'incompatible')
+})
+
+test('retry requires a real terminal receipt and derives the previous job from it', async t => {
+  const [dir, box] = await setup(t)
+  const {id} = await box.submit(task)
+  const job = '00000000-0000-4000-8000-000000000002'
+  assert.equal((await box.retry({id:job})).code, 'NOT_RETRYABLE')
+  assert.equal((await box.retry({id})).code, 'NOT_RETRYABLE')
+  const path = dir + '/in/' + id + '.json'
+  let seq = 0
+  for (const state of ['running', 'unknown', 'needs_decision', 'completed']) {
+    await writeFile(path, JSON.stringify({v:2,id,job,seq:++seq,state,code:'FIXTURE',next:'none',
+      updated_at:'2030-01-01T10:00:00Z'}))
+    if (state !== 'completed') assert.equal((await box.retry({id})).code, 'NOT_RETRYABLE')
+  }
+  await assert.rejects(box.retry({id,task:'Different'}))
+  assert.equal((await readdir(dir + '/out')).length, 1)
+  const repeat = await box.retry({id})
+  assert.equal(repeat.state,'submitted')
+  const letter = JSON.parse(await readFile(dir + '/out/' + repeat.id + '.json','utf8'))
+  assert.equal(letter.previous,job)
+  assert.equal(letter.task,task.task)
+  assert.deepEqual(letter.context,task.context)
+  await rm(path)
+  assert.equal((await box.retry({id})).code, 'NOT_RETRYABLE')
+})
+
+test('refused deliveries never provide an automatic retry link', async t => {
+  const [dir, box] = await setup(t)
+  const {id} = await box.submit(task)
+  for (const code of ['BAD_PREVIOUS','ID_CONFLICT','SENSITIVE_INPUT']) {
+    await writeFile(dir + '/in/' + id + '.reject', JSON.stringify({id,code}))
+    const denied = await box.status({id})
+    assert.equal(denied.state, 'rejected')
+    assert.equal(denied.code, code)
+    assert(denied.reason)
+    assert.equal((await box.retry({id})).code, 'NOT_RETRYABLE')
+  }
+  assert.equal((await readdir(dir + '/out')).length, 1)
+})
+
+test('check claims require a matching Host mode and verified exit status', async t => {
+  const [dir, box] = await setup(t)
+  const {id} = await box.submit(task)
+  const row = { v:2,id,job:id,seq:4,mode:'isolated-check',state:'completed',code:'CHECK_PASSED',
+    check_exit:0,next:'none',updated_at:'2030-01-01T10:00:00Z' }
+  const path = dir + '/in/' + id + '.json'
+  for (const extra of [{mode:'unknown'}, {mode:'text-only'}, {check_exit:false}, {check_exit:12},
+                       {check_exit:undefined}, {code:'CHECK_FAILED'}, {state:'blocked'}]) {
+    await writeFile(path, JSON.stringify({...row,...extra}))
+    await assert.rejects(box.status({id}), /INVALID_HANDOFF/)
+  }
+  await writeFile(path, JSON.stringify(row))
+  assert.equal((await box.status({id})).check_exit, 0)
 })
 
 test('old probe response cannot claim connectivity after peer shutdown', async t => {

@@ -1,5 +1,7 @@
 """Model-free interoperability test. Use a disposable DSH image and synthetic data only."""
 import argparse
+import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -13,10 +15,23 @@ from router import Router
 
 def command(root, image, script, *args, inbox=None):
     entry = f"/mail/test/{script}"
+    if "MAIL_TEST_PACKAGE" in os.environ:
+        package = Path(os.environ["MAIL_TEST_PACKAGE"]).resolve(strict=True)
+        if ":" in str(package):
+            raise ValueError("Invalid package path")
+        for name in ("package.json", "client.mjs", "index.mjs", "cordis.patch.yml", "icon.svg",
+                     "locale/en.json", "locale/zh.json"):
+            path = package / name
+            if not path.resolve().is_relative_to(package) or path.read_bytes() != (SRC / name).read_bytes():
+                raise ValueError("Installed package differs from the release")
+        version = json.loads((package / "package.json").read_text())["version"]
+        plugin = ["-v", f"{package}:/mail/node_modules/dsh-agent-mail:ro", "-e", f"MAIL_TEST_VERSION={version}"]
+    else:
+        plugin = ["-v", f"{SRC}/index.mjs:/mail/index.mjs:ro",
+                  "-v", f"{SRC}/client.mjs:/mail/client.mjs:ro"]
     return ["podman", "run", "--pull=never", "--rm", "-i", "--network", "none", "--read-only",
             "--cap-drop=ALL", "--security-opt=no-new-privileges",
-            "-v", f"{SRC}/index.mjs:/mail/index.mjs:ro",
-            "-v", f"{SRC}/client.mjs:/mail/client.mjs:ro",
+            *plugin,
             "-v", f"{SRC}/test/runtime.mjs:/mail/test/runtime.mjs:ro",
             "-v", f"{SRC}/test/{script}:{entry}:ro",
             "-v", f"{root}/out:/run/agent-mail/out:rw",

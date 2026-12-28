@@ -40,7 +40,7 @@ class DiscoveryTest(unittest.TestCase):
         self.worker.scan(force=False)
         response = router.decode(receipt.read_bytes())
         self.assertEqual(response, dict(hello=1,id=receipt.stem[6:],selected=2,busy=False,
-                                       targets=["analyst","editor"],max_request_bytes=4096,
+                                       targets=["analyst","editor"],access=["text-only","text-only"],max_request_bytes=4096,
                                        max_result_bytes=2048,ttl_seconds=3600))
         self.assertFalse(self.worker.work())
         self.assertFalse(self.worker.db.execute("SELECT id FROM jobs").fetchall())

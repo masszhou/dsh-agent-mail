@@ -2,7 +2,9 @@
 
 ## 一条命令回归
 
-在可信源码副本运行 `python3 -B test/verify.py`。加 `--image localhost/example-dsh:latest` 会再运行五组一次性、无网络的容器测试，需要本地 DSH 镜像含 Python 3.11+。两种模式都不会调用真实模型。真实模型验收和长测单独运行。
+在可信源码副本运行 `python3 -B test/verify.py`。加 `--image localhost/example-dsh:latest` 会再运行七组一次性、无外网的容器测试，需要本地 DSH 镜像含 Python 3.11+、Node 和原生 pi-ai 适配器。两种模式都不会调用真实模型。真实模型验收和长测单独运行。
+
+复核安装包时，设置 `MAIL_TEST_PACKAGE` 为独立安装的 `node_modules/dsh-agent-mail` 绝对路径。DSH 工具测试会比对包内容并按包名加载。应从索引锁定的提交安装并使用同一提交的可信测试副本。
 
 ## 无网络、无模型
 
@@ -25,12 +27,24 @@ python3 -B test/benchmark.py
 
 ```sh
 python3 -B test/interop.py localhost/example-dsh:latest
-python3 -B test/replay.py localhost/example-dsh:latest
+python3 -B test/provider.py localhost/example-dsh:latest
+python3 -B test/checks.py localhost/example-dsh:latest
 ```
 
-第一条无需模型，验证正常、忙碌、停服、挂错回执目录和带两个未完成观察任务的卸载。第二条只在配置好已登录的指定 Codex CLI 的 Mac 上按需执行，**成功路径共六次模型调用，可能计费**。DSH 使用真实 Agent Loop、jobs 完成唤醒和测试适配器。适配器在容器外调用独立模型决定每步动作。Host 另起一次只读 Codex 执行。模型调用需要主机网络。
+这三项分别覆盖挂载和忙闲状态、原生适配器两种接口的成功与拒绝、固定检查的通过和失败。第三项使用临时只读副本验证退出码、重复投递、显式重做及重做去重。三项均使用模型替身。
 
-验收样本为三人排班。模型先探测，再提交并结束本轮。DSH 收到完成通知后按同一编号查询并回答「10:15–10:45」。Host 记录一次 accepted、dispatching、running、completed，无重复执行或人工提醒。卸载后三个工具消失。
+以下各条按需单独执行。需要已登录的指定 Codex CLI 和主机网络，**每个成功场景共六次模型调用，可能计费**。
+
+```sh
+python3 -B test/replay.py localhost/example-dsh:latest
+python3 -B test/replay.py localhost/example-dsh:latest --scenario files
+python3 -B test/replay.py localhost/example-dsh:latest --scenario blocked
+python3 -B test/replay.py localhost/example-dsh:latest --scenario check --api openai-completions
+```
+
+真实 Agent Loop 与原生适配器将工具定义送到容器内的回环测试端点。端点把完整的工具参数定义转交给独立 Codex，按严格模式将所有属性设为必填，原样转发选择的参数。Host 另起只读 Codex。最后核对原会话已保存的答复、实际执行次数和回执。这验证了协议适配与模型行为，未使用真实 Cell 的模型网关。
+
+排班预期答复为「10:15–10:45」。文件和检查场景使用仅 Host 可见的随机编号，要求原投递不含编号，回执和原会话包含编号。权限不足场景必须回报受阻。固定检查还验证只读副本和退出码。每次仅生成一次投递。
 
 这些实验不覆盖长期运行的真实 Cell、其他模型提供商、睡眠唤醒和系统通知送达。无需访问真实项目。
 

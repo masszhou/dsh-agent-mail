@@ -10,7 +10,7 @@ Node 22.13+ 可直接导入已安装包中的 `dsh-agent-mail/mailbox`。不需�
 import { mailbox } from 'dsh-agent-mail/mailbox'
 const box = mailbox('/run/agent-mail', { requireReadOnlyInbox: true })
 const peer = await box.probe({})
-console.log(peer.state, peer.targets)
+console.log(peer.state, peer.targets, peer.access)
 ```
 
 经用户委托后再调用 `box.submit({ target, task, context })`，保存返回的 `id`。稍后用 `box.status({ id })` 查询。工具自动唤醒属于 DSH 适配层，独立客户端自行轮询。传输异常时先查原投递，不要盲目重发。
@@ -44,10 +44,12 @@ print(box.probe())
 ```
 
 ```json
-{"hello":1,"id":"00000000-0000-4000-8000-000000000001","selected":2,"busy":false,"targets":["host-codex"],"max_request_bytes":4096,"max_result_bytes":2048,"ttl_seconds":3600}
+{"hello":1,"id":"00000000-0000-4000-8000-000000000001","selected":2,"busy":false,"targets":["host-codex"],"access":["text-only"],"max_request_bytes":4096,"max_result_bytes":2048,"ttl_seconds":3600}
 ```
 
 版本列表含 1 到 8 个正整数，每个不超过 255。请求最多 512 字节，时差小于 60 秒。没有共同版本时只回 hello、id、busy 和 selected=0。busy 表示处理中的采样状态，不能用作排队承诺。客户端等待约 3.5 秒，超时报告未确认。发送端结束探测后移除自己的探测请求。Host 最多同时保留 32 份探测回复，约 60 秒后过期，重启可能延长。握手不发起任务，也不分配权限。离线排队不依赖握手。
+
+可选 `access` 与 `targets` 等长且按下标对应。公开范围为 `text-only`、`files-read`、`isolated-check`、`evidence-only`。旧 Host 缺少此项时客户端报告 `unknown`。探测回复不会提供路径、命令、文件列表或凭据。
 
 ## 任务 2
 
@@ -57,7 +59,7 @@ print(box.probe())
 {"v":2,"id":"00000000-0000-4000-8000-000000000002","target":"host-codex","task":"Translate to Chinese","context":["Good morning"],"created_at":"2030-01-01T10:00:00Z","expires_at":"2030-01-01T11:00:00Z"}
 ```
 
-读 `in/<id>.json` 的最新快照。按投递 id 分别保存递增 seq。job 标识实际执行的那一轮，多次投递可能共用。result 可选，最多 2048 个 UTF-8 字节。
+读 `in/<id>.json` 的最新快照。按投递 id 分别保存递增 seq。job 标识实际执行的那一轮，多次投递可能共用。result 可选，最多 2048 个 UTF-8 字节。可选 `mode` 记录派发时的权限范围。仅在固定离线检查得到可信退出码后才有 `check_exit`（整数 0–124）。这两项来自 Host 历史，不能从模型答复推断。
 
 ```json
 {"v":2,"id":"00000000-0000-4000-8000-000000000002","job":"00000000-0000-4000-8000-000000000002","seq":4,"state":"completed","code":"ANSWER","next":"none","updated_at":"2030-01-01T10:00:10Z","result":"早上好"}

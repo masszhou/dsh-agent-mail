@@ -1,1 +1,1 @@
-{"meta":{"title":"Agent Mail","description":"Delegate tasks through a mounted mailbox and collect answers in the originating session. The Host controls permissions."}}
+{"meta":{"title":"Agent Mail","description":"Check Host access, delegate tasks and collect receipts in the original session. File reads and offline checks require explicit Host configuration. Requires mailbox mounts."}}

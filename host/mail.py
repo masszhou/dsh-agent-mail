@@ -16,7 +16,8 @@ from pathlib import Path
 
 from check import decode, read_file
 from policy import validate, sensitive
-from diagnostics import doctor
+from diagnostics import doctor, inspect_dirs, lock_state
+from history import open_database
 from service import scheduling
 from router import UUID, Router, connect, init, now, parse, write
 
@@ -77,13 +78,12 @@ def launch(root, command):
                 return False
             except BlockingIOError:
                 return True
-    if command != "status":
-        for _ in range(50):
-            if active() == (command == "start") and loaded() == (command == "start"):
-                break
-            time.sleep(0.1)
-        else:
-            raise RuntimeError("Verify LaunchAgent and foreground worker state")
+    for _ in range(50):
+        if active() == (command == "start") and loaded() == (command == "start"):
+            break
+        time.sleep(0.1)
+    else:
+        raise RuntimeError("Verify LaunchAgent and foreground worker state")
     print("LaunchAgent", "loaded" if loaded() else "unloaded", "worker", "active" if active() else "inactive")
 
 
@@ -129,6 +129,72 @@ def unaccepted(root, db, uid, pending):
     return False
 
 
+def status_rows(root, uid=None):
+    """Read one consistent snapshot, including deliveries refused before a job existed."""
+    inspect_dirs(root)
+    rows = {}
+    db = open_database(root, UUID, readonly=True)
+    if db is not None:
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rejected'").fetchone():
+                for denial in db.execute("SELECT id,code FROM rejected WHERE ? IS NULL OR id=? ORDER BY rowid DESC",
+                                         (uid, uid)):
+                    rows[("denial", denial["id"])] = dict(denial, state="rejected", stage="intake")
+            sql = "SELECT d.id AS delivery,j.*"
+            execution = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution'").fetchone()
+            if execution:
+                sql += ",e.mode,e.check_exit"
+            sql += " FROM deliveries d JOIN jobs j ON d.job=j.id"
+            if execution:
+                sql += " LEFT JOIN execution e ON e.job=j.id"
+            sql += " WHERE ? IS NULL OR d.id=? ORDER BY d.rowid DESC"
+            for row in db.execute(sql, (uid, uid)):
+                item = {key: row[key] for key in ("state", "code", "seq", "previous", "updated")}
+                item.update(id=row["delivery"], job=row["id"], target=json.loads(row["request"])["target"])
+                if execution:
+                    item.update({k: row[k] for k in ("mode", "check_exit") if row[k] is not None})
+                if uid:
+                    item["events"] = [dict(e) for e in db.execute(
+                        "SELECT seq,state,code,stamp FROM events WHERE job=? ORDER BY seq", (row["id"],))]
+                rows[("job", row["delivery"])] = item
+        finally:
+            db.close()
+    known = {key[1] for key in rows}
+    for path in (root/"out").iterdir():
+        if not re.fullmatch(UUID + r"\.json", path.name) or (uid and path.stem != uid) or path.stem in known:
+            continue
+        try:
+            request = parse(read_file(path), path.stem, now())
+            state = "unconfirmed" if request["expires_at"] <= now() else "no_acceptance"
+        except (ValueError, RecursionError, OSError, OverflowError):
+            state = "unreadable"
+        rows[("pending", path.stem)] = dict(id=path.stem, state=state)
+    return rows
+
+
+def status(root, uid, watch):
+    previous = {}
+    while True:
+        rows = status_rows(root, uid)
+        if root == DEFAULT:
+            loaded = subprocess.run(["/bin/launchctl", "print", DOMAIN + "/" + LABEL],
+                                    capture_output=True).returncode == 0
+            state = "active" if lock_state(root) == "held" else "inactive"
+            rows = {("service", None): "LaunchAgent %s worker %s" %
+                    ("loaded" if loaded else "unloaded", state), **rows}
+        for key, row in rows.items():
+            if previous.get(key) != row:
+                print(row if isinstance(row, str) else json.dumps(row), flush=True)
+        if uid and not any(key[1] == uid for key in rows) and not watch:
+            raise ValueError("No matching delivery")
+        if not watch:
+            return
+        previous = rows
+        time.sleep(1)
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser()
@@ -139,7 +205,9 @@ def main():
                                         help="Additional independent Host mailbox root, foreground only")
     for cmd in ("start", "stop", "export", "doctor"):
         sub.add_parser(cmd)
-    sub.add_parser("status").add_argument("id", nargs="?")
+    report = sub.add_parser("status")
+    report.add_argument("id", nargs="?")
+    report.add_argument("--watch", action="store_true", help="Print changes until interrupted")
     for cmd in ("cancel", "reconcile-stopped"):
         sub.add_parser(cmd).add_argument("id")
     args = parser.parse_args()
@@ -149,6 +217,14 @@ def main():
         sys.exit(doctor(root, route_for))
     if cmd == "serve":
         return serve(root, args.also)
+    uid = getattr(args, "id", None)
+    if uid and not re.fullmatch(UUID, uid):
+        raise ValueError("Invalid ID")
+    if cmd == "status":
+        try:
+            return status(root, uid, args.watch)
+        except KeyboardInterrupt:
+            return
     init(root)
     if cmd == "init":
         if any((root/name).exists() for name in ("route.json","private/mail-v2.sqlite","private/store.json")):
@@ -161,19 +237,7 @@ def main():
         return
     if cmd in ("start", "stop"):
         return launch(root, cmd)
-    uid = getattr(args, "id", None)
-    if uid and not re.fullmatch(UUID, uid):
-        raise ValueError("Invalid ID")
-    if cmd == "status" and root == DEFAULT:
-        launch(root, cmd)
     db = connect(root)
-    if cmd == "status" and uid:
-        rejected = db.execute("SELECT code FROM rejected WHERE id=?", (uid,)).fetchone()
-        if rejected:
-            print(json.dumps({"id":uid, "state":"rejected", "code":rejected["code"]}))
-            if not db.execute("SELECT 1 FROM deliveries WHERE id=?", (uid,)).fetchone():
-                db.close()
-                return
     if cmd == "cancel":
         with db:
             if not db.execute("SELECT id FROM jobs WHERE id=? AND state IN ('accepted','dispatching','running')",
@@ -190,8 +254,11 @@ def main():
             router.change(uid, "cancelled", "RECONCILED", "none")
         finally:
             router.close()
-    if cmd not in ("status", "export") or not unaccepted(root, db, uid, cmd == "export"):
-        display(db, uid, cmd == "export")
+    if cmd == "export":
+        unaccepted(root, db, uid, True)
+        display(db, uid, True)
+    else:
+        display(db, uid, False)
     db.close()
 
 

@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict'
 import { writeFile } from 'node:fs/promises'
-import * as mail from '../index.mjs'
+const installed = process.env.MAIL_TEST_VERSION
+const mail = await import(installed ? 'dsh-agent-mail' : '../index.mjs')
+if (installed) {
+  const {default: meta} = await import('dsh-agent-mail/package.json', {with:{type:'json'}})
+  assert.equal(meta.version, installed)
+  assert.equal(meta.name, 'dsh-agent-mail')
+  assert.equal(meta.scripts, undefined)
+  assert.equal(mail.mailbox, (await import('dsh-agent-mail/mailbox')).mailbox)
+  // Some test clients reserve stdout for synchronization with the Host.
+  console.error('installed package', meta.version)
+}
 const load = path => import('/opt/dsh/' + path + '/lib/index.js')
 const { Context } = await load('vendor/cordis')
 const ctx = new Context()
@@ -18,7 +28,7 @@ await assert.rejects(writeFile('/run/agent-mail/in/forged', 'x'), e => e.code ==
 export { ctx, llm }
 export async function unload() {
   await fiber.dispose()
-  for (const tool of ['handoff_submit','handoff_status','handoff_probe']) {
+  for (const tool of ['handoff_submit','handoff_status','handoff_probe','handoff_retry']) {
     assert.equal(ctx.tools.get(tool), undefined)
   }
   console.log('unloaded')

@@ -14,7 +14,7 @@ from check import decode, execute, read_file
 from discovery import Discovery
 from history import enroll, open_database
 from scanner import Outbox, stamp
-from policy import HANDLERS, TARGET, valid_text, sensitive, validate
+from policy import HANDLERS, PUBLIC_ACCESS, TARGET, valid_text, sensitive, validate
 
 UUID = r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}"
 STAMP = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"
@@ -95,6 +95,7 @@ def connect(root):
         job TEXT, seq INTEGER, state TEXT, code TEXT, stamp TEXT, PRIMARY KEY(job,seq));
       CREATE TABLE IF NOT EXISTS cancel(job TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS rejected(id TEXT PRIMARY KEY, code TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS execution(job TEXT PRIMARY KEY, mode TEXT NOT NULL, check_exit INTEGER);
       CREATE INDEX IF NOT EXISTS jobs_by_key ON jobs(task_key);
       CREATE INDEX IF NOT EXISTS jobs_by_state ON jobs(state);
       CREATE INDEX IF NOT EXISTS deliveries_by_job ON deliveries(job);
@@ -185,8 +186,12 @@ class Router:
                         (state, code, actor, self.clock(), result, uid))
         self.db.execute("INSERT INTO events SELECT id,seq,state,code,updated FROM jobs WHERE id=?", (uid,))
 
-    def change(self, uid, state, code, actor="host", result=None):
+    def change(self, uid, state, code, actor="host", result=None, *, mode=None, check_exit=None):
         with self.db:
+            if mode is not None:
+                self.db.execute("INSERT INTO execution(job,mode) VALUES(?,?)", (uid, mode))
+            if check_exit is not None:
+                self.db.execute("UPDATE execution SET check_exit=? WHERE job=?", (check_exit,uid))
             self.transition(uid, state, code, actor, result)
         self.publish(uid)
 
@@ -203,7 +208,8 @@ class Router:
         return code
 
     def publish(self, uid=None, *, delivery=None):
-        sql = "SELECT d.id AS delivery,j.* FROM deliveries d JOIN jobs j ON d.job=j.id"
+        sql = """SELECT d.id AS delivery,j.*,e.mode,e.check_exit FROM deliveries d
+                 JOIN jobs j ON d.job=j.id LEFT JOIN execution e ON e.job=j.id"""
         if delivery is not None:
             rows = self.db.execute(sql + " WHERE d.id=?", (delivery,))
         elif uid is not None:
@@ -218,6 +224,9 @@ class Router:
                            code=row["code"], next=row["actor"], updated_at=row["updated"])
             if row["result"] is not None:
                 receipt["result"] = row["result"]
+            for key in ("mode","check_exit"):
+                if row[key] is not None:
+                    receipt[key] = row[key]
             name = row["delivery"] + ".json"
             self.snapshots.add(name)
             write(self.root/"in"/name, receipt, repair=True)
@@ -337,7 +346,7 @@ class Router:
             self.change(uid, "blocked", blocked, "dsh")
             return True
         cutoff = (datetime.fromisoformat(self.clock()) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        count = self.db.execute("SELECT COUNT(*) FROM events WHERE state='dispatching' AND stamp>?",
+        count = self.db.execute("SELECT COUNT(DISTINCT job) FROM events WHERE state='dispatching' AND stamp>?",
                                 (cutoff,)).fetchone()[0]
         if count >= self.route["hourly_limit"]:
             self.change(uid, "blocked", "HOST_LIMIT", "dsh")
@@ -345,11 +354,22 @@ class Router:
         if self.stopping:
             return False
         # The dispatch fence commits before creating a child. No replay past this point.
-        self.change(uid, "dispatching", "DISPATCHING")
+        self.change(uid, "dispatching", "DISPATCHING", mode=PUBLIC_ACCESS[config["handler"]])
         # A future restart must detect a missing or rolled-back database. If the
         # independent checkpoint cannot be saved, do not start an executor.
         self.checkpoint(uid)
         try:
+            if hasattr(handler, "run_check"):
+                self.change(uid, "dispatching", "CHECK_STARTED")
+                problem = handler.run_check(data, config, lambda: self.check_worker(uid))
+                if self.check_worker(uid):
+                    self.change(uid, "unknown", "EXEC_UNCERTAIN")
+                    return True
+                if problem:
+                    self.change(uid, "blocked", problem, "host")
+                    return True
+                self.change(uid, "dispatching", "CHECK_OK" if data["check_exit"] == 0 else "CHECK_FAILED",
+                            check_exit=data["check_exit"])
             answer = self.runner(self.root, self.route["binary"], {"input": data, "build": handler.build},
                                  lambda: self.change(uid, "running", "RUNNING"),
                                  lambda: self.check_worker(uid))

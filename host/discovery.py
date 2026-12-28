@@ -6,6 +6,7 @@ import stat
 import time
 
 from check import decode, read_file
+from policy import PUBLIC_ACCESS
 from scanner import stamp
 
 MAX_RESPONSES = 32
@@ -71,7 +72,9 @@ class Discovery:
                 continue
             reply = dict(hello=1, id=uid, selected=version, busy=busy)
             if version:
-                reply.update(targets=sorted(self.route["targets"]), max_request_bytes=4096,
+                targets = sorted(self.route["targets"])
+                access = [PUBLIC_ACCESS[self.route["targets"][name]["handler"]] for name in targets]
+                reply.update(targets=targets, access=access, max_request_bytes=4096,
                              max_result_bytes=2048, ttl_seconds=3600)
             self.write(self.receiver/name, reply)
             self.live[name] = tick + WINDOW_SECONDS

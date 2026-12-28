@@ -19,7 +19,8 @@ def terminal(uid):
 
 
 probe = box.probe()
-assert probe == dict(state="reachable", protocol=2, targets=["sample"], busy=False)
+assert probe == dict(state="reachable", protocol=2, targets=["sample"], busy=False,
+                     access=[dict(target="sample", mode="text-only")])
 task = dict(target="sample", task="Echo", context=["中文\r\nsecond line 🐦"])
 first = box.submit(**task)
 result = terminal(first["id"])

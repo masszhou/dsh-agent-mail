@@ -134,7 +134,13 @@ class Mailbox:
                     and reply["max_result_bytes"] == 2048
                     and reply["ttl_seconds"] == 3600
                 )
-                return dict(state="reachable", protocol=2, targets=targets, busy=reply["busy"])
+                modes = reply.get("access", ["unknown"] * len(targets))
+                require(isinstance(modes, list) and len(modes) == len(targets)
+                        and len(set(targets)) == len(targets)
+                        and all(mode in ("unknown", "text-only", "files-read", "evidence-only", "isolated-check")
+                                for mode in modes))
+                return dict(state="reachable", protocol=2, targets=targets, busy=reply["busy"],
+                            access=[dict(target=t, mode=m) for t, m in zip(targets, modes)])
             return {"state": "unconfirmed"}
         finally:
             (self.sender / name).unlink(missing_ok=True)
@@ -181,6 +187,17 @@ class Mailbox:
             and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", row["updated_at"])
         )
         view = {key: row[key] for key in ("id", "job", "seq", "state", "code", "next", "updated_at")}
+        if "mode" in row:
+            require(row["mode"] in ("text-only", "files-read", "evidence-only", "isolated-check"))
+            view["mode"] = row["mode"]
+        if "check_exit" in row:
+            require(row.get("mode") == "isolated-check" and type(row["check_exit"]) is int
+                    and 0 <= row["check_exit"] < 125)
+            view["check_exit"] = row["check_exit"]
+        if row["code"] == "CHECK_PASSED":
+            require(row.get("check_exit") == 0 and row["state"] == "completed")
+        if row["code"] == "CHECK_FAILED":
+            require(row.get("check_exit", 0) > 0)
         if "result" in row:
             result = row["result"]
             require(row["state"] in FINAL and wire_text(result) == result and len(result.encode()) <= 2048)

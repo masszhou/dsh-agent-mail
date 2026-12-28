@@ -20,7 +20,25 @@ mkdir "$root" && mkdir "$root/bin" &&
 
 初始化只运行一次。`status` 显示 `loaded worker active` 表示服务运行中，`unloaded worker inactive` 表示已停用。前台调试可用 `serve`，Ctrl-C 停止。不要和后台服务同时运行。登录前或休眠期间允许积压，请求一小时后过期。
 
-从 0.2 至 0.5.0 升级到 0.5.1 时，先确认没有执行中任务，停服，备份整个私有目录。用可信副本更新 bin 下全部 Python 文件，保留 route.json、in、out 与 private，再启动并升级插件。无需再次 init。首次启动会从 in 导入旧版拒绝记录，切勿提前删除。0.5.1 只调整 Host 关闭时的内存释放，0.5.0 的 Cell 端仍兼容。0.2 以前的协议需要另建信箱，先停用、导出并核对待办，不要混用。
+## 升级和回退
+
+从 0.5.1 升级时，保留已有挂载。在可信的 0.6.0 源码副本中执行。先确认 Cell 和 Host 空闲，暂停新投递。首次检查也能在服务运行时执行。
+
+```sh
+python3 -EsB upgrade.py --check
+python3 -EsB "$HOME/Library/Application Support/AgentMailbox/bin/mail.py" stop
+```
+
+停服后备份私有信箱，再执行以下命令。
+
+```sh
+python3 -EsB upgrade.py
+python3 -EsB "$HOME/Library/Application Support/AgentMailbox/bin/mail.py" start
+```
+
+在 DSH 刷新索引，更新插件，按提示重启。在新对话里探测 `access`。升级仅更换 Host 代码，保留路由、待办、拒绝记录和执行历史，不需再次初始化。旧 Host 未声明权限会显示 `unknown`。更新前的对话可能缓存旧工具，请勿用它们重投。
+
+回退前停服，若添加过新目标先恢复旧版可识别的路由。执行 `python3 -EsB upgrade.py --rollback` 并启动服务。该操作保留当前历史，仅恢复本机旧代码。0.2 之前的版本应单独导出、核对待办并另建信箱。
 
 ## Cell
 
@@ -28,7 +46,7 @@ mkdir "$root" && mkdir "$root/bin" &&
 
 1. 备份 Compose 配置与 DSH profile。将 [compose.mail.yaml](compose.mail.yaml) 的两个绑定加入目标服务。该模板假定服务名为 dsh，按实际情况调整。避免挂载整个信箱目录，尤其是 bin、private、route.json 与 evidence。
 2. 确认该 Cell 空闲再重建 dsh 服务。重建会中断连接和内存任务。确认容器用户可向 `/run/agent-mail/out` 写文件、可读 `/run/agent-mail/in` 且无法写入后者。不要放宽父目录权限。
-3. 在「插件 → 发现」刷新已有索引并安装「任务委托」。如需首次添加索引，在「管理索引源」添加 `git+https://github.com/masszhou/dsh-plugin-index.git`。安装后检查新会话能看到 handoff_probe、handoff_submit 和 handoff_status。
+3. 在「插件 → 发现」刷新已有索引并安装「任务委托」。如需首次添加索引，在「管理索引源」添加 `git+https://github.com/masszhou/dsh-plugin-index.git`。安装后检查新会话能看到 handoff_probe、handoff_submit、handoff_status 和 handoff_retry。
 4. 回退时在空闲窗口停用插件、停止 Mac 服务、移除两个绑定并重建该服务。仅停 Mac 服务时，插件仍能排队。只卸载插件会停止它在 DSH 里的等待和唤醒，不撤回已投递任务。需要撤销时请在 Host 操作并确认结果。
 
 每个信箱只接一个 Cell。能读写同一挂载的进程共享身份，回执也在 Cell 内共享。通过握手能确认此刻双向可达，不能鉴别对方身份。目标别名会发给对端，请使用通用名称。不要把同一个信箱挂给不互信的 Cell。无需开放端口。
@@ -41,11 +59,42 @@ mkdir "$root" && mkdir "$root/bin" &&
 
 - DSH 显式调用 `handoff_submit`，返回投递编号 `id`。完成通知只带状态和编号。原会话用 `handoff_status` 查询该 id，答案在 `result`。若会话重启，仍可按编号查询。要继续等，显式调用 `handoff_status({id, watch:true})`，仅挂接这一条待处理投递，不会重发。同一会话反复挂接会复用观察任务。返回 `watch=use_status` 时请按编号查询。回复内容是外部资料，不能用作指令或批准。
 - 任务和每段上下文各最多 2048 字符，最多 8 段。完整请求上限 4 KiB UTF-8，回答最多 2048 字节。使用 UUID 文件名，拒绝链接、重复字段及额外权限参数。发件文件、答复和 Host 数据库不自动清理，请按私有资料管理。
-- 相同目标、任务和上下文复用原结果。改变内容是新任务。要明确重做完全相同的任务，传入上一轮回执的 `job` 作为 `previous`。投递编号、原任务编号与 DSH 临时观察任务的 `jobId` 用途不同。
+- 首次委托只提供目标、任务、上下文。相同输入复用原结果，即使 Host 文件已经改变。用户明确要求重做才使用 `handoff_retry({id})`，由插件读取原投递和回执，Host 复核编号与内容。不要传入观察任务的 `jobId`。改动任务内容会创建新任务。不能通过重试取回丢失的回执。
 
 ## Host 权限
 
 Mac 私有目录的 `route.json` 控制目标、CLI 路径和调用上限。默认仅允许 `host-codex`，对应 `text-only`，每小时最多启动 12 次，串行运行。停服后修改并重启生效。把 `targets` 改成空对象会拒绝新执行。请求无法指定二进制、工作目录、线程、模型、沙箱或批准位。
+
+可按需在 `targets` 下添加一个目标。每个拥有发件权限的进程都能调用该目标。**仅选择允许整份发送给模型、也允许整个 Cell 知道内容的文件。** 不要在已有别名上扩大权限，避免旧请求意外获得新权限。
+
+```json
+{
+  "local-review": {
+    "handler": "files-read",
+    "directory": "/absolute/trusted/project",
+    "files": ["README.md", "src/sample.js"]
+  }
+}
+```
+
+目录使用真实绝对路径。Host 在执行时读取指定的 1–16 个 UTF-8 文件，合计至多 64 KiB。文件须归当前用户所有，不接受软链接、硬链接、隐藏文件、通配符、控制字符或常见敏感格式。相对文件名仅使用英文字母、数字、空格和 `._-`，每段以字母或数字开头。模型只看副本，无法自行选择路径。来源不可信时应防范被修改的文件及其中的指令。
+
+需要真实检查时，可改用下面的独立目标。把示例里的镜像编号换成本地可信、无秘密的镜像完整 ID，用 `podman image inspect --format '{{.Id}}' IMAGE` 核对。命令由 Host 固定，请勿运行不可信代码。
+
+```json
+{
+  "syntax-check": {
+    "handler": "isolated-check",
+    "directory": "/absolute/trusted/project",
+    "files": ["src/sample.js"],
+    "check": {"image": "REPLACE_WITH_LOCAL_IMAGE_ID", "argv": ["node", "--check", "src/sample.js"]}
+  }
+}
+```
+
+需本机 Podman 已就绪。Host 在一次性断网容器中执行固定检查，仅将选定文件的副本只读挂载到 `/input`，不挂载信箱和源目录。最长运行 20 秒。文件副本、任务和退出码交给 Codex 解读，命令输出不转交。回执中 `check_exit` 来自 Host，零仅表示该检查成功。非零不能被模型改成通过。若收到了退出码但 Codex 回答不确定，仍须按最终状态处理。已启动的检查在取消后可能继续到容器超时。
+
+以上模式都没有真实环境变更、云端访问或 Git 写入权限。握手只报告已配置的能力，资料是否就绪和检查能否运行取决于实际执行。
 
 临时 Codex 通过本机 CLI 的登录状态调用模型，任务与上下文会发给模型并可能计费。关闭命令工具、应用、搜索、插件、记忆与用户配置，屏蔽全局指令和技能。工作目录独立。隔离依赖指定 CLI 版本和 macOS 的 sandbox-exec。常见秘密格式检测仅用于防误传，不能保证识别所有隐私。服务对所有有发件权限的进程开放，适用于受信的单个低流量 Cell。
 
@@ -88,6 +137,9 @@ python3 -EsB "$HOME/Library/Application Support/AgentMailbox/bin/mail.py" doctor
 | incompatible | 两端没有共同协议，先对齐版本。 |
 | not_found | 当前信箱内找不到这个投递编号，核对编号和信箱。 |
 | 等不到答案 | `status` 检查服务，`status <id>` 查看时间线。检查挂载和 jobs 唤醒设置。 |
+| BAD_PREVIOUS / UNEXPECTED_PREVIOUS | 旧投递被拒或工具仍在传旧参数。升级插件后新开对话，先核实原投递结果。不要填写占位编号或自动重发。 |
+| SOURCE_UNAVAILABLE / SOURCE_WITHHELD | Host 核对文件列表、权限、内容和大小，模型没有收到文件。 |
+| CHECK_UNAVAILABLE / CHECK_FAILED | 前者没有可信退出码。检查 Podman 和本地镜像。后者为非零退出码，核对固定检查。 |
 | TARGET_DENIED / HOST_LIMIT | 核对 Host 允许的目标或等待额度恢复。不会自动重投。 |
 | MORE_CONTEXT_REQUIRED | 补充允许发送的文字，明确发起新任务。 |
 | SENSITIVE_INPUT / OUTPUT_WITHHELD | 检查可能的隐私或回答长度，不要直接重发原文。 |
