@@ -26,4 +26,4 @@ python3 -EsB "$HOME/Library/Application Support/AgentMailbox/bin/mail.py" status
 python3 -EsB "$HOME/Library/Application Support/AgentMailbox/bin/mail.py" stop
 ```
 
-[安装与故障处理](SETUP.md) · [其他 Agent 接入](PROTOCOL.md) · [复现实验](VALIDATION.md) · [演进记录](ROADMAP.md)
+[只读自检与备份](SETUP.md#自检与备份) · [安装与故障处理](SETUP.md) · [其他 Agent 接入](PROTOCOL.md) · [复现实验](VALIDATION.md) · [演进记录](ROADMAP.md)

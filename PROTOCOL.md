@@ -15,6 +15,20 @@ console.log(peer.state, peer.targets)
 
 经用户委托后再调用 `box.submit({ target, task, context })`，保存返回的 `id`。稍后用 `box.status({ id })` 查询。工具自动唤醒属于 DSH 适配层，独立客户端自行轮询。传输异常时先查原投递，不要盲目重发。
 
+## Python 发件示例
+
+[mailbox_peer.py](examples/mailbox_peer.py) 可单独复制到有同样目录挂载的 POSIX 环境，仅依赖 Python 3.11+ 标准库。默认拒绝可写收件箱。它演示交接协议，调用方负责保留编号、超时处理和跨进程状态。不能同时把不同信任域的客户端接入同一信箱。
+
+```python
+from mailbox_peer import Mailbox
+
+box = Mailbox("/run/agent-mail")
+print(box.probe())
+# 仅在明确收到用户委托后运行下面两行
+# delivery = box.submit(target="host-codex", task="Translate to Chinese", context=["Good morning"])
+# print(box.status(delivery["id"])["state"])
+```
+
 ## 文件与信任
 
 - 一个信箱对应一个信任域。发送端能写 out，只读 in。Host 独占 in 的写权限和所有私有状态。身份来自挂载控制，同一信箱内无法区分会话。没有网络监听、签名或点对点加密。
@@ -37,7 +51,7 @@ console.log(peer.state, peer.targets)
 
 ## 任务 2
 
-发 `out/<id>.json`。顶层字段固定，另可选 previous。task 和每段 context 为非空文字，最多 2048 字符，context 最多 8 段。换行使用 LF。整个文件不超过 4096 字节。target 匹配 `^[a-z][a-z0-9-]{0,47}$`。有效期大于 0 且不超过 3600 秒。尚未来到创建时间时等待后续扫描，无法解析的文件不执行、不保证回执。
+发 `out/<id>.json`。顶层字段固定，另可选 previous。task 和每段 context 为非空文字，最多 2048 字符，context 最多 8 段。先将 CRLF 转成 LF，再按 Unicode 码点计数。拒绝孤立 CR、除 LF 与 Tab 以外的 C0 控制字符、DEL、C1 控制字符、BOM、双向覆盖与隔离控制符，以及非配对代理项。整个文件不超过 4096 字节。target 匹配 `^[a-z][a-z0-9-]{0,47}$`。有效期大于 0 且不超过 3600 秒。尚未来到创建时间时等待后续扫描，无法解析的文件不执行、不保证回执。
 
 ```json
 {"v":2,"id":"00000000-0000-4000-8000-000000000002","target":"host-codex","task":"Translate to Chinese","context":["Good morning"],"created_at":"2030-01-01T10:00:00Z","expires_at":"2030-01-01T11:00:00Z"}

@@ -1,0 +1,20 @@
+[
+  {"case":"sentence","value":"hello","valid":true},
+  {"case":"mixed-script","value":"研究 👩🏽‍💻 / مرحبا / 日本語 / こんにちは","valid":true},
+  {"case":"tabs-and-newlines","value":"a\tb\nc","valid":true},
+  {"case":"crlf","value":"hello\r\nworld","valid":true,"wire":"hello\nworld"},
+  {"case":"blank","value":"\t \n　","valid":false},
+  {"case":"nbsp","value":"\u00a0","valid":false},
+  {"case":"vertical-control","value":"\u0085","valid":false},
+  {"case":"c1-control","value":"before\u009bafter","valid":false},
+  {"case":"byte-order-mark","value":"\ufeff","valid":false},
+  {"case":"nul","value":"a\u0000b","valid":false},
+  {"case":"carriage-return","value":"a\rb","valid":false},
+  {"case":"bidi-override","value":"abc\u202ed","valid":false},
+  {"case":"bidi-isolate","value":"abc\u2066d","valid":false},
+  {"case":"length-max","unit":"a","count":2048,"valid":true},
+  {"case":"length-too-large","unit":"a","count":2049,"valid":false},
+  {"case":"normalize-before-count","unit":"a","count":2047,"tail":"\r\n","valid":true},
+  {"case":"unicode-code-points","unit":"a","count":2047,"tail":"🐦","valid":true},
+  {"case":"wire-byte-limit","unit":"世","count":1700,"valid":false}
+]

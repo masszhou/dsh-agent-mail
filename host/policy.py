@@ -7,7 +7,7 @@ import forum
 from check import Uncertain
 
 TARGET = r"[a-z][a-z0-9-]{0,47}"
-INVALID = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
+INVALID = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\ufeff\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
 # A backstop for common mistakes, not a guarantee of detecting all private data.
 SENSITIVE = re.compile(
     r"(?i)(?:-----BEGIN [^\n]*PRIVATE KEY|\b(?:sk-|gh[pousr]_|github_pat_)[a-z0-9_-]{12,}"

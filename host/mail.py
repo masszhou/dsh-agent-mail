@@ -8,6 +8,7 @@ import plistlib
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -15,6 +16,7 @@ from pathlib import Path
 
 from check import decode, read_file
 from policy import validate, sensitive
+from diagnostics import doctor
 from router import UUID, Router, connect, init, now, parse, write
 
 LABEL = "local.dsh.agent-mail"
@@ -140,17 +142,19 @@ def main():
     parser.add_argument("--root", type=Path, default=DEFAULT)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init")
-    for cmd in ("serve", "start", "stop", "export"):
+    for cmd in ("serve", "start", "stop", "export", "doctor"):
         sub.add_parser(cmd)
     sub.add_parser("status").add_argument("id", nargs="?")
     for cmd in ("cancel", "reconcile-stopped"):
         sub.add_parser(cmd).add_argument("id")
     args = parser.parse_args()
     root = args.root.absolute()
-    init(root)
     cmd = args.command
+    if cmd == "doctor":
+        sys.exit(doctor(root, route_for))
+    init(root)
     if cmd == "init":
-        if (root/"route.json").exists() or (root/"private/mail-v2.sqlite").exists():
+        if any((root/name).exists() for name in ("route.json","private/mail-v2.sqlite","private/store.json")):
             raise ValueError("Refusing to replace route or reuse history")
         binary = shutil.which("codex")
         if not binary:
@@ -199,6 +203,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+    except (ValueError, RuntimeError, OSError, sqlite3.Error, subprocess.SubprocessError) as error:
         print(str(error) if isinstance(error, (ValueError, RuntimeError)) else type(error).__name__, file=sys.stderr)
         sys.exit(1)

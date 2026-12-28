@@ -42,7 +42,8 @@ class Delivery(unittest.TestCase):
                                notify=lambda row: self.notices.append(row["id"]))
 
     def tearDown(self):
-        self.r.close()
+        if self.r:
+            self.r.close()
         self.tmp.cleanup()
 
     def run_once(self, root, binary, facts, started, stop):
@@ -116,7 +117,7 @@ class Delivery(unittest.TestCase):
         self.send()
         self.restart()
         def partial(path, data, **kwargs):
-            if data['state'] == 'blocked':
+            if data.get('state') == 'blocked':
                 raise OSError()
             router.write_original(path, data, **kwargs)
         with patch.object(router, 'write_original', router.write, create=True), patch.object(router, 'write', partial):
@@ -138,7 +139,7 @@ import sys
 r = Router(Path(sys.argv[1]),dict(targets={'review':dict(handler='forum-review',repo='example/forum',decision=False)},binary='/unused',hourly_limit=12),
            clock=lambda:'2030-01-01T10:05:00Z',runner=lambda *_:os._exit(71))
 r.work()"""
-        child = subprocess.run([sys.executable, "-c", script, str(self.root)], cwd=sys.path[0])
+        child = subprocess.run([sys.executable, "-c", script, str(self.root)], cwd=Path(router.__file__).parent)
         self.assertEqual(child.returncode, 71)
         self.restart()
         self.assertIn("unknown", self.receipt.read_text())
@@ -405,3 +406,19 @@ r.work()"""
         self.assertEqual(other.read_text(), "unchanged")
         self.assertIn("completed",self.receipt.read_text())
         self.assertFalse(self.r.work())
+
+    def test_handler_contract_builds_actual_prompt_before_mock_turn(self):
+        self.evidence()
+        self.send(task="private-fixture-not-forwarded")
+        prompts = []
+        def check_contract(root, binary, invocation, started, stop):
+            schema, prompt = invocation["build"](invocation["input"],"fixture")
+            prompts.append(prompt)
+            started()
+            return dict(nonce="fixture",code="STATIC_OK")
+        self.r.runner = check_contract
+        self.r.work()
+        self.assertIn("needs_decision",self.receipt.read_text())
+        self.assertEqual(len(prompts),1)
+        self.assertIn('"nonce": "fixture"',prompts[0])
+        self.assertNotIn("private-fixture-not-forwarded",prompts[0])

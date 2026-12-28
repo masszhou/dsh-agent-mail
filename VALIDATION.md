@@ -24,8 +24,21 @@ python3 -B test/interop.py localhost/example-dsh:latest
 python3 -B test/replay.py localhost/example-dsh:latest
 ```
 
-第一条无需模型，验证正常、忙碌、停服、挂错回执目录和卸载。第二条只在配置好已登录的指定 Codex CLI 的 Mac 上按需执行，**成功路径共六次模型调用，可能计费**。DSH 使用真实 Agent Loop、jobs 完成唤醒和测试适配器。适配器在容器外调用独立模型决定每步动作。Host 另起一次只读 Codex 执行。模型调用需要主机网络。
+第一条无需模型，验证正常、忙碌、停服、挂错回执目录和带两个未完成观察任务的卸载。第二条只在配置好已登录的指定 Codex CLI 的 Mac 上按需执行，**成功路径共六次模型调用，可能计费**。DSH 使用真实 Agent Loop、jobs 完成唤醒和测试适配器。适配器在容器外调用独立模型决定每步动作。Host 另起一次只读 Codex 执行。模型调用需要主机网络。
 
 验收样本为三人排班。模型先探测，再提交并结束本轮。DSH 收到完成通知后按同一编号查询并回答「10:15–10:45」。Host 记录一次 accepted、dispatching、running、completed，无重复执行或人工提醒。卸载后三个工具消失。
 
 这些实验不覆盖长期运行的真实 Cell、其他模型提供商、睡眠唤醒和系统通知送达。无需访问真实项目。
+
+## 兼容与恢复
+
+```sh
+python3 -B test/recovery.py
+python3 -B test/recovery.py --rounds 12 --limit 4
+python3 -B test/cross_language.py localhost/example-dsh:latest
+python3 -B test/offline.py localhost/example-dsh:latest
+```
+
+- recovery 在 8 个边界主动中止一次性子进程。独立文件记录模拟处理器实际调用次数。重开数据库后加入重复件、移除测试快照，检查无重复执行和配额。带 `--rounds 312 --interval 75 --limit 35` 可连续观察多个小时窗口。
+- cross_language 需要具有 Python 3.11+ 的本地镜像。Linux 容器中的独立 Python 发送端和 Node 发送端在同一测试信箱里互读结果，验证跨语言去重、明确重做和拒绝错误前序编号。Host 使用本地回答替身。两种语言还共用 [文字样例](test/text-vectors.json)。
+- offline 使用真实 DSH 工具、任务与唤醒机制，模型由脚本替代。默认离线 5 秒。另加 `--expire` 会真实等待一小时，检查发件方能区分未确认与 Host 确认过期。无需模型、账号或网络连接。

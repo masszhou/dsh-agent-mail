@@ -70,3 +70,9 @@ if __name__ == "__main__":
     args = cli.parse_args()
     with tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
         exercise(Path(tmp), args.image)
+    with tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
+        root = Path(tmp)
+        for folder in ('out', 'in'):
+            (root/folder).mkdir(mode=0o700)
+        subprocess.run(command(root,args.image,'unload.mjs'),timeout=20,check=True,stdin=subprocess.DEVNULL)
+        assert len(list((root/'out').glob('*.json')))==2

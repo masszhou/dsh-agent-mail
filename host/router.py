@@ -12,6 +12,7 @@ from datetime import datetime, timezone, timedelta
 
 from check import decode, execute, read_file
 from discovery import Discovery
+from history import enroll, open_database
 from scanner import Outbox, stamp
 from policy import HANDLERS, TARGET, valid_text, sensitive, validate
 
@@ -81,7 +82,7 @@ def init(root):
 
 
 def connect(root):
-    db = sqlite3.connect(root / "private/mail-v2.sqlite")
+    db = open_database(root, UUID)
     db.row_factory = sqlite3.Row
     db.executescript("""
       CREATE TABLE IF NOT EXISTS jobs(
@@ -139,10 +140,15 @@ class Router:
         self.inbox_stamp = None
         self.next_audit = 0
         self.snapshots = set()
+        self.store, previous = enroll(self.db, UUID)
+        self.checkpoint(previous)
         self.import_rejections()
         for row in self.db.execute("SELECT id FROM jobs WHERE state IN ('dispatching','running')").fetchall():
             self.change(row["id"], "unknown", "INTERRUPTED", "host")
         self.publish()
+
+    def checkpoint(self, uid):
+        write(self.root/"private/store.json", {"store": self.store, "dispatch": uid})
 
     def import_rejections(self):
         # Pre-upgrade Hosts kept denials only in the Host-owned reply directory.
@@ -334,6 +340,9 @@ class Router:
             return False
         # The dispatch fence commits before creating a child. No replay past this point.
         self.change(uid, "dispatching", "DISPATCHING")
+        # A future restart must detect a missing or rolled-back database. If the
+        # independent checkpoint cannot be saved, do not start an executor.
+        self.checkpoint(uid)
         try:
             answer = self.runner(self.root, self.route["binary"], {"input": data, "build": handler.build},
                                  lambda: self.change(uid, "running", "RUNNING"),

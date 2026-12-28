@@ -10,7 +10,14 @@ const pending = new Set(['submitted', 'accepted', 'dispatching', 'running'])
 export const isPending = state => pending.has(state)
 const terminal = new Set(['completed', 'blocked', 'unknown', 'failed', 'expired', 'needs_decision', 'cancelled', 'rejected'])
 const clean = value => typeof value === 'string' && value.trim().length > 0
-  && !/[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069\p{Cs}]/u.test(value.replaceAll('\r\n', '\n'))
+  && !/[\x00-\x08\x0b-\x1f\x7f-\x9f\ufeff\u202a-\u202e\u2066-\u2069\p{Cs}]/u.test(value)
+
+function wireText(value) {
+  requireValid(typeof value === 'string' && value.length <= 4096)
+  const normalized = value.replaceAll('\r\n', '\n')
+  requireValid(clean(normalized) && [...normalized].length <= 2048)
+  return normalized
+}
 
 const errors = {
   OUTBOX_MISSING: 'Mount the sender out directory read-write.',
@@ -138,14 +145,13 @@ export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
   const latest = new Map()
   async function submit(args) {
     requireValid(args && Object.keys(args).every(k => ['target', 'task', 'context', 'previous'].includes(k))
-      && valid(args.target, target) && clean(args.task) && args.task.length <= 2048
-      && (!('context' in args) || (Array.isArray(args.context) && args.context.length <= 8
-        && args.context.every(s => clean(s) && s.length <= 2048)))
+      && valid(args.target, target)
+      && (!('context' in args) || (Array.isArray(args.context) && args.context.length <= 8))
       && (!('previous' in args) || valid(args.previous, uuid)))
     const id = randomUUID()
     const time = Date.now()
-    const request = { v: 2, id, target: args.target, task: args.task.replaceAll('\r\n', '\n'),
-      context: (args.context ?? []).map(s => s.replaceAll('\r\n', '\n')),
+    const request = { v: 2, id, target: args.target, task: wireText(args.task),
+      context: Array.from(args.context ?? [], wireText),
       ...(args.previous ? { previous: args.previous } : {}), created_at: stamp(time), expires_at: stamp(time + 3600000) }
     const raw = JSON.stringify(request)
     requireValid(Buffer.byteLength(raw) <= 4096)

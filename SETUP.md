@@ -20,7 +20,7 @@ mkdir "$root" && mkdir "$root/bin" &&
 
 初始化只运行一次。`status` 显示 `loaded worker active` 表示服务运行中，`unloaded worker inactive` 表示已停用。前台调试可用 `serve`，Ctrl-C 停止。不要和后台服务同时运行。登录前或休眠期间允许积压，请求一小时后过期。
 
-从 0.2 升级到 0.3 时，先确认没有执行中任务，停服，备份整个私有目录。用可信副本更新 bin 下全部 Python 文件，保留 route.json、in、out 与 private，再启动并升级插件。无需再次 init。首次启动会从 in 导入旧版拒绝记录，切勿提前删除。0.2 以前的协议需要另建信箱，先停用、导出并核对待办，不要混用。
+从 0.2 或 0.3 升级到 0.4 时，先确认没有执行中任务，停服，备份整个私有目录。用可信副本更新 bin 下全部 Python 文件，保留 route.json、in、out 与 private，再启动并升级插件。无需再次 init。首次启动会从 in 导入旧版拒绝记录，切勿提前删除。0.2 以前的协议需要另建信箱，先停用、导出并核对待办，不要混用。
 
 ## Cell
 
@@ -29,7 +29,7 @@ mkdir "$root" && mkdir "$root/bin" &&
 1. 备份 Compose 配置与 DSH profile。将 [compose.mail.yaml](compose.mail.yaml) 的两个绑定加入目标服务。该模板假定服务名为 dsh，按实际情况调整。避免挂载整个信箱目录，尤其是 bin、private、route.json 与 evidence。
 2. 确认该 Cell 空闲再重建 dsh 服务。重建会中断连接和内存任务。确认容器用户可向 `/run/agent-mail/out` 写文件、可读 `/run/agent-mail/in` 且无法写入后者。不要放宽父目录权限。
 3. 在「插件 → 发现」刷新已有索引并安装「任务委托」。如需首次添加索引，在「管理索引源」添加 `git+https://github.com/masszhou/dsh-plugin-index.git`。安装后检查新会话能看到 handoff_probe、handoff_submit 和 handoff_status。
-4. 回退时在空闲窗口停用插件、停止 Mac 服务、移除两个绑定并重建该服务。仅停 Mac 服务时，插件仍能排队。
+4. 回退时在空闲窗口停用插件、停止 Mac 服务、移除两个绑定并重建该服务。仅停 Mac 服务时，插件仍能排队。只卸载插件会停止它在 DSH 里的等待和唤醒，不撤回已投递任务。需要撤销时请在 Host 操作并确认结果。
 
 每个信箱只接一个 Cell。能读写同一挂载的进程共享身份，回执也在 Cell 内共享。通过握手能确认此刻双向可达，不能鉴别对方身份。目标别名会发给对端，请使用通用名称。不要把同一个信箱挂给不互信的 Cell。无需开放端口。
 
@@ -50,6 +50,22 @@ Mac 私有目录的 `route.json` 控制目标、CLI 路径和调用上限。默�
 临时 Codex 通过本机 CLI 的登录状态调用模型，任务与上下文会发给模型并可能计费。关闭命令工具、应用、搜索、插件、记忆与用户配置，屏蔽全局指令和技能。工作目录独立。隔离依赖指定 CLI 版本和 macOS 的 sandbox-exec。常见秘密格式检测仅用于防误传，不能保证识别所有隐私。服务对所有有发件权限的进程开放，适用于受信的单个低流量 Cell。
 
 可选示例 [forum.py](host/forum.py) 仅在 Host 注册目标后可用。给 `targets` 增加一个别名，例如 `"review":{"handler":"forum-review","repo":"example/forum","decision":false}`。传入非空任务说明，context 按顺序提供三个字符串（事项编号、版本、完整提交）。该处理器仅看私有证据，不使用自由任务文本做出放行决定。[证据格式](FORUM.md)
+
+## 自检与备份
+
+```sh
+python3 -EsB "$HOME/Library/Application Support/AgentMailbox/bin/mail.py" doctor
+```
+
+这条命令只检查本地文件、锁和数据库，不启动服务、不提交任务、不读取正文用于展示。输出没有目录名、目标名、编号或任务内容。
+
+- `state=stopped` 表示未持有工作锁。`locked` 表示锁被占用，仍需在 Cell 里用 handoff_probe 验证服务响应。`binary_executable` 仅检查执行权限。
+- `pending_files` 是尚未登记的发件文件数，可能包含格式错误的文件。`missing_receipts` 是缺少的快照数，服务可重建。`attention` 包括未知、需决策、失败和停服时未完成的派发。检查瞬间发生的投递会影响计数。
+- `history=new` 表示还未建库，`legacy` 表示没有独立检查记录，首次启动会尝试迁移。`checked` 表示数据库与本地检查记录相符。
+
+**备份前先暂停投递并停服，完整保存信箱。** 同步保留 private、in 和 out。0.4 在启动执行器之前，把库标识和最近一次派发编号另存到 private/store.json。数据库丢失、换错或回退到最近派发之前时，服务会报 HISTORY 错误并停止。不要删除检查记录、重新初始化或把旧发件箱挂到新库。先核对最后一次派发和备份，保留现场。恢复时使用同一时点的完整副本，停服运行 doctor，再核对未决任务。
+
+该机制无法发现整套文件一起回退、全部证据同时丢失、旧版本已发生的重复执行或恶意改写。不要在同一份活跃信箱上回退到会忽略检查记录的旧程序。
 
 ## 故障处理
 

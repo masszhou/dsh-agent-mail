@@ -1,4 +1,5 @@
 """Optional Host-only example. The transport knows nothing about release checks."""
+import json
 from datetime import datetime
 import re
 from check import decode, read_file, Uncertain

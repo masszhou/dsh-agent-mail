@@ -144,3 +144,25 @@ test('normalize CRLF for cross-platform input without accepting standalone CR', 
   assert.deepEqual(raw.context, ['a\nb'])
   await assert.rejects(box.submit({...task, task:'hello\rworld'}))
 })
+
+test('shared text vectors match delivery on the wire', async t => {
+  const [dir, box] = await setup(t)
+  const vectors = JSON.parse(await readFile(new URL('text-vectors.json', import.meta.url)))
+  const mismatches = []
+  for (const v of vectors) {
+    const input = v.value ?? v.unit.repeat(v.count) + (v.tail || '')
+    for (const field of ['task','context']) {
+      const arg = { target:'example', task:'test', [field]:field === 'task' ? input : [input] }
+      try {
+        const { id } = await box.submit(arg)
+        if (!v.valid) mismatches.push(v.case + ':accepted')
+        const raw = JSON.parse(await readFile(dir + '/out/' + id + '.json'))
+        assert.equal(field === 'task' ? raw.task : raw.context[0], v.wire ?? input.replaceAll('\r\n','\n'))
+      } catch (e) {
+        if (e.message !== 'INVALID_HANDOFF') throw e
+        if (v.valid) mismatches.push(v.case + ':refused')
+      }
+    }
+  }
+  assert.deepEqual(mismatches, [])
+})
