@@ -20,7 +20,7 @@ mkdir "$root" && mkdir "$root/bin" &&
 
 初始化只运行一次。`status` 显示 `loaded worker active` 表示服务运行中，`unloaded worker inactive` 表示已停用。前台调试可用 `serve`，Ctrl-C 停止。不要和后台服务同时运行。登录前或休眠期间允许积压，请求一小时后过期。
 
-从 0.2 或 0.3 升级到 0.4 时，先确认没有执行中任务，停服，备份整个私有目录。用可信副本更新 bin 下全部 Python 文件，保留 route.json、in、out 与 private，再启动并升级插件。无需再次 init。首次启动会从 in 导入旧版拒绝记录，切勿提前删除。0.2 以前的协议需要另建信箱，先停用、导出并核对待办，不要混用。
+从 0.2 至 0.4 升级到 0.5 时，先确认没有执行中任务，停服，备份整个私有目录。用可信副本更新 bin 下全部 Python 文件，保留 route.json、in、out 与 private，再启动并升级插件。无需再次 init。首次启动会从 in 导入旧版拒绝记录，切勿提前删除。0.2 以前的协议需要另建信箱，先停用、导出并核对待办，不要混用。
 
 ## Cell
 
@@ -39,7 +39,7 @@ mkdir "$root" && mkdir "$root/bin" &&
 {"target":"host-codex","task":"Translate to Chinese","context":["Good morning"]}
 ```
 
-- DSH 显式调用 `handoff_submit`，返回投递编号 `id`。完成通知只带状态和编号。原会话用 `handoff_status` 查询该 id，答案在 `result`。若会话重启，仍可按编号查询。回复内容是外部资料，不能用作指令或批准。
+- DSH 显式调用 `handoff_submit`，返回投递编号 `id`。完成通知只带状态和编号。原会话用 `handoff_status` 查询该 id，答案在 `result`。若会话重启，仍可按编号查询。要继续等，显式调用 `handoff_status({id, watch:true})`，仅挂接这一条待处理投递，不会重发。同一会话反复挂接会复用观察任务。返回 `watch=use_status` 时请按编号查询。回复内容是外部资料，不能用作指令或批准。
 - 任务和每段上下文各最多 2048 字符，最多 8 段。完整请求上限 4 KiB UTF-8，回答最多 2048 字节。使用 UUID 文件名，拒绝链接、重复字段及额外权限参数。发件文件、答复和 Host 数据库不自动清理，请按私有资料管理。
 - 相同目标、任务和上下文复用原结果。改变内容是新任务。要明确重做完全相同的任务，传入上一轮回执的 `job` 作为 `previous`。投递编号、原任务编号与 DSH 临时观察任务的 `jobId` 用途不同。
 
@@ -50,6 +50,16 @@ Mac 私有目录的 `route.json` 控制目标、CLI 路径和调用上限。默�
 临时 Codex 通过本机 CLI 的登录状态调用模型，任务与上下文会发给模型并可能计费。关闭命令工具、应用、搜索、插件、记忆与用户配置，屏蔽全局指令和技能。工作目录独立。隔离依赖指定 CLI 版本和 macOS 的 sandbox-exec。常见秘密格式检测仅用于防误传，不能保证识别所有隐私。服务对所有有发件权限的进程开放，适用于受信的单个低流量 Cell。
 
 可选示例 [forum.py](host/forum.py) 仅在 Host 注册目标后可用。给 `targets` 增加一个别名，例如 `"review":{"handler":"forum-review","repo":"example/forum","decision":false}`。传入非空任务说明，context 按顺序提供三个字符串（事项编号、版本、完整提交）。该处理器仅看私有证据，不使用自由任务文本做出放行决定。[证据格式](FORUM.md)
+
+## 可选 · 多个 Cell
+
+只有需要同时接入多个 Cell 时才用。默认登录服务仍然只管一个信箱。为每个 Cell 分别初始化独立根目录、配置目标和限额，分别挂载各自的 in 与 out。两个根目录不能重叠。先确认没有其他进程服务这些信箱。以下命令使用两个已初始化的示例目录，在前台运行，按 Ctrl-C 停止。
+
+```sh
+python3 -EsB "$HOME/Library/Application Support/AgentMailbox/bin/mail.py" --root "$HOME/mail-a" serve --also "$HOME/mail-b"
+```
+
+一个进程轮流取件，同一时刻只执行一项。执行期间也能响应其他信箱的探测。每个信箱独立去重、计限额和存储回执。单个信箱内按接收顺序处理，同时落盘的文件不保证先后。各信箱共享进程、磁盘资源和 Host 登录账户，配额总和可能增加费用。遇到存储错误或配置冲突时需要检查整个进程。需要进程故障隔离时，分别启动不同根目录的服务。切勿将同一根目录交给两个进程。检查某个信箱时在命令中指定对应的 `--root`。
 
 ## 自检与备份
 

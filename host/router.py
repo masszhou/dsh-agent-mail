@@ -135,6 +135,7 @@ class Router:
         self.root, self.route = root, route
         self.clock, self.runner, self.notify = clock, runner, notify
         self.stopping = False
+        self.busy_poll = None
         self.discovery = Discovery(root, route, clock=clock, write=write, uuid=UUID, timestamp=STAMP)
         self.outbox = Outbox(root/"out", UUID + r"\.json")
         self.inbox_stamp = None
@@ -300,7 +301,10 @@ class Router:
         # The model stream calls this at least every 250 ms, so discovery also works
         # during a long turn. Discovery failure must not invalidate an active turn.
         try:
-            self.discovery.poll(busy=True)
+            if self.busy_poll is None:
+                self.discovery.poll(busy=True)
+            else:
+                self.busy_poll()
         except OSError:
             pass
         return False

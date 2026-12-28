@@ -1,5 +1,9 @@
 # 验证
 
+## 一条命令回归
+
+在可信源码副本运行 `python3 -B test/verify.py`。加 `--image localhost/example-dsh:latest` 会再运行五组一次性、无网络的容器测试，需要本地 DSH 镜像含 Python 3.11+。两种模式都不会调用真实模型。真实模型验收和长测单独运行。
+
 ## 无网络、无模型
 
 在可信源码副本运行。使用 Node 22.13+ 与 Python 3.11+。测试生成临时信箱。
@@ -37,8 +41,12 @@ python3 -B test/recovery.py
 python3 -B test/recovery.py --rounds 12 --limit 4
 python3 -B test/cross_language.py localhost/example-dsh:latest
 python3 -B test/offline.py localhost/example-dsh:latest
+python3 -B test/resume.py localhost/example-dsh:latest
+python3 -B test/two_cells.py localhost/example-dsh:latest
 ```
 
 - recovery 在 8 个边界主动中止一次性子进程。独立文件记录模拟处理器实际调用次数。重开数据库后加入重复件、移除测试快照，检查无重复执行和配额。带 `--rounds 312 --interval 75 --limit 35` 可连续观察多个小时窗口。
 - cross_language 需要具有 Python 3.11+ 的本地镜像。Linux 容器中的独立 Python 发送端和 Node 发送端在同一测试信箱里互读结果，验证跨语言去重、明确重做和拒绝错误前序编号。Host 使用本地回答替身。两种语言还共用 [文字样例](test/text-vectors.json)。
 - offline 使用真实 DSH 工具、任务与唤醒机制，模型由脚本替代。默认离线 5 秒。另加 `--expire` 会真实等待一小时，检查发件方能区分未确认与 Host 确认过期。无需模型、账号或网络连接。
+- resume 使用前后两个独立的 DSH 容器。第一个投递并卸载，第二个按编号继续等待两次，只产生一次唤醒和一次 Host 执行。
+- two_cells 使用两个同时在线的隔离 DSH 容器。验证交叉查询找不到对方的任务、另一方在执行时仍能探测，以及两个队列轮流派发。

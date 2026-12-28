@@ -17,6 +17,7 @@ from pathlib import Path
 from check import decode, read_file
 from policy import validate, sensitive
 from diagnostics import doctor
+from service import scheduling
 from router import UUID, Router, connect, init, now, parse, write
 
 LABEL = "local.dsh.agent-mail"
@@ -36,21 +37,13 @@ def check_cli(route):
         raise RuntimeError("Verify tool isolation before changing the tested CLI version")
 
 
-def serve(root):
-    route = route_for(root)
-    check_cli(route)
-    router = Router(root, route)
-    def stop(*_):
-        router.stopping = True
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
-    try:
-        while not router.stopping:
-            router.scan(force=False)
-            if not router.work():
+def serve(root, additional):
+    with scheduling([root, *additional], route_for, check_cli) as scheduler:
+        signal.signal(signal.SIGTERM, scheduler.stop)
+        signal.signal(signal.SIGINT, scheduler.stop)
+        while not scheduler.stopping:
+            if not scheduler.tick():
                 time.sleep(1)
-    finally:
-        router.close()
 
 
 def launch(root, command):
@@ -142,7 +135,9 @@ def main():
     parser.add_argument("--root", type=Path, default=DEFAULT)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init")
-    for cmd in ("serve", "start", "stop", "export", "doctor"):
+    sub.add_parser("serve").add_argument("--also", type=Path, action="append", default=[],
+                                        help="Additional independent Host mailbox root, foreground only")
+    for cmd in ("start", "stop", "export", "doctor"):
         sub.add_parser(cmd)
     sub.add_parser("status").add_argument("id", nargs="?")
     for cmd in ("cancel", "reconcile-stopped"):
@@ -152,6 +147,8 @@ def main():
     cmd = args.command
     if cmd == "doctor":
         sys.exit(doctor(root, route_for))
+    if cmd == "serve":
+        return serve(root, args.also)
     init(root)
     if cmd == "init":
         if any((root/name).exists() for name in ("route.json","private/mail-v2.sqlite","private/store.json")):
@@ -162,8 +159,6 @@ def main():
         write(root/"route.json", dict(binary=binary, targets={"host-codex": {"handler": "text-only"}},
                                       hourly_limit=12))
         return
-    if cmd == "serve":
-        return serve(root)
     if cmd in ("start", "stop"):
         return launch(root, cmd)
     uid = getattr(args, "id", None)
