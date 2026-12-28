@@ -1,0 +1,13 @@
+node_modules/
+__pycache__/
+*.sqlite*
+*.log
+*.plist
+*.tgz
+.env*
+.DS_Store
+route.json
+evidence/
+private/
+in/
+out/

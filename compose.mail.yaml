@@ -1,0 +1,16 @@
+# Merge only during an approved, idle Cell recreation. Never mount the parent.
+services:
+  dsh:
+    volumes:
+      - type: bind
+        source: "${HOME}/Library/Application Support/AgentMailbox/out"
+        target: /run/agent-mail/out
+        read_only: false
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${HOME}/Library/Application Support/AgentMailbox/in"
+        target: /run/agent-mail/in
+        read_only: true
+        bind:
+          create_host_path: false

@@ -1,0 +1,3 @@
+- insert:
+    - id: agent-mail
+      name: dsh-agent-mail
