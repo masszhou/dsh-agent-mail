@@ -42,6 +42,7 @@ DISABLED = ("apps shell_tool plugins memories multi_agent hooks shell_snapshot "
 
 
 def arguments(binary, schema):
+    import codex_settings
     # CLI can discover global instruction files even with --ignore-user-config.
     # Mask those inputs independently of the model's read-only sandbox.
     home = Path.home()
@@ -56,7 +57,7 @@ def arguments(binary, schema):
             "--skip-git-repo-check", "--output-schema", str(schema),
             "-c", 'approval_policy="never"', "-c", 'web_search="disabled"',
             "-c", "project_doc_max_bytes=0", "-c", "mcp_servers={}",
-            "-c", 'model_reasoning_effort="low"',
+            *codex_settings.arguments(),
             *[s for feature in DISABLED for s in ("--disable", feature)], "-"]
 
 
@@ -100,6 +101,8 @@ def stream(proc, started, stop, timeout):
                     running = True
                     started()
                 elif kind == "turn.completed" and running and answer is not None:
+                    import codex_settings
+                    codex_settings.usage(event.get('usage'))
                     complete = True
                 elif kind == "item.completed" and running:
                     item = event["item"]

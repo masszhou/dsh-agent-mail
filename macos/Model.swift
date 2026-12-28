@@ -15,7 +15,7 @@ struct Job: Decodable, Identifiable {
         case "unknown": return "需核实"
         case "accepted": return code == "AWAITING_APPROVAL" ? "待授权" : "已接收"
         case "needs_decision": return code == "HOST_AUTH_REQUIRED" ? "待登录" : "待决策"
-        case "dispatching","running": return "执行中"
+        case "dispatching","running": return code.hasPrefix("WAITING_") ? "待授权" : "执行中"
         case "blocked": return "已阻塞"
         case "cancelled": return "已取消"
         case "rejected": return "已拒绝"
@@ -37,6 +37,8 @@ struct Entry: Decodable {
          "CODEX_REVIEW":"Codex 正在申请权限","TOKEN_REVIEW":"等待单次令牌","TOOL_REVIEW":"等待工具授权",
          "CODEX_ONCE":"已批准一次命令","TOKEN_ONCE":"已提交单次令牌","TOOL_ONCE":"已批准一次工具调用",
          "AUTO_REVIEW_APPROVED":"Codex 自动审阅通过","AUTO_REVIEW_DENIED":"Codex 自动审阅拒绝",
+         "WAITING_TOKEN":"等待凭据许可","WAITING_TOOL":"等待工具许可","WAITING_CODEX":"等待命令许可",
+         "HOST_CONTINUING":"授权审阅结束","ACCEPTED":"Host 已接收",
          "AWAITING_APPROVAL":"等待任务授权","DISPATCHING":"启动独立会话","OPERATOR_STARTED":"Host Codex 已启动",
          "HOST_HTTPS_VERIFIED":"Host 已独立验证 HTTPS","HOST_WORKSPACE_REMOVED":"临时工作目录已删除",
          "HOST_STAGE_REMOVED":"预览入口已关闭","HOST_CLI_VERIFIED":"最终检查退出码为 0",
@@ -49,6 +51,7 @@ struct Detail: Decodable {
     let steps: [Step]
     let events: [Entry]
     let deployment, context: [String]
+    let codex: Usage?
 }
 struct Request: Decodable, Identifiable {
     let id, nonce, job, target, grant, kind, title, body, expires, alias: String
@@ -74,6 +77,7 @@ struct Grant: Decodable, Identifiable {
 struct Snapshot: Decodable {
     let online, integrated: Bool
     let cleanup:Int?
+    let codex: PreferencesData?
     let version: String
     let jobs: [Job]
     let grants: [Grant]
@@ -81,7 +85,7 @@ struct Snapshot: Decodable {
     var waiting: Int { pending.count + jobs.filter(\.paused).count }
     var active: [Job] { jobs.filter(\.live) }
     var executing: Int { jobs.filter {["running","dispatching"].contains($0.state)}.count }
-    static let empty = Snapshot(online:false,integrated:false,cleanup:nil,version:"—",jobs:[],grants:[],pending:[])
+    static let empty = Snapshot(online:false,integrated:false,cleanup:nil,codex:nil,version:"—",jobs:[],grants:[],pending:[])
 }
 extension Color {
     static var sea: Color { Color(red:0.045,green:0.59,blue:0.50) }

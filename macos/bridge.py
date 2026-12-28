@@ -16,6 +16,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parent.parent/"host"))
 from check import decode, read_file
 from diagnostics import lock_state
 from history import open_database
+import codex_settings
 import delegation, grants, mail, plans, workflow
 from router import UUID
 
@@ -105,7 +106,10 @@ def snapshot(root):
         import consent
         waiting=consent.pending(root)
     version=root/"bin/.version"
-    return dict(online=lock_state(root)=="held",jobs=jobs,grants=items,pending=waiting,
+    settings=codex_settings.load(root)
+    settings["local"]=codex_settings.local()
+    settings["defaults"]=dict(codex_settings.DEFAULT,hourly=route['hourly_limit'])
+    return dict(codex=settings,online=lock_state(root)=="held",jobs=jobs,grants=items,pending=waiting,
                 cleanup=len(list((root/"private/desktop").glob("delete-*.json"))),
                 version=version.read_text().strip() if version.is_file() else "local",
                 integrated=(root/"bin/consent.py").is_file() or root!=mail.DEFAULT)
@@ -152,7 +156,12 @@ def detail(root, uid):
                                    and e["code"] in ("DISPATCHING","APPROVAL_DENIED")),position)
                 events.insert(position,entry)
             events.sort(key=lambda e:e['stamp'])
-        return dict(id=uid,events=events,steps=steps,context=[plain(s) for s in context],deployment=deployment)
+        facts={}
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='codex_usage'").fetchone():
+            usage=db.execute("SELECT facts FROM codex_usage WHERE job=?",(uid,)).fetchone()
+            if usage:
+                facts=json.loads(usage[0])
+        return dict(codex=facts,id=uid,events=events,steps=steps,context=[plain(s) for s in context],deployment=deployment)
 
 
 def dispatch(root, request):
@@ -161,6 +170,12 @@ def dispatch(root, request):
         return snapshot(root)
     if cmd=="detail":
         return detail(root,request["id"])
+    if cmd=="models":
+        import appserver
+        return dict(models=appserver.models(mail.route_for(root)["binary"]))
+    if cmd=="preferences":
+        require(root!=mail.DEFAULT or (root/"bin/codex_settings.py").is_file())
+        return codex_settings.save(root,mail.route_for(root),request)
     if cmd=="locate":
         import consent, vault
         name=request["name"]

@@ -791,6 +791,16 @@ export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
       && timestamp(updated_at)
       && (result === undefined || (terminal.has(state) && clean(result) && Buffer.byteLength(result) <= 2048)))
     const detail = await planData(base, row, expected.get(id))
+    // Optional Host extension. Treat unknown or corrupt progress as unavailable,
+    // never as a reason to drop a valid completion or relay arbitrary text.
+    const p = row.progress
+    if (p && typeof p.accept === 'boolean' && typeof p.stages === 'boolean'
+      && Number.isInteger(p.interval) && p.interval >= 0 && p.interval <= 60
+      && Number.isInteger(p.steps) && p.steps >= 0 && p.steps <= 10000
+      && Array.isArray(p.milestones) && p.milestones.length <= 32
+      && p.milestones.every(k => valid(k, '^[A-Z][A-Z0-9_]{0,63}$'))) {
+      detail.progress = { accept:p.accept, stages:p.stages, interval:p.interval, steps:p.steps, milestones:p.milestones }
+    }
     if (detail.code === 'RETURN_UNVERIFIED' || detail.code === 'REPORT_UNVERIFIED') return detail
     const prior = latest.get(id)
     const earlier = prior?.evidence ?? prior?.cell_request ?? prior?.partial_evidence
@@ -806,7 +816,7 @@ export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
         ...(mode === undefined ? {} : { mode }),
         ...(check_exit === undefined ? {} : { check_exit }),
         ...(guidance.has(code) ? { reason: guidance.get(code) } : {}),
-        ...(managedMode(mode) ? detail : result === undefined ? {} : { result, trust: 'untrusted_data' }) })
+        ...(managedMode(mode) || result === undefined ? detail : { result, trust: 'untrusted_data' }) })
     }
     return presentStatus(base, { ...latest.get(id) }, expected.get(id))
   }

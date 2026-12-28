@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import time
 
+import codex_settings
 import autonomous_cli
 import grants
 import operator_cli
@@ -110,8 +111,8 @@ failure. Query the provider to verify removal and confirm the same public path n
 """
 
 
-def arguments(binary, work, schema, tools, staging, remote=False, managed=False):
-    args = operator_cli._arguments(binary,work,schema)
+def arguments(binary, work, schema, tools, staging, remote=False, managed=False, *, interactive=True):
+    args = operator_cli._arguments(binary,work,schema,interactive=interactive)
     # Use the installed CLI's normal shell and native permission profile. Do
     # not inherit authorization from a desktop thread or import its secrets.
     path = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -130,7 +131,6 @@ def arguments(binary, work, schema, tools, staging, remote=False, managed=False)
         index, = [i for i,arg in enumerate(args) if arg.startswith(key+"=")]
         args[index] = key+"={"+",".join(json.dumps(k)+"="+json.dumps(v) for k,v in values.items())+"}"
     args[args.index("permissions.mail.network.enabled=false")] = "permissions.mail.network.enabled=true"
-    args[args.index('model_reasoning_effort="low"')] = 'model_reasoning_effort="medium"'
     instructions = preview.RULES if managed else REMOTE if remote else STAGING if staging else ""
     args[-1:-1] = ["-c","developer_instructions="+json.dumps(RULES+instructions)]
     return args
@@ -274,8 +274,10 @@ class DeliveryCheck:
         preview._reply(self.work,"checked-output.json",result)
 
 
-def run(binary,work,request,started,stop,progress,*,audit,record,deployment=None,tools=(),timeout=1800,
+def run(binary,work,request,started,stop,progress,*,audit,record,deployment=None,tools=(),timeout=None,
         preview_domain=None,driver=None,public_files=None,session=None):
+    if timeout is None:
+        timeout = codex_settings.options()["minutes"] * 60
     operator = dict(request)
     source = operator.pop("source")
     host,cell = autonomous_cli._request(operator)
@@ -302,7 +304,7 @@ def run(binary,work,request,started,stop,progress,*,audit,record,deployment=None
     else:
         host["deployment"] = "Build and test only. Do not deploy."
     def stopping():
-        return time.monotonic() >= deadline or stop()
+        return time.monotonic() >= codex_settings.deadline(deadline) or stop()
 
     def halt():
         if stopping():
@@ -315,7 +317,7 @@ def run(binary,work,request,started,stop,progress,*,audit,record,deployment=None
             publication.poll()
         elif witness:
             witness.poll()
-        return time.monotonic() >= deadline
+        return time.monotonic() >= codex_settings.deadline(deadline)
 
     prompt = json.dumps(dict(nonce=nonce,host=host,untrusted_cell=cell),ensure_ascii=False)
     with tempfile.TemporaryDirectory(dir="/private/tmp") as home, tempfile.TemporaryFile() as instructions:
@@ -324,7 +326,7 @@ def run(binary,work,request,started,stop,progress,*,audit,record,deployment=None
         instructions.write(prompt.encode())
         instructions.seek(0)
         env = dict(HOME=home,CODEX_HOME=str(Path.home()/".codex"),PATH="/opt/homebrew/bin:/usr/bin:/bin")
-        args = arguments(binary,work,schema,tools,witness is not None,bool(preview_domain),bool(publication))
+        args = arguments(binary,work,schema,tools,witness is not None,bool(preview_domain),bool(publication),interactive=session is not None)
         deadline = time.monotonic()+timeout
         if witness:
             witness.heartbeat = stop

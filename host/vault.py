@@ -366,7 +366,8 @@ def request():
             json.dump(data, f, ensure_ascii=False)
         tmp.rename(msg)
         raw = bytearray()
-        end = time.monotonic() + 1800
+        # Tool permission and a one-off token may each wait up to one hour.
+        end = time.monotonic() + 2 * 3600 + 600
         while time.monotonic() < end and len(raw) < 1024 * 1024:
             if not select.select([fd], [], [], 1.0)[0]:
                 continue

@@ -87,6 +87,18 @@ class SeparateCells(unittest.TestCase):
             self.assertTrue(scheduler.tick())
             self.assertEqual(json.loads(denial.read_text())["code"], "TARGET_DENIED")
 
+    def test_busy_worker_acknowledges_next_task_without_running_it(self):
+        scheduler = self.serve()
+        second = self.submit(1,uid(),"queue while active")
+        scheduler.busy_poll()
+        receipt = json.loads(second.read_text())
+        self.assertEqual(receipt["state"],"accepted")
+        self.assertEqual(receipt["progress"]["milestones"],["ACCEPTED"])
+        self.assertFalse(self.calls)
+        self.assertTrue(scheduler.tick())
+        self.assertEqual(self.calls,["blue"])
+        self.assertFalse(scheduler.tick())
+
     def test_busy_handshake_isolated_and_stop_reaches_all(self):
         scheduler = self.serve()
         token = uid()

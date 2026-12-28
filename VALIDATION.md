@@ -1,4 +1,8 @@
-# 0.10.0 验证
+# 0.11.0 验证
+
+## 设置与中途通知
+
+在测试信箱分别验证继承、全局值和项目覆盖，保持项目授权不变。比对实际 App Server 握手和用量事件，不能以表单内容或 DSH 自己使用的模型作为 Host 生效证据。让 DSH 自选任务。检查原会话真实收到接收、审批、运行、周期和阶段消息，其他会话未收到。确认收到最终通知之前没有轮询或重发，之后独立校验报告与回收。
 
 ## 菜单栏与交互审批
 
@@ -126,7 +130,7 @@ python3 -B test/two_cells.py localhost/example-dsh:latest
 python3 -EsB test/flow.py localhost/example-dsh:latest
 python3 -EsB test/flow.py localhost/example-dsh:latest --live
 npm pack --ignore-scripts
-python3 -EsB test/flow.py localhost/example-dsh:latest --live --package dsh-agent-mail-0.10.0.tgz
+python3 -EsB test/flow.py localhost/example-dsh:latest --live --package dsh-agent-mail-0.11.0.tgz
 ```
 
 第一条使用脚本决策和替代执行器，仍实际运行 DSH 原生工具、任务通知和临时文件发布。加 `--live` 后会通过本机登录的 Codex CLI 调用模型，可能计费。断网 Cell 使用 DSH 原生模型接口和本地适配器选择工具，另一独立的 CLI 进程在 Mac 运行检查。演练不接入生产模型路由。包测试先对照源码逐项核对归档内容，检查 Linux 和 Mac 两侧证据以及切换后的原始字节。测试结束清理临时目录。

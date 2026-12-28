@@ -43,7 +43,8 @@ def _require(condition):
         raise Uncertain()
 
 
-def _arguments(binary, work, schema):
+def _arguments(binary, work, schema, *, interactive=False):
+    import codex_settings
     # Do not combine a named permission profile with --sandbox: legacy sandbox
     # settings take precedence and can give a command broader filesystem reads.
     # On macOS :minimal includes temp paths. Deny those except for this copy.
@@ -59,14 +60,14 @@ def _arguments(binary, work, schema):
         'shell_environment_policy.inherit="none"', "shell_environment_policy.set=" + shell,
         'web_search="disabled"', 'mcp_servers={}', "project_root_markers=[]",
         "project_doc_max_bytes=0", "project_doc_fallback_filenames=[]",
-        "skills.include_instructions=false", 'model_reasoning_effort="low"',
+        "skills.include_instructions=false",
     ]
     disabled = [name for name in DISABLED if name != "shell_tool"] + ["skill_search", "plugin_discovery_prefetch"]
     return [binary, "exec", "--ephemeral", "--json", "--strict-config", "--ignore-user-config",
             "--ignore-rules", "--skip-git-repo-check", "--output-schema", str(schema),
             "--enable", "skip_host_skill_discovery", "--enable", "omit_skill_descriptions",
             *[s for feature in disabled for s in ("--disable", feature)],
-            *[s for option in options for s in ("-c", option)], "-"]
+            *codex_settings.arguments(interactive), *[s for option in options for s in ("-c", option)], "-"]
 
 
 def _events(proc, stop, deadline):
@@ -86,7 +87,11 @@ def _events(proc, stop, deadline):
             buf += block
             while b"\n" in buf:
                 line, buf = buf.split(b"\n", 1)
-                yield decode(line)
+                event = decode(line)
+                if event.get("type") == "turn.completed":
+                    import codex_settings
+                    codex_settings.usage(event.get("usage"))
+                yield event
             _require(len(buf) <= 1024 * 1024)
         _require(not buf.strip())
     while proc.poll() is None:

@@ -56,7 +56,8 @@ class Scheduler:
         for worker in self.workers:
             try:
                 worker.discovery.poll(busy=True)
-            except OSError:
+                worker.intake(queue_only=True)
+            except (OSError,ValueError):
                 # A failed handshake must never invalidate another mailbox's active turn.
                 continue
 

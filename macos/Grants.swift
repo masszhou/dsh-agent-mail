@@ -89,6 +89,7 @@ struct GrantCard:View {
                     }
                 }
             }
+            if let data=model.snapshot.codex { CodexButton(model:model,data:data,grant:g) }
             if g.runtime=="host-cli" && model.snapshot.integrated {
                 Divider()
                 HStack{

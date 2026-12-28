@@ -12,6 +12,7 @@ from datetime import datetime, timezone, timedelta
 
 from check import decode, execute, read_file
 from discovery import Discovery
+import codex_settings
 import workflow
 import delegation
 from history import enroll, open_database
@@ -22,6 +23,12 @@ UUID = r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}"
 STAMP = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"
 KEYS = {"v", "id", "target", "task", "context", "created_at", "expires_at"}
 RESERVED = re.compile(r"run:[0-9a-f]{64}|report:[0-9a-f-]{36}:[0-9a-f]{64}:(?:passed|failed)")
+MILESTONES = {"ACCEPTED", "AWAITING_APPROVAL", "WAITING_CAPACITY", "OPERATOR_STARTED", "RUNNING",
+              "HOST_CHECK_STARTED", "HOST_CHECK_PASSED", "PROMOTING", "CHECK_STARTED",
+              "HOST_CLI_WORKING", "HOST_HTTPS_VERIFIED", "HOST_STAGE_REMOVED", "HOST_CLI_VERIFIED",
+              "HOST_PREVIEW_LIVE", "HOST_PREVIEW_DELETED", "LAB_WORKING", "LAB_VERIFYING",
+              "STAGE_PROVISIONING", "STAGE_READY", "STAGE_VERIFYING", "STAGE_REMOVED",
+              "WAITING_CODEX", "WAITING_TOOL", "WAITING_TOKEN", "HOST_CONTINUING", "MAC_WORKING"}
 REJECTIONS = {"ID_CONFLICT", "SENSITIVE_INPUT", "BAD_PREVIOUS"}
 RETRYABLE = {"blocked", "expired", "failed", "cancelled", "completed", "rejected"}
 
@@ -96,6 +103,9 @@ def connect(root):
         id TEXT PRIMARY KEY, digest TEXT, job TEXT);
       CREATE TABLE IF NOT EXISTS events(
         job TEXT, seq INTEGER, state TEXT, code TEXT, stamp TEXT, PRIMARY KEY(job,seq));
+      CREATE TABLE IF NOT EXISTS codex_usage(job TEXT PRIMARY KEY, facts TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS job_progress(
+        job TEXT PRIMARY KEY, settings TEXT NOT NULL, stages TEXT DEFAULT '[]', steps INTEGER DEFAULT 0);
       CREATE TABLE IF NOT EXISTS cancel(job TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS rejected(id TEXT PRIMARY KEY, code TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS execution(job TEXT PRIMARY KEY, mode TEXT NOT NULL, check_exit INTEGER);
@@ -143,6 +153,7 @@ class Router:
         self.stopping = False
         self.busy_poll = None
         self.discovery = Discovery(root, route, clock=clock, write=write, uuid=UUID, timestamp=STAMP, db=self.db)
+        self.intake_busy = self.deferred = False
         self.outbox = Outbox(root/"out", UUID + r"\.json")
         self.inbox_stamp = None
         self.next_audit = 0
@@ -196,6 +207,15 @@ class Router:
                         (state, code, actor, self.clock(), result, uid))
         self.db.execute("INSERT INTO events SELECT id,seq,state,code,updated FROM jobs WHERE id=?", (uid,))
 
+        if code in ("HOST_CLI_WORKING","HOST_CLI_VERIFIED","MAC_WORKING","MAC_VERIFIED"):
+            self.db.execute("UPDATE job_progress SET steps=steps+1 WHERE job=?", (uid,))
+        if code in MILESTONES:
+            current = self.db.execute("SELECT stages FROM job_progress WHERE job=?", (uid,)).fetchone()
+            if current:
+                stages = json.loads(current[0])
+                if code not in stages:
+                    self.db.execute("UPDATE job_progress SET stages=? WHERE job=?", (canonical(stages+[code]),uid))
+
     def change(self, uid, state, code, actor="host", result=None, *, mode=None, check_exit=None):
         with self.db:
             if mode is not None:
@@ -241,6 +261,11 @@ class Router:
         for row in rows:
             receipt = dict(v=2, id=row["delivery"], job=row["id"], seq=row["seq"], state=row["state"],
                            code=row["code"], next=row["actor"], updated_at=row["updated"])
+            tracked = self.db.execute("SELECT * FROM job_progress WHERE job=?", (row["id"],)).fetchone()
+            if tracked and (row["state"] in ("running","dispatching","accepted") or delegation.reserved(json.loads(row["request"])["task"])):
+                prefs = json.loads(tracked["settings"])
+                receipt["progress"] = dict(milestones=json.loads(tracked["stages"]),steps=tracked["steps"],
+                                           **{k:prefs[k] for k in ("accept","stages","interval")})
             if row["result"] is not None:
                 receipt["result"] = row["result"]
             for key in ("mode","check_exit"):
@@ -261,7 +286,7 @@ class Router:
                     except (OSError, subprocess.SubprocessError):
                         print("ALERT_UNAVAILABLE", flush=True)
 
-    def accept(self, data):
+    def accept(self, data, *, queue_only=False):
         uid = data["id"]
         rejected = self.db.execute("SELECT code FROM rejected WHERE id=?", (uid,)).fetchone()
         if rejected:
@@ -285,6 +310,10 @@ class Router:
         previous = data.get("previous")
         expired = data["expires_at"] <= self.clock()
         link = last and (not previous or previous == last["previous"])
+        if queue_only and link and not previous and delegation.reserved(data["task"]):
+            # Comparing a previous Git snapshot needs the worker. Never recurse
+            # from a heartbeat, or acknowledge a duplicate before comparing.
+            return "DEFERRED"
         if link and not previous and not delegation.same_snapshot(self, data, last):
             link = False
         # A shutdown interrupted the lookup. Recheck the envelope on restart
@@ -304,6 +333,8 @@ class Router:
                     self.transition(uid, "expired", "EXPIRED", "dsh")
                     parent = delegation.end_response(self, data, "expired")
                 else:
+                    prefs = codex_settings.resolve(codex_settings.load(self.root),data["target"])
+                    self.db.execute("INSERT INTO job_progress(job,settings) VALUES(?,?)",(uid,canonical(prefs)))
                     self.transition(uid, "accepted", "ACCEPTED", "host")
             self.db.execute("INSERT INTO deliveries VALUES(?,?,?)", (uid, digest, job))
         if parent:
@@ -314,14 +345,40 @@ class Router:
     def scan(self, *, force=True):
         """A service poll uses directory hints. Explicit scans also inspect in-place edits."""
         self.discovery.poll()
-        for file, key in self.outbox.changed(force=force):
+        self.intake(force=force or self.deferred)
+        self.deferred = False
+        self.repair_inbox()
+
+    def intake(self, *, force=False, queue_only=False):
+        if self.intake_busy or self.stopping or (queue_only and self.db.in_transaction):
+            return
+        self.intake_busy = True
+        try:
+            self._receive(force,queue_only)
+        finally:
+            self.intake_busy = False
+
+    def _receive(self,force,queue_only):
+        deferred = False
+        for index,(file,key) in enumerate(self.outbox.changed(force=force)):
+            if queue_only and index >= 16:
+                # Bound work during another command or approval wait.
+                self.deferred = True
+                break
             try:
                 raw = read_file(file)
                 data = parse(raw, file.stem, self.clock())
             except (OSError, ValueError, RecursionError, OverflowError):
                 continue
-            self.accept(data)
-            self.outbox.remember(file, key)
+            if self.accept(data,queue_only=queue_only) == "DEFERRED":
+                deferred = True
+            else:
+                self.outbox.remember(file, key)
+        if deferred:
+            self.outbox.survey = 0 if not queue_only else time.monotonic() + 1
+            self.deferred = True
+
+    def repair_inbox(self):
         current = stamp((self.root/"in").stat())
         if time.monotonic() >= self.next_audit:
             self.publish()
@@ -352,6 +409,10 @@ class Router:
             pass
         return self.stopping or self.cancelled(uid)
 
+    def preferences(self, uid, target):
+        row = self.db.execute("SELECT settings FROM job_progress WHERE job=?", (uid,)).fetchone()
+        return json.loads(row[0]) if row else codex_settings.resolve(codex_settings.load(self.root),target)
+
     def work(self):
         delegation.pause_check(self)
         workflow.resume(self)
@@ -362,6 +423,15 @@ class Router:
         if not row or self.stopping:
             return False
         uid, request = row["id"], json.loads(row["request"])
+        prefs = self.preferences(uid,request["target"])
+        with codex_settings.bind(self,uid,prefs):
+            return self.dispatch(row,uid,request,prefs)
+
+    def dispatch(self,row,uid,request,prefs):
+        # The Cell envelope is a hard upper bound on admission, never extend it.
+        if prefs["queue"] < 60:
+            until = datetime.fromisoformat(request["created_at"]) + timedelta(minutes=prefs["queue"])
+            request["expires_at"] = min(request["expires_at"],until.strftime("%Y-%m-%dT%H:%M:%SZ"))
         if self.cancelled(uid):
             self.change(uid, "cancelled", "CANCELLED", "none")
             return True
@@ -374,11 +444,12 @@ class Router:
         count = self.db.execute("""SELECT COUNT(*) FROM events WHERE state='dispatching'
                                 AND code='DISPATCHING' AND stamp>?""",
                                 (cutoff,)).fetchone()[0]
+        limit = codex_settings.load(self.root)["global"].get("hourly",self.route["hourly_limit"])
         if delegation.reserved(request["task"]):
-            return delegation.handle(self, request, count >= self.route["hourly_limit"])
+            return delegation.handle(self, request, count >= limit)
         reserved = RESERVED.fullmatch(request["task"])
         if reserved or row["code"] == "HOST_RESUMED":
-            return workflow.handle(self, request, count >= self.route["hourly_limit"])
+            return workflow.handle(self, request, count >= limit)
         if not config:
             self.change(uid, "rejected", "TARGET_DENIED", "dsh")
             return True
@@ -392,7 +463,7 @@ class Router:
         if blocked:
             self.change(uid, "blocked", blocked, "dsh")
             return True
-        if count >= self.route["hourly_limit"]:
+        if count >= limit:
             self.change(uid, "blocked", "HOST_LIMIT", "dsh")
             return True
         if self.stopping:

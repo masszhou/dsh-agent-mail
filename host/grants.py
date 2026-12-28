@@ -190,6 +190,8 @@ def revoke(root, target, key):
             import consent
             for entry in entries:
                 consent.queue_delete(root,entry)
+        import codex_settings
+        codex_settings.forget(root,target)
         path.unlink()
         plans.sync(path.parent)
         if entries:

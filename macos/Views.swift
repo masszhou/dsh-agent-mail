@@ -246,6 +246,7 @@ struct JobView:View {
                 Spacer()
                 if j.steps>0 {Text("\(j.steps) 步 · \(j.errors) 次非零退出").foregroundStyle(j.errors>0 ? Color.amber:.secondary).font(.callout)}
             }
+            if let usage=detail?.codex { UsageView(usage:usage) }
             if !j.revision.isEmpty { Text("Git   "+String(j.revision.prefix(12))).font(.callout.monospaced()).textSelection(.enabled) }
             if !j.summary.isEmpty {Text(verbatim:j.summary).textSelection(.enabled).lineSpacing(3)}
             Text(verbatim:j.code).font(.caption.monospaced()).foregroundStyle(.secondary)
@@ -303,6 +304,7 @@ struct Preferences:View {
         ScrollView{
         VStack(alignment:.leading,spacing:20){
             Header(name:"设置",hint:"菜单栏与命令行使用同一个 Mac 后台。")
+            if let data=model.snapshot.codex { CodexButton(model:model,data:data,grant:nil).panel() }
             if (model.snapshot.cleanup ?? 0)>0 {
                 HStack{
                     Text("待删除的钥匙串条目 · \(model.snapshot.cleanup ?? 0)")

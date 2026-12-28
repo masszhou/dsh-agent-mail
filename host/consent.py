@@ -15,6 +15,7 @@ import time
 
 from check import decode, read_file, Uncertain
 import grants
+import codex_settings
 import plans
 import vault
 from policy import INVALID, TARGET
@@ -343,7 +344,11 @@ class Session:
                 or self.stop()):
             audit(self.root,self.uid,"UNSAFE_OR_CANCELLED_REQUEST")
             return "deny",None
-        expires = min(self.deadline,time.monotonic()+900)
+        now = time.monotonic()
+        if now >= codex_settings.deadline(self.deadline):
+            audit(self.root,self.uid,kind.upper()+"_TIMEOUT")
+            return "deny",None
+        expires = now + codex_settings.options()["approval"] * 60
         iso=datetime.fromtimestamp(time.time()+expires-time.monotonic(),timezone.utc).isoformat(
             timespec="seconds").replace("+00:00","Z")
         item=packet(self.uid,self.token,self.config['target'],kind,title,body,iso,choices,alias=alias)
@@ -359,22 +364,26 @@ class Session:
                 item["pipe"]=[pipe_info.st_dev,pipe_info.st_ino]
             put(folder/("pending-"+key+".json"),item)
             audit(self.root,self.uid,kind.upper()+"_REVIEW",digest=plans.digest(item))
-            while time.monotonic()<expires and not self.stop():
-                result=consume(self.root,item)
-                if result:
-                    secret=None
-                    if fd is not None and result!="deny":
-                        secret=os.read(fd,8193).decode("utf-8")
-                        require(bool(secret) and len(secret.encode())<=8192)
-                    audit(self.root,self.uid,kind.upper()+"_"+result.upper(),digest=plans.digest(item))
-                    return result,secret
-                time.sleep(.17)
-            audit(self.root,self.uid,kind.upper()+"_TIMEOUT")
-            return "deny",None
+            with codex_settings.waiting(kind):
+                return self._wait(item,expires,fd,kind)
         finally:
             if fd is not None:
                 os.close(fd)
             clear(self.root,key)
+
+    def _wait(self,item,expires,fd,kind):
+        while time.monotonic()<expires and not self.stop():
+            result=consume(self.root,item)
+            if result:
+                secret=None
+                if fd is not None and result!="deny":
+                    secret=os.read(fd,8193).decode("utf-8")
+                    require(bool(secret) and len(secret.encode())<=8192)
+                audit(self.root,self.uid,kind.upper()+"_"+result.upper(),digest=plans.digest(item))
+                return result,secret
+            time.sleep(.17)
+        audit(self.root,self.uid,kind.upper()+"_TIMEOUT")
+        return "deny",None
 
     def review(self,method,params):
         result=self._review(method,params)
@@ -572,6 +581,7 @@ def command(root,request,route):
         if action=="retire":
             require("desktop" in record)
             require(not settings["bindings"])
+            codex_settings.forget(root,target)
             (folder/(target+".json")).unlink()
             plans.sync(folder)
             return {}

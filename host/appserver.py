@@ -11,8 +11,11 @@ import re
 import selectors
 import signal
 import subprocess
+import tempfile
+from pathlib import Path
 import time
 
+import codex_settings
 from check import decode, Uncertain
 
 COMMAND = "item/commandExecution/requestApproval"
@@ -40,7 +43,7 @@ class _PolicyMismatch(Uncertain):
 
 
 def _check(halt, deadline):
-    if time.monotonic() >= deadline or halt():
+    if time.monotonic() >= codex_settings.deadline(deadline) or halt():
         raise _Stopped()
 
 
@@ -244,6 +247,7 @@ class _Session:
                     and (result.get("sandbox") or {}).get("type") == "workspaceWrite"
                     and result.get("cwd") == self.work):
                 raise _PolicyMismatch()
+            codex_settings.handshake(result)
             self.phase = "turn"
             yield {"type": "thread.started"}
             self.send(dict(id=3, method="turn/start", params=dict(
@@ -328,6 +332,9 @@ class _Session:
                      and params["threadId"] == self.thread)
             self.phase = "running"
             yield {"type": "turn.started"}
+        elif method == "thread/tokenUsage/updated":
+            if params.get("threadId")==self.thread and self.turn and params.get("turnId")==self.turn:
+                codex_settings.usage((params.get("tokenUsage") or {}).get("total"), cumulative=True)
         elif method in AUTO:
             _require(self.phase == "running" and params["threadId"] == self.thread
                      and params["turnId"] == self.turn)
@@ -416,3 +423,41 @@ def events(args, env, work, prompt, schema, halt, deadline, review, mode, observ
             reason = "POLICY_MISMATCH" if isinstance(error, _PolicyMismatch) else "STARTUP_FAILED"
             observed("agentMail/runtimeUnavailable", dict(reason=reason))
         raise Uncertain() from None
+
+
+def models(binary):
+    """Query this installation's catalogue without a thread, prompt or turn."""
+    with tempfile.TemporaryDirectory(dir="/private/tmp") as home:
+        env = dict(HOME=home,CODEX_HOME=str(Path.home()/".codex"),PATH="/opt/homebrew/bin:/usr/bin:/bin")
+        args = [binary,"app-server","--listen","stdio://","--disable","apps","--disable","plugins"]
+        with subprocess.Popen(args,cwd=home,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL,start_new_session=True) as proc:
+            try:
+                def send(message):
+                    proc.stdin.write(json.dumps(message).encode()+b"\n")
+                    proc.stdin.flush()
+                send(dict(id=1,method="initialize",params=dict(
+                    clientInfo=dict(name="agent_mail",title="Agent Mail",version="1.0"),
+                    capabilities=dict(experimentalApi=True))))
+                rows=[]
+                cursor=None
+                for line in _lines(proc,lambda:False,time.monotonic()+15,8*1024*1024):
+                    data=decode(line)
+                    _require("error" not in data)
+                    if data.get("id")==1:
+                        send(dict(method="initialized",params={}))
+                    elif data.get("id")==2:
+                        for item in data["result"]["data"]:
+                            if codex_settings.NAME.fullmatch(item["id"]):
+                                rows.append(dict(id=item["id"],
+                                    efforts=[o["reasoningEffort"] for o in item["supportedReasoningEfforts"]],
+                                    tiers=[t["id"] for t in (item.get("serviceTiers") or [])]))
+                        cursor=data["result"].get("nextCursor")
+                        if not cursor:
+                            return rows
+                    else:
+                        continue
+                    send(dict(id=2,method="model/list",params=dict(cursor=cursor)))
+                raise Uncertain()
+            finally:
+                _terminate(proc)

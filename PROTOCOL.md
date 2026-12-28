@@ -1,6 +1,6 @@
 # Agent Mail 文件协议
 
-0.10.0 使用 **v5 发现能力，v2 投递任务和回执**。Cell 根据项目授权选择目标，直接交给 Host 缺少权限或环境的那部分工作。Host 决定源代码、运行环境和权限。消息通过共享目录传递。
+0.11.0 使用 **v5 发现能力，v2 投递任务和回执**。Cell 根据项目授权选择目标，直接交给 Host 缺少权限或环境的那部分工作。Host 决定源代码、运行环境和权限。消息通过共享目录传递。
 
 启用菜单栏审批的目标可处于 `accepted / AWAITING_APPROVAL`。此时已固定 Git 版本，尚未启动 Codex。等待本机决定即可，不重复提交。任务被拒为 `blocked / APPROVAL_DENIED`，审批与固定请求不一致为 `blocked / APPROVAL_INVALID`。执行中的额外请求、许可、工具路径、令牌来源和账号信息只留在 Host；现有 v5 客户端可继续使用原有通知和回执机制。
 
@@ -132,6 +132,14 @@ DSH 工具返回 `jobId` 后结束当前轮，在自动唤醒时用投递 `id` �
 | `needs_decision` | `HOST_AUTH_REQUIRED` 或 `ROADMAP_REQUIRED` 由 Host 本地处理，保留原投递 |
 | `unknown` | 可能已经执行。Host 核实前禁止重发 |
 | `rejected`、`expired`、`failed`、`cancelled` | 核对 `code` 和 `next`，不自动重发 |
+
+## 进度与最终通知
+
+0.11.0 保持 v5 发现与 v2 信封。在途回执可附加 `progress`，包含去重的 `milestones`、已记录的命令数 `steps`、接收与阶段开关 `accept`、`stages` 和分钟间隔 `interval`。只有 Host 决定这些值。旧版 Cell 仍可读状态、收最终回执。
+
+观察任务按原所有者投递阶段通知，使用固定文案与数字，不把命令、审批详情或结果正文插入对话。相邻变化可合并。等待任务许可为 `accepted / AWAITING_APPROVAL`，执行中等待命令、工具或凭据分别为 `running / WAITING_CODEX`、`WAITING_TOOL`、`WAITING_TOKEN`。定时通知描述最近一次观测，不能证明进程存活。快速完成的任务可能只收到最终通知。
+
+进度不结束观察，不触发重投或主动查询。只有完成通知、需要补充或暂停时才调用 `handoff_status` 收件。校验证据后再判断任务是否完成。
 
 ## 去重与恢复
 

@@ -74,6 +74,21 @@ class Client(unittest.TestCase):
     def result(self):
         return autonomous_cli._read(iter(self.events), "nonce", MARKER, lambda: None)
 
+    def test_measured_settings_before_turn_and_token_usage_only_from_this_turn(self):
+        with patch.object(api.codex_settings,"handshake",side_effect=Uncertain()):
+            with self.assertRaises(Uncertain):
+                self.begin(model="other")
+            self.assertNotIn("turn/start",[row["method"] for row in self.sent])
+        with patch.object(api.codex_settings,"usage") as emit:
+            self.begin(model="sample",reasoningEffort="high")
+            totals=dict(inputTokens=11,outputTokens=8,totalTokens=19)
+            message=notice("thread/tokenUsage/updated",tokenUsage=dict(total=totals))
+            self.emit(message)
+            emit.assert_called_once_with(totals,cumulative=True)
+            message["params"]["threadId"]="other"
+            self.emit(message)
+            self.assertEqual(emit.call_count,1)
+
     def test_isolated_one_turn_profile_and_real_command_evidence(self):
         self.begin()
         self.assertEqual([x["method"] for x in self.sent],
