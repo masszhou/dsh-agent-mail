@@ -175,6 +175,8 @@ class Router:
                 self.transition(row["id"], "rejected", row["code"], "dsh")
 
     def close(self):
+        # Drop the bound scheduler callback and its references to all peer caches.
+        self.busy_poll = None
         self.db.close()
         self.lock.close()
 

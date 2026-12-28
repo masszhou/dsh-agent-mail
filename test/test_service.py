@@ -128,3 +128,10 @@ class SeparateCells(unittest.TestCase):
         with self.assertRaises(BlockingIOError):
             self.serve()
         router.Router(first, self.routes[first]).close()
+
+    def test_closed_workers_release_peer_callbacks(self):
+        with service.scheduling(self.roots, self.routes.__getitem__, lambda route: None) as scheduler:
+            peers = scheduler.workers
+            self.assertTrue(all(callable(worker.busy_poll) for worker in peers))
+        # A retained closed Router must not keep the peer group and its caches alive.
+        self.assertTrue(all(worker.busy_poll is None for worker in peers))
