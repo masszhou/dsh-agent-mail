@@ -15,6 +15,8 @@ import time
 from pathlib import Path
 
 from check import decode, read_file
+import plans
+import workflow
 from policy import validate, sensitive
 from diagnostics import doctor, inspect_dirs, lock_state
 from history import open_database
@@ -155,6 +157,19 @@ def status_rows(root, uid=None):
                 item.update(id=row["delivery"], job=row["id"], target=json.loads(row["request"])["target"])
                 if execution:
                     item.update({k: row[k] for k in ("mode", "check_exit") if row[k] is not None})
+                if item.get("mode") in plans.MODES:
+                    task = json.loads(row["request"])["task"].split(":")
+                    if task[0] == "report":
+                        item["parent"] = task[1]
+                    if row["code"] == "CELL_REPORTED":
+                        item["continuation"] = json.loads(row["result"])["continuation"]
+                    if row["state"] == "needs_decision":
+                        current = plans.active(root, route_for(root), now()).get(item["target"])
+                        if current and "hold" in current["manifest"] and plans.digest(current) in task:
+                            item["note"] = current["manifest"]["hold"]["note"]
+                    item["plan"] = task[1 if task[0] == "run" else 2]
+                    if uid and row["state"] == "completed":
+                        item["artifact"] = json.loads(row["result"])["artifact"]
                 if uid:
                     item["events"] = [dict(e) for e in db.execute(
                         "SELECT seq,state,code,stamp FROM events WHERE job=? ORDER BY seq", (row["id"],))]
@@ -201,6 +216,17 @@ def main():
     parser.add_argument("--root", type=Path, default=DEFAULT)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init")
+    sub.add_parser("plans")
+    sub.add_parser("authorize").add_argument("manifest", help="Private approval filename, without .json")
+    advance = sub.add_parser("advance", help="Trusted builder: offer a new revision after a completed plan")
+    advance.add_argument("manifest")
+    advance.add_argument("predecessor")
+    revoke = sub.add_parser("revoke")
+    revoke.add_argument("target")
+    revoke.add_argument("plan")
+    resume = sub.add_parser("resolve")
+    resume.add_argument("id")
+    resume.add_argument("seq", type=int)
     sub.add_parser("serve").add_argument("--also", type=Path, action="append", default=[],
                                         help="Additional independent Host mailbox root, foreground only")
     for cmd in ("start", "stop", "export", "doctor"):
@@ -213,6 +239,35 @@ def main():
     args = parser.parse_args()
     root = args.root.absolute()
     cmd = args.command
+    if cmd in ("plans", "authorize", "advance", "revoke"):
+        inspect_dirs(root)
+        route = route_for(root)
+        if cmd == "plans":
+            db = open_database(root, UUID, readonly=True)
+            try:
+                for entry in plans.records(root, route, now(), include_expired=True).values():
+                    print(json.dumps(dict(plans.public(entry), mode=plans.mode(entry["manifest"]),
+                                          phase=plans.phase(db, entry, now()))))
+            finally:
+                if db is not None:
+                    db.close()
+        elif cmd in ("authorize", "advance"):
+            if not plans.match(plans.TARGET, args.manifest):
+                raise ValueError("Invalid local approval name")
+            path = root / "private/approvals" / (args.manifest + ".json")
+            if cmd == "advance":
+                db = open_database(root, UUID, readonly=True)
+                try:
+                    print(json.dumps(plans.authorize(root, route, path, now(), db=db, predecessor=args.predecessor)))
+                finally:
+                    if db is not None:
+                        db.close()
+            else:
+                print(json.dumps(plans.authorize(root, route, path, now())))
+        else:
+            plans.revoke(root, args.target, args.plan)
+            print("Plan revoked.")
+        return
     if cmd == "doctor":
         sys.exit(doctor(root, route_for))
     if cmd == "serve":
@@ -238,9 +293,17 @@ def main():
     if cmd in ("start", "stop"):
         return launch(root, cmd)
     db = connect(root)
+    if cmd == "resolve":
+        with db:
+            workflow.resolve(db, uid, args.seq)
+        db.close()
+        print("Local resolution recorded. The worker will recheck the same plan.")
+        return
     if cmd == "cancel":
         with db:
-            if not db.execute("SELECT id FROM jobs WHERE id=? AND state IN ('accepted','dispatching','running')",
+            if not db.execute("""SELECT id FROM jobs WHERE id=? AND (state IN ('accepted','dispatching','running')
+                              OR code='CELL_CHECK_REQUIRED'
+                              OR (state='needs_decision' AND code IN ('HOST_AUTH_REQUIRED','ROADMAP_REQUIRED')))""",
                               (uid,)).fetchone():
                 raise ValueError("No cancellable job")
             db.execute("INSERT OR IGNORE INTO cancel VALUES(?)", (uid,))
@@ -251,7 +314,8 @@ def main():
         try:
             if not db.execute("SELECT id FROM jobs WHERE id=? AND state='unknown'", (uid,)).fetchone():
                 raise ValueError("Not unknown")
-            router.change(uid, "cancelled", "RECONCILED", "none")
+            if not workflow.reconcile(router, uid):
+                router.change(uid, "cancelled", "RECONCILED", "none")
         finally:
             router.close()
     if cmd == "export":
@@ -265,6 +329,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, RuntimeError, OSError, sqlite3.Error, subprocess.SubprocessError) as error:
+    except (ValueError, TypeError, RecursionError, RuntimeError, OSError, sqlite3.Error, subprocess.SubprocessError) as error:
         print(str(error) if isinstance(error, (ValueError, RuntimeError)) else type(error).__name__, file=sys.stderr)
         sys.exit(1)

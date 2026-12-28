@@ -2,7 +2,7 @@
 
 ## 一条命令回归
 
-在可信源码副本运行 `python3 -B test/verify.py`。加 `--image localhost/example-dsh:latest` 会再运行七组一次性、无外网的容器测试，需要本地 DSH 镜像含 Python 3.11+、Node 和原生 pi-ai 适配器。两种模式都不会调用真实模型。真实模型验收和长测单独运行。
+在可信源码副本运行 `python3 -B test/verify.py`。加 `--image localhost/example-dsh:latest` 会再运行九组一次性、无外网的容器测试，需要本地 DSH 镜像含 Python 3.11+、Node 和原生 pi-ai 适配器。两种模式都不会调用真实模型。真实模型验收和长测单独运行。
 
 复核安装包时，设置 `MAIL_TEST_PACKAGE` 为独立安装的 `node_modules/dsh-agent-mail` 绝对路径。DSH 工具测试会比对包内容并按包名加载。应从索引锁定的提交安装并使用同一提交的可信测试副本。
 
@@ -65,3 +65,16 @@ python3 -B test/two_cells.py localhost/example-dsh:latest
 - offline 使用真实 DSH 工具、任务与唤醒机制，模型由脚本替代。默认离线 5 秒。另加 `--expire` 会真实等待一小时，检查发件方能区分未确认与 Host 确认过期。无需模型、账号或网络连接。
 - resume 使用前后两个独立的 DSH 容器。第一个投递并卸载，第二个按编号继续等待两次，只产生一次唤醒和一次 Host 执行。
 - two_cells 使用两个同时在线的隔离 DSH 容器。验证交叉查询找不到对方的任务、另一方在执行时仍能探测，以及两个队列轮流派发。
+
+## 自动分工与本地发布
+
+```sh
+python3 -EsB test/flow.py localhost/example-dsh:latest
+python3 -EsB test/flow.py localhost/example-dsh:latest --live
+npm pack --ignore-scripts
+python3 -EsB test/flow.py localhost/example-dsh:latest --live --package dsh-agent-mail-0.7.0.tgz
+```
+
+第一条使用脚本决策和替代执行器，仍实际运行 DSH 原生工具、任务通知和临时文件发布。加 `--live` 后会通过本机登录的 Codex CLI 调用模型，可能计费。断网 Cell 使用 DSH 原生模型接口和本地适配器选择工具，另一独立的 CLI 进程在 Mac 运行检查。演练不接入生产模型路由。包测试先对照源码逐项核对归档内容，检查 Linux 和 Mac 两侧证据以及切换后的原始字节。测试结束清理临时目录。
+
+原始目标只要求跨平台验收并发布到隔离演练目录，不指定工具。必须看到两次自动唤醒、一次真正执行和一次发布。状态与内容不匹配、重复派单、缺少真实补测或未读回正确制品都算失败。身份授权、产品决定与崩溃恢复使用独立故障注入验证，不代表真实账号登录或外部系统部署通过。

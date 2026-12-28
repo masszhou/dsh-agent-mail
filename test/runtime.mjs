@@ -21,14 +21,20 @@ for (const path of ['llm/llm', 'core/session-store', 'session/session-data-persi
   const mod = await load('packages/' + path)
   await ctx.plugin(mod.default ?? mod, {})
 }
-const fiber = await ctx.plugin(mail)
-assert(ctx.tools.get('handoff_submit'))
+let fiber = await ctx.plugin(mail)
+const names = ['handoff_submit','handoff_status','handoff_probe','handoff_retry','handoff_run','handoff_report']
+for (const name of names) assert(ctx.tools.get(name))
 await assert.rejects(writeFile('/run/agent-mail/in/forged', 'x'), e => e.code === 'EROFS' || e.code === 'EACCES')
 
 export { ctx, llm }
+export async function reload() {
+  await unload()
+  fiber = await ctx.plugin(mail)
+  for (const name of names) assert(ctx.tools.get(name))
+}
 export async function unload() {
   await fiber.dispose()
-  for (const tool of ['handoff_submit','handoff_status','handoff_probe','handoff_retry']) {
+  for (const tool of names) {
     assert.equal(ctx.tools.get(tool), undefined)
   }
   console.log('unloaded')

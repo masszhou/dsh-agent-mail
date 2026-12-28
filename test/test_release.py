@@ -257,6 +257,23 @@ class Upgrade(unittest.TestCase):
         self.switch(ok=False)
         self.assertTrue((self.bin / "previous.txt").exists())
 
+    def test_pre_checker_backup_cannot_drop_execution_evidence(self):
+        self.switch()
+        backup = self.root / "private/before-0.7.0"
+        (backup / "isolated.py").unlink()
+        # A legacy doctor can be healthy while its worker drops fields.
+        (backup / "mail.py").write_text('print(\'{"binary_executable":true}\')')
+        worker = router.Router(self.root, self.route, notify=None)
+        try:
+            with worker.db:
+                worker.db.execute("INSERT INTO execution VALUES(?, 'host-verify', NULL)", (uid(),))
+        finally:
+            worker.close()
+        self.switch("--rollback", "--check", ok=False)
+        self.switch("--rollback", ok=False)
+        self.assertTrue((backup / "previous.txt").is_file())
+        self.assertTrue((self.bin / "workflow.py").is_file())
+
     def test_upgrade_and_rollback_preserve_route_history_denials_and_custom_files(self):
         worker = router.Router(self.root, self.route, notify=None)
         worker.reject(uid(), "BAD_PREVIOUS")

@@ -12,6 +12,7 @@ from datetime import datetime, timezone, timedelta
 
 from check import decode, execute, read_file
 from discovery import Discovery
+import workflow
 from history import enroll, open_database
 from scanner import Outbox, stamp
 from policy import HANDLERS, PUBLIC_ACCESS, TARGET, valid_text, sensitive, validate
@@ -19,6 +20,7 @@ from policy import HANDLERS, PUBLIC_ACCESS, TARGET, valid_text, sensitive, valid
 UUID = r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}"
 STAMP = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"
 KEYS = {"v", "id", "target", "task", "context", "created_at", "expires_at"}
+RESERVED = re.compile(r"run:[0-9a-f]{64}|report:[0-9a-f-]{36}:[0-9a-f]{64}:(?:passed|failed)")
 REJECTIONS = {"ID_CONFLICT", "SENSITIVE_INPUT", "BAD_PREVIOUS"}
 RETRYABLE = {"blocked", "expired", "failed", "cancelled", "completed", "rejected"}
 
@@ -101,6 +103,7 @@ def connect(root):
       CREATE INDEX IF NOT EXISTS deliveries_by_job ON deliveries(job);
       CREATE INDEX IF NOT EXISTS events_by_state_stamp ON events(state,stamp);
     """)
+    workflow.setup(db)
     return db
 
 
@@ -137,7 +140,7 @@ class Router:
         self.clock, self.runner, self.notify = clock, runner, notify
         self.stopping = False
         self.busy_poll = None
-        self.discovery = Discovery(root, route, clock=clock, write=write, uuid=UUID, timestamp=STAMP)
+        self.discovery = Discovery(root, route, clock=clock, write=write, uuid=UUID, timestamp=STAMP, db=self.db)
         self.outbox = Outbox(root/"out", UUID + r"\.json")
         self.inbox_stamp = None
         self.next_audit = 0
@@ -146,6 +149,11 @@ class Router:
         self.checkpoint(previous)
         self.import_rejections()
         for row in self.db.execute("SELECT id FROM jobs WHERE state IN ('dispatching','running')").fetchall():
+            try:
+                if workflow.reconcile(self, row["id"]):
+                    continue
+            except ValueError:
+                pass
             self.change(row["id"], "unknown", "INTERRUPTED", "host")
         self.publish()
 
@@ -254,6 +262,9 @@ class Router:
             return "DUPLICATE"
         if sensitive(data):
             return self.reject(uid, "SENSITIVE_INPUT")
+        # Do not let an invalid retry replace the dedup link to the original plan.
+        if "previous" in data and RESERVED.fullmatch(data["task"]):
+            return self.reject(uid, "BAD_PREVIOUS")
         identity = [data["target"], data["task"], data["context"]]
         key = hashlib.sha256(canonical(identity).encode()).hexdigest()
         last = self.db.execute("SELECT * FROM jobs WHERE task_key=? ORDER BY rowid DESC LIMIT 1",
@@ -321,17 +332,27 @@ class Router:
         return False
 
     def work(self):
-        row = self.db.execute("SELECT * FROM jobs WHERE state='accepted' ORDER BY rowid LIMIT 1").fetchone()
+        workflow.resume(self)
+        row = self.db.execute("""SELECT * FROM jobs WHERE state='accepted'
+                               ORDER BY (code='WAITING_CAPACITY'), rowid LIMIT 1""").fetchone()
         if not row or self.stopping:
             return False
         uid, request = row["id"], json.loads(row["request"])
         if self.cancelled(uid):
             self.change(uid, "cancelled", "CANCELLED", "none")
             return True
-        if request["expires_at"] <= self.clock():
+        if request["expires_at"] <= self.clock() and not self.db.execute(
+                "SELECT 1 FROM resolutions WHERE job=? AND consumed=1", (uid,)).fetchone():
             self.change(uid, "expired", "EXPIRED", "dsh")
             return True
         config = self.route["targets"].get(request["target"])
+        cutoff = (datetime.fromisoformat(self.clock()) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        count = self.db.execute("""SELECT COUNT(*) FROM events WHERE state='dispatching'
+                                AND code='DISPATCHING' AND stamp>?""",
+                                (cutoff,)).fetchone()[0]
+        reserved = RESERVED.fullmatch(request["task"])
+        if reserved or row["code"] == "HOST_RESUMED":
+            return workflow.handle(self, request, count >= self.route["hourly_limit"])
         if not config:
             self.change(uid, "rejected", "TARGET_DENIED", "dsh")
             return True
@@ -345,9 +366,6 @@ class Router:
         if blocked:
             self.change(uid, "blocked", blocked, "dsh")
             return True
-        cutoff = (datetime.fromisoformat(self.clock()) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        count = self.db.execute("SELECT COUNT(DISTINCT job) FROM events WHERE state='dispatching' AND stamp>?",
-                                (cutoff,)).fetchone()[0]
         if count >= self.route["hourly_limit"]:
             self.change(uid, "blocked", "HOST_LIMIT", "dsh")
             return True

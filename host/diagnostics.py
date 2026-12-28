@@ -8,7 +8,8 @@ import sqlite3
 import stat
 
 from history import marker, open_database
-from router import UUID
+from router import UUID, now
+import plans
 
 
 STATES = (
@@ -71,6 +72,7 @@ def snapshot(root, route):
             deliveries = {row[0] for row in db.execute("SELECT id FROM deliveries")}
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rejected'").fetchone():
                 denied = {row[0] for row in db.execute("SELECT id FROM rejected")}
+        active = plans.offers(plans.records(root, route, now()), db, now())
     finally:
         if db:
             db.close()
@@ -83,10 +85,11 @@ def snapshot(root, route):
     if lock == "free":
         attention += jobs["running"] + jobs["dispatching"]
     return dict(
+        active_plans=len(active),
         state="stopped" if lock == "free" else "locked",
         worker_lock=lock,
         history=history,
-        target_count=len(route["targets"]),
+        target_count=len(route["targets"]) + len(active),
         binary_executable=os.path.isfile(route["binary"]) and os.access(route["binary"], os.X_OK),
         jobs=jobs,
         denials=len(denied),
@@ -104,7 +107,7 @@ def doctor(root, route_for):
         route = route_for(root)
         stage = "HISTORY_UNAVAILABLE"
         report = snapshot(root, route)
-    except (OSError, ValueError, RecursionError, sqlite3.Error) as error:
+    except (OSError, ValueError, TypeError, RecursionError, OverflowError, sqlite3.Error) as error:
         # Never pass through parser, OS, SQLite or configuration messages.
         code = str(error)
         if stage != "HISTORY_UNAVAILABLE" or not re.fullmatch(r"HISTORY_[A-Z_]{1,32}|LOCK_INVALID", code):

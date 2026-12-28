@@ -7,6 +7,7 @@ import time
 
 from check import decode, read_file
 from policy import PUBLIC_ACCESS
+import plans
 from scanner import stamp
 
 MAX_RESPONSES = 32
@@ -14,10 +15,11 @@ WINDOW_SECONDS = 60
 
 
 class Discovery:
-    def __init__(self, root, route, *, clock, write, uuid, timestamp, monotonic=time.monotonic):
+    def __init__(self, root, route, *, clock, write, uuid, timestamp, monotonic=time.monotonic, db=None):
         self.sender = root / "out"
         self.receiver = root / "in"
         self.route = route
+        self.db = db
         self.clock = clock
         self.write = write
         self.monotonic = monotonic
@@ -42,7 +44,11 @@ class Discovery:
         age = datetime.fromisoformat(self.clock()) - datetime.fromisoformat(data["created_at"])
         if abs(age.total_seconds()) >= WINDOW_SECONDS:
             return None
-        return 2 if 2 in data["versions"] else 0
+        # Discovery 3 extends v2 task envelopes. A legacy client cannot
+        # interpret plan modes, so only expose them to an opt-in peer.
+        if 2 not in data["versions"]:
+            return 0
+        return 3 if 3 in data["versions"] else 2
 
     def poll(self, busy=False):
         tick = self.monotonic()
@@ -72,8 +78,15 @@ class Discovery:
                 continue
             reply = dict(hello=1, id=uid, selected=version, busy=busy)
             if version:
-                targets = sorted(self.route["targets"])
-                access = [PUBLIC_ACCESS[self.route["targets"][name]["handler"]] for name in targets]
+                grants = plans.active(self.sender.parent, self.route, self.clock()) if version == 3 else {}
+                grants = plans.offers(grants, self.db, self.clock())
+                if not grants:
+                    reply["selected"] = 2
+                targets = sorted(set(self.route["targets"]) | set(grants))
+                access = [plans.mode(grants[name]["manifest"]) if name in grants else
+                          PUBLIC_ACCESS[self.route["targets"][name]["handler"]] for name in targets]
+                if grants:
+                    reply["plans"] = [plans.public(record) for record in grants.values()]
                 reply.update(targets=targets, access=access, max_request_bytes=4096,
                              max_result_bytes=2048, ttl_seconds=3600)
             self.write(self.receiver/name, reply)

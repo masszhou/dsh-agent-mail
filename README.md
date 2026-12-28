@@ -1,34 +1,29 @@
 # DSH Agent Mail · 任务委托
 
-在 DSH 对话里交代任务。Host 收件后按本机权限处理，完成或受阻时通知 DSH 原对话取回结果。中间不用你复制粘贴。
+DSH 在容器里开发和测试。遇到容器做不了的步骤，它可以自动查找 Host 已授权的工作，提交请求并等候原会话被唤醒。Host 也能要求 Cell 补测一次。无需人转发消息或轮询。
 
-> 请交给 host-codex 算一下，甲 09:00–11:00、乙 10:15–12:00、丙 10:00–10:45 都有空，三个人能一起开会的时间有多长？
+例如，跨平台发布要求 Linux 和 macOS 分别验收。Cell 跑 Linux 测试，Mac Codex 在独立工作区检查候选。Host 再用原始文件独立验证，通过后才允许把已批准的制品切换到指定的本地目录。DSH 收到证据后核对版本和结果。
 
-**默认只处理你发来的文字**。Host 还可以单独[授权读取指定文件或运行一项固定的离线检查](SETUP.md#host-权限)。这些模式都不能访问线上账户、部署或修改原工作区。不要投递秘密、个人资料或未经允许发送给模型的内容。
+**初始安装只提供文字处理。** 验证和发布需由可信的 Host 流程[单独授权](PLANS.md)。Cell 不能发送命令、目录、批准位或凭据来取得执行权限。同一信箱内所有写入者都能触发可用计划，请只开放可以由该信箱自动触发的动作。
 
-## 首次接入
+## 接入
 
-| 在哪里 | 做一次 |
-| --- | --- |
-| Mac | [安装并启动信箱服务](SETUP.md#mac)。需要已登录的 Codex CLI，无需打开 Codex 桌面应用。 |
-| Runtime Cell | [加两个目录挂载](SETUP.md#cell)。发件箱可写，收件箱只读。在空闲时重建该服务一次。 |
-| DSH 网页 | 在「插件 → 发现」刷新索引，安装并启用「任务委托」(`dsh-agent-mail`)，按提示重启。 |
+1. Mac [安装并启动后台](SETUP.md#mac)。需要已登录的 Codex CLI，无需打开桌面应用。
+2. Runtime Cell [挂载两个目录](SETUP.md#cell)。发件箱可写，收件箱只读。已有挂载可沿用。
+3. 在 DSH「插件 → 发现」安装或更新「任务委托」。安装源为 [DSH 插件索引](https://github.com/masszhou/dsh-plugin-index)。
+4. 空闲时按 DSH 提示重启。在新会话说「只用 handoff_probe 查看能力，不提交任务」。核对目标、权限和可用计划。
 
-在新对话中说 **「用 handoff_probe 检查每个目标的权限，不发任务。」** `reachable` 只表示信箱连通。查看 `access` 中各个目标的权限。用 `text-only` 试上面的例子，预期答案为 10:15–10:45，共 30 分钟。探测本身不会启动 Host 模型。
-
-如果 DSH 中途重启，告诉新对话 **「继续等投递号 …，别重新发」**。原任务已完成就直接取回答案，尚在处理就重新等待。请保留提交时的投递号。
-
-## 日常启停
-
-在 Mac 终端按需执行一行。启动后随用户登录运行，停用保留待办。
+## 日常操作
 
 ```sh
-python3 -EsB "$HOME/Library/Application Support/AgentMailbox/bin/mail.py" start
-python3 -EsB "$HOME/Library/Application Support/AgentMailbox/bin/mail.py" status
-python3 -EsB "$HOME/Library/Application Support/AgentMailbox/bin/mail.py" status --watch
-python3 -EsB "$HOME/Library/Application Support/AgentMailbox/bin/mail.py" stop
+cd "$HOME/Library/Application Support/AgentMailbox"
+python3 -EsB bin/mail.py start
+python3 -EsB bin/mail.py status
+python3 -EsB bin/mail.py status --watch
+python3 -EsB bin/mail.py plans
+python3 -EsB bin/mail.py stop
 ```
 
-`status` 显示受理前拒绝和任务进度。用 `status <id>` 查看时间线。用 Ctrl-C 退出观察，后台仍会工作。
+`ANSWER` 表示收到文字回答。核验需要 `HOST_VERIFIED` 和正确的制品摘要。`PROMOTED` 表示本地目录切换及读回成功。远程部署、登录和业务验收仍需各自的证据。
 
-[升级和回退](SETUP.md#升级和回退) · [安装与故障处理](SETUP.md) · [其他 Agent 接入](PROTOCOL.md) · [复现实验](VALIDATION.md) · [演进记录](ROADMAP.md)
+[权限、升级与故障处理](SETUP.md) · [授权与回退](PLANS.md) · [协议](PROTOCOL.md) · [验证](VALIDATION.md)

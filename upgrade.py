@@ -14,11 +14,14 @@ import uuid
 SOURCE = Path(__file__).resolve().parent / "host"
 sys.path.insert(0, str(SOURCE))
 from diagnostics import inspect_dirs, snapshot
+from history import open_database
 from mail import DEFAULT, route_for
+import plans
+from router import UUID
 
-BACKUP = "before-0.6.0"
+BACKUP = "before-0.7.0"
 MODULES = ("check", "diagnostics", "discovery", "forum", "history", "isolated",
-           "mail", "policy", "router", "scanner", "service")
+           "gate", "mail", "operator_cli", "plans", "policy", "promotion", "workflow", "router", "scanner", "service")
 
 
 def ready(root):
@@ -40,11 +43,33 @@ def check_code(path, root):
         raise ValueError("Host self-check failed. Check the route and CLI before retrying.")
 
 
+def check_rollback(root, candidate):
+    if any((root / "private/plans").glob("*.json")):
+        raise ValueError("Retire Host plans before rollback.")
+    db = open_database(root, UUID, readonly=True)
+    if db is None:
+        return
+    try:
+        if db.execute("SELECT 1 FROM jobs WHERE code='CELL_CHECK_REQUIRED' LIMIT 1").fetchone():
+            raise ValueError("Let the current worker finish outstanding Cell checks before rollback.")
+        # 0.5.1 predates the isolated checker and regenerates receipts without
+        # execution evidence. Even a failed continuation needs its parent's mode.
+        if not (candidate / "isolated.py").is_file() and db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution'").fetchone():
+            if db.execute("""SELECT 1 FROM execution WHERE check_exit IS NOT NULL
+                          OR mode IN ('host-verify','host-release') LIMIT 1""").fetchone():
+                raise ValueError("Previous Host cannot preserve existing check or plan receipts.")
+    finally:
+        db.close()
+
+
 def change(root, rollback=False, check_only=False):
     state = ready(root)
     current = root / "bin"
     previous = root / "private" / BACKUP
     candidate = previous if rollback else SOURCE
+    if rollback:
+        check_rollback(root, candidate)
     check_code(candidate, root)
     if check_only:
         print("Preflight passed. Worker:", state)
@@ -71,11 +96,13 @@ def change(root, rollback=False, check_only=False):
             staged = previous
         # The worker must not be able to start during the code switch.
         fd = os.open(root / "private/lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-        with os.fdopen(fd, "r+b") as lock:
+        with os.fdopen(fd, "r+b") as lock, plans.locked(root):
             if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
                 raise ValueError("Invalid lock.")
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             ready(root)
+            if rollback:
+                check_rollback(root, candidate)
             current.rename(saved)
             try:
                 staged.rename(current)

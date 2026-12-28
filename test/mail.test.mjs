@@ -60,6 +60,7 @@ async function serveProbe(dir, reply) {
     if (file) {
       const hello = JSON.parse(await readFile(dir + '/out/' + file))
       assert.deepEqual(Object.keys(hello).sort(), ['created_at','hello','id','versions'])
+      assert.deepEqual(hello.versions,[2,3])
       assert.equal(file, 'hello-' + hello.id + '.json')
       const row = { hello: 1, id: hello.id, selected: 2, busy: false, targets: ['editor'],
         max_request_bytes: 4096, max_result_bytes: 2048, ttl_seconds: 3600, ...reply }
@@ -75,6 +76,7 @@ test('probe requires the same fresh nonce and filters unexpected fields', async 
   const [dir, box] = await setup(t)
   const [info] = await Promise.all([box.probe({}), serveProbe(dir, {private: 'hidden'})])
   assert.equal(info.state, 'reachable')
+  assert.equal(info.protocol,2)
   assert.deepEqual(info.targets, ['editor'])
   assert.equal(info.access[0].mode, 'unknown')
   const [capable] = await Promise.all([box.probe({}), serveProbe(dir, {access:['files-read']})])
@@ -157,6 +159,166 @@ test('probe respects cancellation and never accepts arbitrary permissions', asyn
   await assert.rejects(box.probe({command: 'bad'}))
   await assert.rejects(box.probe({}, {signal: AbortSignal.timeout(50)}), {name:'AbortError'})
   assert.deepEqual(await readdir(dir + '/out'), [])
+})
+
+function offer(mode = 'host-verify', check = null) {
+  const plan = { target:'operator', id:'d'.repeat(64), project:'sample', revision:'e'.repeat(64),
+    cell_check:check, expires_at:new Date(Date.now()+3600000).toISOString().slice(0,19)+'Z' }
+  const peer = { selected:3, targets:[plan.target], access:[mode], plans:[plan] }
+  const args = { target:plan.target, plan:plan.id }
+  const detail = { ...args, project:plan.project, revision:plan.revision }
+  return { peer, plan, args, detail }
+}
+
+async function exchange(dir, peer, action) {
+  const [delivery] = await Promise.all([action,serveProbe(dir,peer)])
+  return delivery
+}
+
+async function respond(dir, request, changes) {
+  const row = { v:2, id:request.id, job:request.id, seq:2, state:'blocked', code:'CELL_CHECK_REQUIRED',
+    mode:'host-verify', next:'dsh', updated_at:request.created_at, ...changes }
+  await writeFile(dir+'/in/'+request.id+'.json', JSON.stringify(row))
+}
+
+test('probe exposes bounded aliases and plan IDs, never Host-only configuration', async t => {
+  const [dir, box] = await setup(t)
+  const { peer, plan } = offer()
+  const info = await exchange(dir,peer,box.probe({}))
+  assert.equal(info.protocol,3)
+  assert.deepEqual(info.plans,[plan])
+  for (const extra of [{selected:2}, {selected:4}, {access:['text-only']}, {plans:[plan,plan]}, {plans:[null]}, {plans:null}, {plans:'run'}]) {
+    await assert.rejects(exchange(dir,{...peer,...extra},box.probe({})), /INVALID_HANDOFF/)
+  }
+  for (const extra of [{id:'a'.repeat(63)}, {revision:'HEAD'}, {project:'../elsewhere'},
+    {target:'unknown'}, {cell_check:'run anything'}, {secret:'fixture'}, {expires_at:'2030-02-31T12:15:00Z'}]) {
+    await assert.rejects(exchange(dir,{...peer,plans:[{...plan,...extra}]},box.probe({})), /INVALID_HANDOFF/)
+  }
+  assert.deepEqual(await readdir(dir+'/out'),[])
+})
+
+test('a plan needs a fresh matching offer, exact arguments and a dedicated tool', async t => {
+  const [dir, box] = await setup(t)
+  const { peer, plan, args } = offer()
+  for (const extra of [{plan:'x'},{target:'../missing'},{approve:true},{task:'other'},{previous:'old'}, {context:[]}]) {
+    await assert.rejects(box.run({...args,...extra}), /INVALID_HANDOFF/)
+  }
+  for (const token of ['run:'+plan.id, 'report:00000000-0000-4000-8000-000000000001:'+plan.id+':passed']) {
+    await assert.rejects(box.submit({target:plan.target,task:token}), /INVALID_HANDOFF/)
+  }
+  for (const fresh of [{}, {...peer,plans:[]}, {...peer,plans:[{...plan,id:'a'.repeat(64)}]},
+    {...peer,plans:[{...plan,expires_at:'2000-01-01T10:00:00Z'}]}]) {
+    const result = await exchange(dir,fresh,box.run(args))
+    assert.equal(result.code,'PLAN_UNAVAILABLE')
+    assert.equal(result.sent,false)
+  }
+  assert.equal((await box.run(args,{timeout:10})).sent,false)
+  assert.deepEqual(await readdir(dir+'/out'),[])
+})
+
+test('Cell response binds a live parent job to a fresh matching plan and can advance it only one step', async t => {
+  const [dir, box] = await setup(t)
+  const { peer, plan, args, detail } = offer('host-release','linux-build')
+  const run = await exchange(dir,peer,box.run(args))
+  const id = run.id
+  const letter = JSON.parse(await readFile(dir+'/out/'+id+'.json'))
+  assert.equal(letter.task,'run:'+plan.id)
+  assert.deepEqual(letter.context,[])
+  assert(!('previous' in letter))
+  const report = {id,outcome:'passed'}
+  assert.equal((await box.report(report)).code,'NOT_REPORTABLE')
+  const job = '00000000-0000-4000-8000-000000000001'
+  const request = {...detail,cell_check:plan.cell_check}
+  await respond(dir,run,{job,mode:'host-release',result:JSON.stringify(request)})
+  const receipt = await box.status({id})
+  assert.deepEqual(receipt.cell_request,request)
+  assert(!('result' in receipt))
+  assert.equal((await box.retry({id})).code,'NOT_RETRYABLE')
+  for (const bad of [{outcome:'unchecked'}, {id:job,output:'untrusted'}, {id:'x'}, {command:'x'}]) {
+    await assert.rejects(box.report({...report,...bad}), /INVALID_HANDOFF/)
+  }
+  for (const mismatch of [{plans:[]},{access:['host-verify']},{plans:[{...plan,cell_check:'other'}]},
+    {plans:[{...plan,revision:'a'.repeat(64)}]}]) {
+    assert.equal((await exchange(dir,{...peer,...mismatch},box.report(report))).code,'PLAN_UNAVAILABLE')
+  }
+  const attempts = await exchange(dir,peer,Promise.all([box.report(report),box.report(report)]))
+  const reply = attempts.find(r => r.state === 'submitted')
+  assert(reply)
+  assert.equal(attempts.find(r => r.sent === false)?.code,'REPORT_IN_PROGRESS')
+  assert.deepEqual(await box.report(report),{state:'not_sent',code:'REPORT_ALREADY_SUBMITTED',sent:false,continuation:reply.id})
+  const local = JSON.parse(await readFile(dir+'/out/'+reply.id+'.json'))
+  assert.equal(local.task, ['report',job,plan.id,'passed'].join(':'))
+  assert.deepEqual(local.context,[])
+  assert(!('previous' in local))
+  const reported = {job,seq:3,mode:'host-release',code:'CELL_REPORTED'}
+  for (const continuation of [id,job,'missing']) {
+    await respond(dir,run,{...reported,result:JSON.stringify({...detail,continuation})})
+    await assert.rejects(box.status({id}),/INVALID_HANDOFF/)
+  }
+  await respond(dir,run,{...reported,result:JSON.stringify({...detail,continuation:reply.id})})
+  const followed = await mailbox(dir).status({id})
+  assert.equal(followed.continuation,reply.id)
+  assert(!('cell_request' in followed))
+  assert.deepEqual(await mailbox(dir).report(report),{state:'not_sent',code:'CELL_REPORTED',continuation:reply.id,sent:false})
+  await respond(dir,reply,{mode:'host-release',result:JSON.stringify(request)})
+  await assert.rejects(box.status({id:reply.id}), /INVALID_HANDOFF/)
+  const proof = {...detail,artifact:'9'.repeat(64)}
+  await respond(dir,reply,{mode:'host-release',state:'completed',code:'PROMOTED',next:'none',check_exit:0,result:JSON.stringify(proof)})
+  const complete = await box.status({id:reply.id})
+  assert.deepEqual(complete.evidence,proof)
+  assert(!('cell_request' in complete || 'result' in complete))
+  assert.equal((await box.retry({id:reply.id})).code,'NOT_RETRYABLE')
+  assert.equal((await box.report({id:reply.id,outcome:'passed'})).code,'NOT_REPORTABLE')
+  await rm(dir+'/in/'+id+'.json')
+  assert.equal((await box.report(report)).code,'NOT_REPORTABLE')
+  assert.equal((await readdir(dir+'/out')).length,2)
+})
+
+test('a Cell failure cannot be claimed as successful Host verification', async t => {
+  const [dir, box] = await setup(t)
+  const { peer, plan, args, detail } = offer('host-verify','test')
+  const run = await exchange(dir,peer,box.run(args))
+  const request = {...detail,cell_check:plan.cell_check}
+  for (const bad of [{cell_check:'other'}, {cell_check:'../../cmd'}, {target:'wrong'}, {path:'hidden'},
+    {plan:'b'.repeat(64)}, {revision:'0'.repeat(64)}, {project:'other'}]) {
+    await respond(dir,run,{result:JSON.stringify({...request,...bad})})
+    await assert.rejects(box.status({id:run.id}), /INVALID_HANDOFF/)
+  }
+  await respond(dir,run,{result:JSON.stringify(request)})
+  const reply = await exchange(dir,peer,box.report({id:run.id,outcome:'failed'}))
+  await respond(dir,reply,{state:'completed',code:'HOST_VERIFIED',next:'none',check_exit:0,
+    result:JSON.stringify({...detail,artifact:'9'.repeat(64)})})
+  await assert.rejects(box.status({id:reply.id}),/INVALID_HANDOFF/)
+  await respond(dir,reply,{code:'CELL_CHECK_FAILED'})
+  assert.equal((await box.status({id:reply.id})).state,'blocked')
+})
+
+test('Host proof must match real local delivery, paused approval resumes same ID and a zero exit alone is insufficient', async t => {
+  const [dir, box] = await setup(t)
+  const {peer,args,detail} = offer()
+  const run = await exchange(dir,peer,box.run(args))
+  const id = run.id
+  const proof = {...detail,artifact:'9'.repeat(64)}
+  const success = {seq:6,state:'completed',code:'HOST_VERIFIED',next:'none',check_exit:0,result:JSON.stringify(proof)}
+  for (const bad of [{code:'PROMOTED'}, {code:'ALREADY_PROMOTED'}, {code:'ANSWER'}, {mode:'text-only'}, {mode:undefined},
+    {check_exit:false}, {check_exit:7}, {next:'dsh'}, {state:'running'}, {result:undefined}, {result:'not JSON'},
+    {result:JSON.stringify({...proof,plan:'b'.repeat(64)})}, {result:JSON.stringify({...proof,command:'x'})},
+    {result:JSON.stringify({...proof,artifact:'bad'})}]) {
+    await respond(dir,run,{...success,...bad})
+    await assert.rejects(box.status({id}),/INVALID_HANDOFF/)
+  }
+  await respond(dir,run,{state:'needs_decision',next:'host',code:'HOST_AUTH_REQUIRED'})
+  assert.equal((await box.status({id})).state,'needs_decision')
+  assert.equal((await box.retry({id})).code,'NOT_RETRYABLE')
+  await respond(dir,run,{seq:3,state:'accepted',next:'host',code:'HOST_RESUMED'})
+  assert.equal((await box.status({id})).state,'accepted')
+  await respond(dir,run,{seq:5,state:'running',next:'host',code:'HOST_CHECK_PASSED',check_exit:0})
+  assert.equal((await box.status({id})).state,'running')
+  await respond(dir,run,success)
+  assert.deepEqual((await box.status({id})).evidence,proof)
+  assert.deepEqual((await mailbox(dir).status({id})).evidence,proof)
+  await writeFile(dir+'/out/'+id+'.json',JSON.stringify({v:2,id,target:args.target,context:[],task:'fake'}))
+  await assert.rejects(mailbox(dir).status({id}),/INVALID_HANDOFF/)
 })
 
 test('receipt reader refuses symlinks, oversized files and broken UTF-8', async t => {

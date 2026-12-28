@@ -13,7 +13,7 @@ const peer = await box.probe({})
 console.log(peer.state, peer.targets, peer.access)
 ```
 
-经用户委托后再调用 `box.submit({ target, task, context })`，保存返回的 `id`。稍后用 `box.status({ id })` 查询。工具自动唤醒属于 DSH 适配层，独立客户端自行轮询。传输异常时先查原投递，不要盲目重发。
+已有授权范围内可以调用 `box.submit({ target, task, context })`，保存返回的 `id`。稍后用 `box.status({ id })` 查询。工具自动唤醒属于 DSH 适配层，独立客户端自行轮询。传输异常时先查原投递，不要盲目重发。
 
 ## Python 发件示例
 
@@ -24,7 +24,7 @@ from mailbox_peer import Mailbox
 
 box = Mailbox("/run/agent-mail")
 print(box.probe())
-# 仅在明确收到用户委托后运行下面两行
+# 仅用于已授权的工作
 # delivery = box.submit(target="host-codex", task="Translate to Chinese", context=["Good morning"])
 # print(box.status(delivery["id"])["state"])
 ```
@@ -51,6 +51,16 @@ print(box.probe())
 
 可选 `access` 与 `targets` 等长且按下标对应。公开范围为 `text-only`、`files-read`、`isolated-check`、`evidence-only`。旧 Host 缺少此项时客户端报告 `unknown`。探测回复不会提供路径、命令、文件列表或凭据。
 
+## 扩展发现与计划
+
+新客户端在 hello 中提供 `versions=[2,3]`。当有可用计划且双方支持扩展发现时，Host 返回 `selected=3`，任务信封仍为 v2。旧客户端只看到原有目标。没有可用计划时回到 2。单独提供 3 不表示支持 v2 信封。
+
+- 扩展回包 `plans` 中每项为 target、id、project、revision、cell_check、expires_at。access 新增 host-verify 和 host-release。只显示可新建或等待 Cell 回报的有效计划。id 是 64 位十六进制公开标识，不能代替身份鉴别。
+- `box.run({target,plan})` 和 `box.report({id,outcome})` 先重新探测。信封保留 v2，context 必须为空，禁止 previous。保留任务编码为 `run:<plan>` 与 `report:<parent_job>:<plan>:<outcome>`。outcome 只允许 passed 或 failed。只允许一个补测请求和一个有效回报，按原任务和同一计划关联。
+- Host 需要补测时返回 blocked / CELL_CHECK_REQUIRED。结构化 cell_request 只提供已知标识，不提供命令。收到回报后，原投递更新为 CELL_REPORTED 并给出 continuation。后续结果以该投递为准。重复请求不能启动第二轮。未派发的计划投递或补测回报过期、取消后，计划也会关闭。过期投递需要新的本机授权，不能复用旧计划。暂停中的 HOST_AUTH_REQUIRED 和 ROADMAP_REQUIRED 由本机可信流程处理，恢复仍用同一投递号。
+- 完成状态仅接受对应模式下的 HOST_VERIFIED、PROMOTED 或 ALREADY_PROMOTED，均要求 check_exit 为 0 和包含 target、plan、project、revision、artifact 的证据。此处退出码来自独立的 Mac 检查。代码、输出、路径和本机授权说明不会通过计划回执转发。
+- 补测报告只表示 Cell 自述，不能授予执行权。接收方按原目标验证所需步骤和制品证据。看到文字 ANSWER 时不能判定发布成功。[信任边界与撤销](PLANS.md)
+
 ## 任务 2
 
 发 `out/<id>.json`。顶层字段固定，另可选 previous。task 和每段 context 为非空文字，最多 2048 字符，context 最多 8 段。先将 CRLF 转成 LF，再按 Unicode 码点计数。拒绝孤立 CR、除 LF 与 Tab 以外的 C0 控制字符、DEL、C1 控制字符、BOM、双向覆盖与隔离控制符，以及非配对代理项。整个文件不超过 4096 字节。target 匹配 `^[a-z][a-z0-9-]{0,47}$`。有效期大于 0 且不超过 3600 秒。尚未来到创建时间时等待后续扫描，无法解析的文件不执行、不保证回执。
@@ -59,7 +69,7 @@ print(box.probe())
 {"v":2,"id":"00000000-0000-4000-8000-000000000002","target":"host-codex","task":"Translate to Chinese","context":["Good morning"],"created_at":"2030-01-01T10:00:00Z","expires_at":"2030-01-01T11:00:00Z"}
 ```
 
-读 `in/<id>.json` 的最新快照。按投递 id 分别保存递增 seq。job 标识实际执行的那一轮，多次投递可能共用。result 可选，最多 2048 个 UTF-8 字节。可选 `mode` 记录派发时的权限范围。仅在固定离线检查得到可信退出码后才有 `check_exit`（整数 0–124）。这两项来自 Host 历史，不能从模型答复推断。
+读 `in/<id>.json` 的最新快照。按投递 id 分别保存递增 seq。job 标识实际执行的那一轮，多次投递可能共用。result 可选，最多 2048 个 UTF-8 字节。可选 `mode` 记录派发时的权限范围。仅在固定离线检查或计划的独立 Host 检查得到可信退出码后才有 `check_exit`（整数 0–124）。这两项来自 Host 历史，不能从模型答复推断。
 
 ```json
 {"v":2,"id":"00000000-0000-4000-8000-000000000002","job":"00000000-0000-4000-8000-000000000002","seq":4,"state":"completed","code":"ANSWER","next":"none","updated_at":"2030-01-01T10:00:10Z","result":"早上好"}
@@ -75,5 +85,5 @@ print(box.probe())
 
 - next 值为 host、dsh 或 none，dsh 表示交回发件方。通知仅用于唤醒，取回最新快照才能确认。
 - 先查 `in/<id>.reject`。若存在，它覆盖该编号的正常查询结果，格式为 `{"id":"…","code":"BAD_PREVIOUS"}`。其他原因是 SENSITIVE_INPUT、ID_CONFLICT。编号冲突不会撤销原任务。拒绝记录在 Host 持久化，即使重启也不允许该编号重新执行。
-- 相同 target、task、context 默认关联最近一轮。用户明确要求重做才使用全新 id 和上一轮的 job 作为 previous。只有已结束且不需人工核对的一轮可作为前序。对同一 previous 的重复件合并。改变输入视为另一项任务。
+- 相同 target、task、context 默认关联最近一轮。普通任务由用户明确要求重做才使用全新 id 和上一轮的 job 作为 previous。只有已结束且不需人工核对的一轮可作为前序。对同一 previous 的重复件合并。改变输入视为另一项任务。
 - Host 在启动执行器前提交 dispatching。中断后，只有未派出的 accepted 会继续。跨进程无法确认执行结果时保留 unknown，避免重复执行。原子改名与本地数据库无法提供跨机器的恰好一次执行保证。

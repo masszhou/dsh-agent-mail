@@ -47,10 +47,17 @@ async function serve(req,res) {
   for await (const chunk of req) data.push(chunk)
   const raw = Buffer.concat(data)
   const body = JSON.parse(req.headers['content-encoding'] === 'zstd' ? zstdDecompressSync(raw) : raw)
+  if (step === 0) assert(JSON.stringify(body).includes('autonomously delegate the missing part'))
   const tools = body.tools.map(t => responses ? t : t.function).filter(t => t.name.startsWith('handoff_'))
   const submit = tools.find(t => t.name === 'handoff_submit')
   assert.deepEqual(Object.keys(submit.parameters.properties).sort(), ['context','target','task'])
-  assert.deepEqual(tools.map(t => t.name).sort(), ['handoff_probe','handoff_retry','handoff_status','handoff_submit'])
+  assert.deepEqual(tools.map(t => t.name).sort(), ['handoff_probe','handoff_report','handoff_retry','handoff_run','handoff_status','handoff_submit'])
+  for (const [name, keys] of [['handoff_run',['plan','target']], ['handoff_report',['id','outcome']]]) {
+    const schema = tools.find(t => t.name === name).parameters
+    assert.deepEqual(Object.keys(schema.properties).sort(), keys)
+    assert.deepEqual([...schema.required].sort(), keys)
+    assert.equal(schema.additionalProperties, false)
+  }
   const messages = (responses ? body.input : body.messages).filter(m => !['system','developer'].includes(m.role))
   const last = () => {
     const item = messages.findLast(m => m.role === 'tool' || m.type === 'function_call_output')
