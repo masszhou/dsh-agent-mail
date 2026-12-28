@@ -59,7 +59,8 @@ Do not include machine names, local file paths, connection strings or provider U
 Before completing deliver, write the number 1 into check-output.json in the task root and wait
 up to 10 seconds for checked-output.json with {"attempt":1,"accepted":true}. If rejected, repair
 the evidence, increment the attempt and repeat. Keep the actual observations. Never write the
-Host reply yourself. A good fallback is a short plain JSON of measurements and statuses.
+Host reply yourself. For incomplete work, preflight safe observations the same way.
+Only unchanged, accepted files can accompany a partial report. A good fallback is a short plain JSON of measurements and statuses.
 For inspect leave output/ empty. End with a separate shell command that actually
 checks the result, evidence and cleanup. Literally append ' && echo ' and the host.verification_marker
 value as the LAST part of that command. The marker must be the last line of stdout on success only.
@@ -255,6 +256,7 @@ class DeliveryCheck:
     def __init__(self, work):
         self.work = work
         self.attempt = 0
+        self.accepted = None
 
     def poll(self):
         try:
@@ -264,9 +266,11 @@ class DeliveryCheck:
         if type(attempt) is not int or not self.attempt < attempt <= 20:
             return
         self.attempt = attempt
+        self.accepted = None
         try:
             from delegation import attachment
-            attachment(grants.snapshot(self.work/"output",output=True))
+            import plans
+            self.accepted = plans.digest(attachment(grants.snapshot(self.work/"output",output=True)))
             result = dict(attempt=attempt,accepted=True)
         except (OSError,ValueError):
             result = dict(attempt=attempt,accepted=False,
@@ -326,6 +330,10 @@ def run(binary,work,request,started,stop,progress,*,audit,record,deployment=None
         instructions.write(prompt.encode())
         instructions.seek(0)
         env = dict(HOME=home,CODEX_HOME=str(Path.home()/".codex"),PATH="/opt/homebrew/bin:/usr/bin:/bin")
+        if broker:
+            commands = Path(home)/"commands"
+            broker.install_commands(commands)
+            tools = (str(commands), *tools)
         args = arguments(binary,work,schema,tools,witness is not None,bool(preview_domain),bool(publication),interactive=session is not None)
         deadline = time.monotonic()+timeout
         if witness:
@@ -382,4 +390,6 @@ def run(binary,work,request,started,stop,progress,*,audit,record,deployment=None
             progress("HOST_STAGE_REMOVED")
         elif result["outcome"]=="done":
             result.update(outcome="blocked",summary="No independent live HTTPS evidence was observed.")
+    if delivery and delivery.accepted and result["outcome"] == "blocked":
+        result["checked_output"] = delivery.accepted
     return result

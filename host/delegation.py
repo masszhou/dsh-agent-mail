@@ -176,9 +176,9 @@ def build_input(db, row, config, req):
     return data, DELEGATE.fullmatch(req["task"])[3]
 
 
-def publish(root, uid, files, stop):
+def publish(root, uid, files, stop, *, partial=False):
     """Only Host-owned inert copies are retained. The mailbox never becomes executable storage."""
-    folder = root / "private/deliveries"
+    folder = root / ("private/observations" if partial else "private/deliveries")
     folder.mkdir(mode=0o700, exist_ok=True)
     plans.private(folder, True)
     dest = folder / uid
@@ -208,7 +208,23 @@ def restore(root, uid, raw, write):
     details = json.loads(raw)
     if "report" in details:
         import evidence
-        evidence.restore(root,uid,details["report"],write)
+        if not evidence.restore(root,uid,details["report"],write):
+            return
+    if "returned" not in details and details.get("intent") == "deliver" and details.get("report"):
+        # Older clients still see a normal incomplete receipt. Only the
+        # hash-bound report can authorize a separate copy of observations.
+        try:
+            raw_report = grants.read_file(root/"in"/("report-"+uid+".json"),evidence.LIMIT)
+            if hashlib.sha256(raw_report).hexdigest() != details["report"]:
+                return
+            doc = json.loads(raw_report)
+            if doc.get("partial") is True and doc.get("job") == uid and "partial_returned" in doc:
+                digest = doc["partial_returned"]
+                data = attachment(grants.snapshot(root/"private/observations"/uid,output=True))
+                if plans.digest(data) == digest:
+                    write(root/"in"/("delivery-"+uid+".json"),data,repair=True)
+        except (OSError,ValueError):
+            pass
     if "returned" not in details:
         return
     path = root/"in"/("delivery-" + uid + ".json")
@@ -395,6 +411,7 @@ def _handle(router, req, quota_full, preparation):
                                   lambda code: change("running",code),audit=audit,**options)
             if not launched or stop():
                 raise Uncertain()
+            checked = verdict.pop("checked_output", None) if direct and isinstance(verdict,dict) else None
             status, summary = disposition(verdict)
             if direct:
                 # The CLI works on a throwaway checkout. Never read a path
@@ -446,14 +463,23 @@ def _handle(router, req, quota_full, preparation):
                     evidence["summary"] = summary
             if status == "blocked":
                 if report and verdict["commands"] and not stop():
-                    # Preserve real observations without blessing unfinished work
-                    # or exporting any unverified deliverables.
+                    # Observations never become a promotable delivery.
+                    observations = None
                     if direct:
+                        if checked and row["intent"] == "deliver" and config.get("share") == "cell":
+                            try:
+                                current = grants.snapshot(work/"output", output=True)
+                                if plans.digest(attachment(current)) == checked:
+                                    observations = current
+                            except (OSError, ValueError):
+                                pass
                         shutil.rmtree(work)
                         change("running","HOST_WORKSPACE_REMOVED")
                     try:
                         from router import write
                         document = report.build(evidence,deployment or None,partial=True)
+                        if observations and len(plans.canonical(document).encode()) + 100 <= reports.LIMIT:
+                            document["partial_returned"] = checked
                         evidence["report"] = plans.digest(document)
                         if len(plans.canonical(evidence).encode())>2048:
                             evidence["summary"] = summary[:135]
@@ -462,6 +488,8 @@ def _handle(router, req, quota_full, preparation):
                             with plans.locked(router.root):
                                 if stop():
                                     return change("blocked","GRANT_UNAVAILABLE")
+                                if "partial_returned" in document:
+                                    publish(router.root,uid,observations,stop,partial=True)
                                 reports.save(router.root,uid,document,write)
                                 return change("blocked","AGENT_INCOMPLETE","host",partial)
                     except (ValueError,OSError):

@@ -18,6 +18,7 @@ import re
 import secrets
 import selectors
 import shutil
+import shlex
 import signal
 import stat
 import subprocess
@@ -451,15 +452,31 @@ class Broker:
         self.seen = set()
         self.stack = contextlib.ExitStack()
 
+    def install_commands(self, folder):
+        """Install only the selected names in a Host-owned, read-only PATH entry.
+
+        The task sees the same FIFO client as mail_cli.py, never the user's
+        login directory, vault references, secret values or extra PATH entries.
+        """
+        folder.mkdir(mode=0o700)
+        for alias in self.bindings:
+            path = folder / alias
+            command = shlex.join([sys.executable, "-ISB", str(self.work/"mail_cli.py"), alias])
+            with path.open("x", encoding="utf-8") as f:
+                f.write('#!/bin/sh\nexec ' + command + ' "$@"\n')
+            path.chmod(0o500)
+
     @property
     def instructions(self):
         if not self.bindings:
             return ""
         return (
             "The Host supports these credentialed CLI aliases: "
-            + ", ".join(self.bindings) + ". Invoke an approved tool from the task root as "
-            "python3 -ISB mail_cli.py ALIAS ARG... or from project/ with ../mail_cli.py. "
-            "Choose ordinary CLI arguments for the authorized goal. No passwords, tokens, "
+            + ", ".join(self.bindings) + ". Use each alias directly on PATH from the task workspace. "
+            "If PATH is reset, invoke python3 -ISB mail_cli.py ALIAS ARG... from the task root. "
+            "Both use the same approval channel and original CLI. They forward argv and exit status, "
+            "not stdin. Use relative files for input. Choose ordinary CLI arguments for the authorized goal. "
+            "No passwords, tokens, "
             "secret references or login/export commands. Do not fetch or display secrets. "
             "Avoid project-supplied scripts, plugins and config hooks during credentialed "
             "commands, since children can inherit permissions. Use a separate artifact directory. "

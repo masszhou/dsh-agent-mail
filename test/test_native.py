@@ -86,6 +86,13 @@ class NativeMailbox(unittest.TestCase):
             (work/"output"/path).write_bytes(data)
         if self.host.during_run:
             self.host.during_run(work, stop)
+        if getattr(self,"precheck",False):
+            probe = native.DeliveryCheck(work)
+            (work/"check-output.json").write_text("1")
+            probe.poll()
+            verdict["checked_output"] = probe.accepted
+            if self.precheck == "changed":
+                (work/"output/notes.txt").write_text("different")
         return verdict
 
     def send(self, revision=None, intent="inspect", **options):
@@ -445,6 +452,41 @@ class NativeMailbox(unittest.TestCase):
         (root/"check-output.json").write_text("2")
         probe.poll()
         self.assertEqual(json.loads((root/"checked-output.json").read_text()),dict(accepted=True,attempt=2))
+
+    def test_blocked_task_can_share_prechecked_observations_without_success_or_artifact(self):
+        self.host.issue(share="cell",staging=True)
+        self.confirm = False
+        self.precheck = True
+        row = self.send(intent="deliver")
+        self.assertEqual((row["state"],row["code"]),("blocked","AGENT_INCOMPLETE"))
+        self.assertNotIn("check_exit", row)
+        self.assertNotIn("artifact",json.loads(row["result"]))
+        self.assertFalse((self.host.delivery/row["job"]).exists())
+        path = self.host.root/"in"/("delivery-"+row["job"]+".json")
+        expected = path.read_bytes()
+        self.assertEqual(json.loads(expected)["notes.txt"].encode(), self.host.files["notes.txt"])
+        self.assertEqual(json.loads(self.report(row).read_bytes())["partial_returned"],digest(expected))
+        path.unlink()
+        self.report(row).unlink()
+        self.host.restart()
+        self.assertEqual(path.read_bytes(),expected)
+        self.operator.assert_called_once()
+
+    def test_changed_observation_after_precheck_is_not_shared(self):
+        self.host.issue(share="cell")
+        self.confirm = False
+        self.precheck = "changed"
+        row = self.send(intent="deliver")
+        self.assertNotIn("partial_returned",json.loads(self.report(row).read_bytes()))
+        self.assertFalse((self.host.root/"in"/("delivery-"+row["job"]+".json")).exists())
+
+    def test_unshared_observations_stay_private(self):
+        self.host.issue()
+        self.confirm = False
+        self.precheck = True
+        row = self.send(intent="deliver")
+        self.assertNotIn("partial_returned",json.loads(self.report(row).read_bytes()))
+        self.assertFalse((self.host.root/"in"/("delivery-"+row["job"]+".json")).exists())
 
     def test_missing_safe_delivery_retains_partial_report(self):
         self.host.issue(share="cell",staging=True)

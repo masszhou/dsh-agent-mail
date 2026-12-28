@@ -129,6 +129,7 @@ def detail(root, uid):
             context=context[1:]
         steps=[]
         deployment=[]
+        attachment=None
         info={}
         if row[1]:
             with contextlib.suppress(ValueError):
@@ -143,6 +144,18 @@ def detail(root, uid):
             steps=[dict(action=plain(s.get('action')),program=plain(s.get('program'),12000),
                         output=plain(s.get('output'),12000),exit=s['exit'],digest=s['program_sha256'])
                    for s in data.get("steps",[])]
+            partial=data.get("partial") is True
+            checksum=data.get('partial_returned') if partial else info.get('returned')
+            if checksum:
+                attachment=dict(partial=partial,verified=False,files=[],digest=checksum)
+                with contextlib.suppress(ValueError,OSError,TypeError):
+                    body=read_file(root/"in"/("delivery-"+uid+".json"),4*1024*1024)
+                    require(hashlib.sha256(body).hexdigest()==checksum)
+                    files=decode(body)
+                    require(isinstance(files,dict) and 0<len(files)<=32)
+                    require(all(isinstance(value,str) for value in files.values()))
+                    attachment.update(verified=True,files=[dict(name=plain(k,240),size=len(v.encode()),
+                        preview=plain(v,4000)) for k,v in files.items()])
             dep=data.get('deployment') or {}
             for key in ('remote','status','tls_verified','removed','withdrawn_status','post_delete_statuses','ports_closed'):
                 if key in dep:
@@ -161,7 +174,7 @@ def detail(root, uid):
             usage=db.execute("SELECT facts FROM codex_usage WHERE job=?",(uid,)).fetchone()
             if usage:
                 facts=json.loads(usage[0])
-        return dict(codex=facts,id=uid,events=events,steps=steps,context=[plain(s) for s in context],deployment=deployment)
+        return dict(codex=facts,attachment=attachment,id=uid,events=events,steps=steps,context=[plain(s) for s in context],deployment=deployment)
 
 
 def dispatch(root, request):

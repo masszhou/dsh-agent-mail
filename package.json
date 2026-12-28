@@ -1,6 +1,6 @@
 {
   "name": "dsh-agent-mail",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "type": "module",
   "description": "Delegate tasks from DSH and collect answers through a Host-controlled mailbox",
   "repository": {

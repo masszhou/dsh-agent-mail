@@ -42,7 +42,7 @@ struct Entry: Decodable {
          "AWAITING_APPROVAL":"等待任务授权","DISPATCHING":"启动独立会话","OPERATOR_STARTED":"Host Codex 已启动",
          "HOST_HTTPS_VERIFIED":"Host 已独立验证 HTTPS","HOST_WORKSPACE_REMOVED":"临时工作目录已删除",
          "HOST_STAGE_REMOVED":"预览入口已关闭","HOST_CLI_VERIFIED":"最终检查退出码为 0",
-         "AGENT_EXECUTED":"已返回执行报告","AGENT_DELIVERED":"已返回执行报告和制品",
+         "AGENT_INCOMPLETE":"已返回部分执行记录，任务未完成","AGENT_EXECUTED":"已返回执行报告","AGENT_DELIVERED":"已返回执行报告和制品",
          "HOST_CLI_WORKING":"Host 已记录命令结果","APPROVAL_DENIED":"委托被拒绝"][code] ?? code
     }
 }
@@ -52,6 +52,13 @@ struct Detail: Decodable {
     let events: [Entry]
     let deployment, context: [String]
     let codex: Usage?
+    let attachment: Attachment?
+}
+struct Attachment: Decodable {
+    let verified, partial: Bool
+    let digest: String
+    let files: [File]
+    struct File: Decodable {let name,preview:String; let size:Int}
 }
 struct Request: Decodable, Identifiable {
     let id, nonce, job, target, grant, kind, title, body, expires, alias: String

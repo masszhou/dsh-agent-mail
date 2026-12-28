@@ -94,6 +94,8 @@ DSH 工具返回 `jobId` 后结束当前轮，在自动唤醒时用投递 `id` �
 
 `blocked / AGENT_INCOMPLETE` 表示已有真实步骤，工作仍未完成。读取 `partial_evidence.report`，报告必须标记 `partial=true`。它可能缺少成功验证或部署记录，没有已交付文件、成功退出码或自动重试权限。保留缺口，禁止当作验收通过。普通 `AGENT_BLOCKED` 也可能只有一段不可信说明。
 
+从 0.11.1 起，`host-cli` 的 `deliver` 在 `share=cell` 时可随部分报告附上已通过预检且内容未变的观测文件。报告内的 `partial_returned` 绑定只读 JSON 文件的 SHA-256。新版客户端复核后给出 `report_summary.partial_returned` 和 `returned_path`。旧客户端仍可读取原报告。文件仅供复核，不能晋升为交付物，缺失或篡改返回 `RETURN_UNVERIFIED`。
+
 自 0.9.3 起，受管预览另提供 `deployment.post_delete_statuses`。驱动确认删除后，Host 在同一 HTTPS 路径重复独立 GET，每次间隔约两秒。数组按时间记录 3 到 12 次观测，0 表示未获得有效 HTTP 响应。最后三次必须连续为 404 或 410。中间曾出现 200 或连接异常时，记录会保留。未达到条件时不得交付完成回执。观测只覆盖本次客户端访问的路径和时间，不能证明全球所有节点同时生效。旧版回执可以没有该数组。
 
 ## 可选的单次计划

@@ -267,6 +267,24 @@ struct JobView:View {
                 DisclosureGroup("查看原始观测"){Text(dep.joined(separator:"\n")).font(.callout.monospaced()).textSelection(.enabled)}
             }
         }.panel()
+        if let a=detail?.attachment {
+            VStack(alignment:.leading,spacing:9) {
+                Label(a.partial ? "部分结果 · 任务未完成" : "回传文件",systemImage:"paperclip").font(.headline)
+                if a.verified {
+                    ForEach(a.files.indices,id:\.self){i in
+                        let file=a.files[i]
+                        DisclosureGroup {
+                            Text(verbatim:file.preview).font(.caption.monospaced()).textSelection(.enabled)
+                        } label:{Text(verbatim:"\(file.name) · \(file.size) B")}
+                    }
+                    Text("本机副本校验通过。每个文件最多预览 4000 字符，收件由 DSH 确认。")
+                        .foregroundStyle(.secondary).font(.callout)
+                } else {
+                    Text("回传文件缺失或校验失败，请勿使用。").foregroundStyle(Color.amber)
+                }
+                Text(verbatim:"SHA-256 · "+a.digest).font(.caption.monospaced()).textSelection(.enabled)
+            }.panel()
+        }
         if j.report {
             Label("交付记录只说明 Host 做过什么。业务验收结论由原 DSH 会话给出。",systemImage:"info.circle")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)

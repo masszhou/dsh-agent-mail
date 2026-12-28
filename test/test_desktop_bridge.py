@@ -133,6 +133,21 @@ class DesktopBridge(unittest.TestCase):
         self.assertNotIn(fixture.MARKER, str(detail))
         self.assertEqual(detail["steps"][-1]["digest"], hashlib.sha256(fixture.VERIFY.encode()).hexdigest())
 
+    def test_partial_attachment_verified_and_tamper_hides_preview_not_report(self):
+        self.lab.confirm = False
+        self.lab.precheck = True
+        row = self.host.send(intent="deliver")
+        request = dict(action="detail",id=row["job"])
+        detail = self.wire(request)
+        attachment = detail["attachment"]
+        self.assertTrue(attachment["partial"] and attachment["verified"])
+        self.assertEqual(attachment["files"][0]["preview"],self.host.files["notes.txt"].decode())
+        (self.root/"in"/("delivery-"+row["job"]+".json")).write_text('{"other":"bad value"}')
+        changed = self.wire(request)
+        self.assertFalse(changed["attachment"]["verified"])
+        self.assertEqual(changed["attachment"]["files"],[])
+        self.assertEqual(changed["steps"],detail["steps"])
+
     def test_running_and_waiting_jobs_do_not_claim_a_completed_report(self):
         observed = []
 

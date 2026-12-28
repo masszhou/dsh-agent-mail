@@ -93,6 +93,26 @@ class Vault(unittest.TestCase):
     def call(self, *args, **kwargs):
         return self.wait(self.client(*args, **kwargs))
 
+    def test_path_alias_uses_same_approval_preserves_arguments_and_exit(self):
+        broker = self.start()
+        folder = self.base / "bound tools"
+        broker.install_commands(folder)
+        self.assertEqual(list(folder.iterdir()),[folder/"sample"])
+        script = (folder/"sample").read_text()
+        self.assertNotIn(str(self.cli),script)
+        self.assertNotIn(VALUE,script)
+        def run(*args):
+            return self.wait(subprocess.Popen(["sample",*args],cwd=self.project,
+                env={"PATH":str(folder)},stdout=subprocess.PIPE,stderr=subprocess.PIPE))
+        args = ["args","one two","$(false)","*",""]
+        self.assertEqual(run(*args),(0,"<one two><$(false)><*><>",""))
+        self.assertEqual(self.approvals[0][1],args)
+        self.assertEqual(self.approvals[0][0]["cwd"],"project")
+        self.assertEqual(run("fail")[0],23)
+        self.allowed = False
+        self.assertEqual(run("present")[0],125)
+        self.assertEqual(len(self.calls),2)
+
     def test_validate_normalizes_links_and_rejects_mutable_program(self):
         link = self.base / "link"
         link.symlink_to(self.cli)
