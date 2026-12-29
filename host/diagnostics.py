@@ -83,7 +83,7 @@ def snapshot(root, route):
                 outstanding_windows, cleanup_windows = db.execute("""
                     SELECT COUNT(*), COUNT(CASE WHEN cleanup_due OR expires_at<=?
                         OR state IN ('closing','failed','unknown') THEN 1 END)
-                    FROM test_windows WHERE state!='closed'""", (now(),)).fetchone()
+                    FROM test_windows WHERE state NOT IN ('closed','released_unverified')""", (now(),)).fetchone()
         scopes = grants.records(root, route)
         active = plans.offers(plans.records(root, route, now()), db, now())
     finally:

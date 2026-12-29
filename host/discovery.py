@@ -100,6 +100,9 @@ class Discovery:
                     offers = windows.offers(self.db,scopes,self.clock(),reviews=reviews)
                     if offers:
                         reply["windows"] = offers
+                        released=windows.releases(self.db,scopes)
+                        if released:
+                            reply["window_releases"]=released
                     if reviews:
                         reply["window_review"] = reviews
                 targets = sorted(set(self.route["targets"]) | set(grants) | set(scopes))

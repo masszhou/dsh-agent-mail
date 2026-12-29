@@ -43,7 +43,7 @@ def same_snapshot(router, req, last):
         return True
     if DELEGATE.fullmatch(req["task"])[4]=="open":
         old = windows.lookup(router.db,last["id"])
-        if old is not None and old["state"]=="closed":
+        if old is not None and old["state"] in ("closed","released_unverified"):
             return False
     for _ in range(MAX_REPLIES):
         if last["code"] != "CELL_RESPONDED":

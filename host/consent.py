@@ -194,6 +194,96 @@ def history(root,uid):
     return rows
 
 
+def release_review(root,db,w,record):
+    """Offer an explicit owner decision, never a successful cleanup receipt."""
+    import windows
+    try:
+        if (not record or w["grant"]!=plans.digest(record) or w["state"]!="failed"
+                or w["cleanup_due"]!=0 or w["action"]!="close" or w["launched"]!=1
+                or any(w[k] is not None for k in ("expires_at","hard_end","proof"))
+                or windows.scope_choice(db,w) is not False
+                or not windows.recovery_choice(db,w,w["latest"])
+                or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='window_releases'").fetchone()):
+            return None
+        uid=w["latest"]
+        rows=db.execute("""SELECT t.job,t.action,t.old_state,t.evidence,t.proposed,
+                                  j.state,j.code,j.result,a.grant_id,s.revision
+                           FROM window_turns t LEFT JOIN jobs j ON j.id=t.job
+                           LEFT JOIN agent_runs a ON a.job=t.job LEFT JOIN source_pins s ON s.job=t.job
+                           WHERE t.root=? ORDER BY t.rowid""",(w["id"],)).fetchall()
+        if not rows or rows[0][0]!=w["id"] or rows[-1][0]!=uid:
+            return None
+        for job,action,prior,evidence,proposed,state,code,result,grant,rev in rows:
+            if (action!=("open" if job==w["id"] else "close") or prior not in (None,"unknown","failed")
+                    or evidence is not None or proposed is not None or state!="blocked"
+                    or code!="AGENT_INCOMPLETE" or grant!=w["grant"] or rev!=w["revision"]):
+                return None
+            require(JOB.fullmatch(job))
+            report=read_file(root/"in"/("report-"+job+".json"),8*1024*1024)
+            if hashlib.sha256(report).hexdigest()!=json.loads(result)["report"]:
+                return None
+            doc=decode(report)
+            if (doc["job"]!=job or doc["revision"]!=rev or doc["grant"]!=grant
+                    or doc.get("partial") is not True or doc.get("deployment")):
+                return None
+            if "partial_returned" in doc:
+                attachment=read_file(root/"in"/("delivery-"+job+".json"),4*1024*1024)
+                if hashlib.sha256(attachment).hexdigest()!=doc["partial_returned"]:
+                    return None
+        def audit_rows(job):
+            require(JOB.fullmatch(job))
+            log=root/"private/desktop"/("log-"+job+".jsonl")
+            plans.private(log)
+            return [json.loads(line) for line in read_file(log,4*1024*1024).splitlines()]
+        opening=audit_rows(w["id"])
+        if ([x["code"] for x in opening]!=["WINDOW_SCOPE_DEFAULT","TASK_WINDOW"]
+                or opening[0]["window"]!=w["id"] or any(x["grant"]!=w["grant"] for x in opening)):
+            return None
+        events=audit_rows(uid)
+        approvals=[x for x in events if x["code"]=="WINDOW_RECOVERY_APPROVED"]
+        if (len(approvals)!=1 or approvals[0]["window"]!=w["id"] or approvals[0]["grant"]!=w["grant"]
+                or approvals[0]["revision"]!=w["revision"]):
+            return None
+        last={x["alias"]:x for x in events if x["code"].startswith("CLI ")}
+        config=record["config"]
+        checks=set(config.get("window_checks",()))
+        if approvals[0].get("recovery_digest"):
+            pin=db.execute("SELECT digest FROM window_recovery_pins WHERE job=?",(uid,)).fetchone()
+            offer=recovery_offer(root,config,w["grant"],w["id"])
+            if not pin or not offer or pin[0]!=plans.digest(offer) or pin[0]!=approvals[0]["recovery_digest"]:
+                return None
+            checks.update(b["alias"] for b in offer["bindings"])
+        verified={name for name,x in last.items() if x.get("status_check") is True and
+                  x.get("verified") is True and x.get("result")=="OK" and x.get("exit")==0}
+        if not checks or not checks.issubset(verified):
+            return None
+        return plans.digest([w,[list(r) for r in rows],opening,events])
+    except (ValueError,OSError,KeyError,TypeError,AttributeError,sqlite3.Error,Uncertain,vault.Unavailable):
+        return None
+
+
+def release_unverified(root,request,route):
+    """Free only the slot. Keep all failed jobs, recovery files, permissions and evidence."""
+    from history import open_database
+    from router import UUID
+    import windows
+    require(set(request)=={"action","id","latest","target","revision","grant","review","confirm"}
+            and request["action"]=="release_unverified" and request["confirm"] is True
+            and plans.match(UUID,request["latest"]) and plans.match(KEY.pattern,request["review"]),"STALE")
+    with plans.locked(root),contextlib.closing(open_database(root,UUID)) as db,db:
+        db.execute("BEGIN IMMEDIATE")
+        w=windows.lookup(db,request["latest"])
+        require(w and all(request[k]==w[k] for k in ("id","latest","target","revision","grant")),"STALE")
+        record=grants.records(root,route).get(w["target"])
+        require(release_review(root,db,w,record)==request["review"],"STALE")
+        db.execute("INSERT INTO window_releases VALUES(?,?,?,?,?,?,?)",
+                   (w["id"],w["latest"],w["grant"],w["revision"],w["target"],request["review"],stamp()))
+        require(db.execute("""UPDATE test_windows SET state='released_unverified'
+                              WHERE id=? AND latest=? AND state='failed' AND cleanup_due=0""",
+                           (w["id"],w["latest"])).rowcount==1,"STALE")
+    return {}
+
+
 def task_key(uid):
     require(JOB.fullmatch(uid))
     return hashlib.sha256(("task:"+uid).encode()).hexdigest()

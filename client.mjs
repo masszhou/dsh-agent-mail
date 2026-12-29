@@ -479,6 +479,19 @@ function publicWindowReview(row, windows) {
   })
 }
 
+function publicWindowReleases(row, windows) {
+  if (row.window_releases === undefined) return []
+  const allowed = new Map(windows.map(w => [w.target,w]))
+  requireValid(Array.isArray(row.window_releases) && row.window_releases.length <= allowed.size)
+  return row.window_releases.map(r => {
+    const w = allowed.get(r?.target)
+    requireValid(w && exact(r,['target','id','latest','state']) && allowed.delete(r.target)
+      && r.state === 'released_unverified' && valid(r.id,uuid) && valid(r.latest,uuid) && r.id !== r.latest
+      && ![w.current?.id,w.current?.latest].some(id => id === r.id || id === r.latest))
+    return r
+  })
+}
+
 async function probe(base, args, { signal, timeout = 3500 } = {}) {
   requireValid(args && Object.keys(args).length === 0)
   const id = randomUUID()
@@ -511,6 +524,7 @@ async function probe(base, args, { signal, timeout = 3500 } = {}) {
       const grants = publicGrants(row, access)
       const windows = publicWindows(row, grants)
       const review = publicWindowReview(row, windows)
+      const released = publicWindowReleases(row, windows)
       for (const grant of grants) {
         const entry = access.find(row => row.target === grant.target)
         entry.scope = runtimes[grant.runtime] + ' ' + entry.scope
@@ -519,6 +533,7 @@ async function probe(base, args, { signal, timeout = 3500 } = {}) {
         plans: publicPlans(row, access), grants,
         ...(windows.length ? { windows, window_instructions:windowAdvice } : {}),
         ...(review.length ? { window_review:review } : {}),
+        ...(released.length ? { window_releases:released } : {}),
         ...(grants.some(cellInput) ? { bundle_instructions: bundleInstructions } : {}),
         max_request_bytes: row.max_request_bytes, max_result_bytes: row.max_result_bytes,
         ttl_seconds: row.ttl_seconds }

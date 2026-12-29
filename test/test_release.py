@@ -295,7 +295,7 @@ class Upgrade(unittest.TestCase):
 
     def test_pre_checker_backup_cannot_drop_execution_evidence(self):
         self.switch()
-        backup = self.root / "private/before-0.14.1"
+        backup = self.root / "private/before-0.14.2"
         (backup / "isolated.py").unlink()
         # A legacy doctor can be healthy while its worker drops fields.
         (backup / "mail.py").write_text('print(\'{"binary_executable":true}\')')

@@ -19,12 +19,23 @@ struct ReviewList:View {
                         VStack(alignment:.leading,spacing:10) {
                             Label(w.target+" · "+(w.expired && !s.online ? "已到期，Host 离线" : w.title),systemImage:"exclamationmark.triangle")
                                 .font(.headline).foregroundStyle(Color.amber)
-                            Text(w.state=="failed"
-                                ? "回收未完成。DSH 可关联原窗口再次发起核验与回收，必要时在这里批准。"
-                                : "临时资源可能仍在运行。请确认后台在线，让 DSH 查询这笔委托并核对或重试回收。")
+                            if w.releaseRequest != nil {
+                                Text("未开成，历史证据不全").font(.headline)
+                                Text("上次核验未能确认资源已全部回收。可让 DSH 继续核验，也可保留失败记录并解除项目占用。")
+                            } else {
+                                Text(w.state=="failed"
+                                    ? "回收未完成。DSH 可关联原窗口再次发起核验与回收，必要时在这里批准。"
+                                    : "临时资源可能仍在运行。请确认后台在线，让 DSH 查询这笔委托并核对或重试回收。")
+                            }
                             Text(verbatim:"窗口 "+w.id).font(.caption.monospaced()).textSelection(.enabled)
                             if s.jobs.contains(where:{$0.id==w.latest}) {
-                                Button("查看任务"){model.search="";model.select(w.latest);model.page = .jobs}.buttonStyle(.link)
+                                Button(w.releaseRequest != nil ? "查看上一笔结果":"查看任务"){
+                                    model.search="";model.select(w.latest);model.page = .jobs
+                                }.buttonStyle(.link)
+                            }
+                            if w.releaseRequest != nil {
+                                WindowRelease(w:w){model.invoke($0)}
+                                    .disabled(model.busy || !model.health.isEmpty)
                             }
                         }.panel()
                     }
@@ -41,6 +52,36 @@ struct ReviewList:View {
                     }
                 }.padding(24)
             }
+        }
+    }
+}
+
+struct WindowRelease:View {
+    let w:TestWindow
+    let send:([String:Any])->Void
+    @State private var reviewed:TestWindow?
+    var body:some View {
+        if let reviewed {
+            VStack(alignment:.leading,spacing:10) {
+                if reviewed==w,let request=reviewed.releaseRequest {
+                    Text("在本机解除 "+reviewed.target+" 的窗口占用？").font(.headline)
+                    Text(verbatim:"上一笔委托 "+reviewed.latest).font(.caption.monospaced()).textSelection(.enabled)
+                    Caution(text:"仍未确认回收，云端资源可能存在。此操作不删除任何记录、恢复文件或云端资源。解除后不再自动重试，也不会授权新窗口。")
+                    HStack {
+                        Button("取消",role:.cancel){self.reviewed=nil}
+                        Spacer()
+                        Button("确认解除占用",role:.destructive){
+                            self.reviewed=nil
+                            send(request)
+                        }
+                    }
+                } else {
+                    Caution(text:"窗口或核验证据已变化。请重新查看上一笔结果。")
+                    Button("返回"){self.reviewed=nil}
+                }
+            }
+        } else if w.releaseRequest != nil {
+            Button("保留失败记录，解除占用"){reviewed=w}
         }
     }
 }

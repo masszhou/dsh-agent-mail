@@ -188,6 +188,10 @@ struct JobView:View {
                 Header(name:j.name,hint:j.target+"  ·  "+clockText(j.started,full:true))
                 Badge(title:j.caption,color:j.color)
             }
+            if detail?.released_unverified==true {
+                Label("已解除占用，未确认回收",systemImage:"exclamationmark.triangle")
+                    .font(.headline).foregroundStyle(Color.amber)
+            }
             HStack {
                 Text(j.id).font(.caption.monospaced()).textSelection(.enabled).foregroundStyle(.secondary)
                 Button {

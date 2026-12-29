@@ -1,6 +1,6 @@
 # Agent Mail 文件协议
 
-0.14.1 使用 **v5 发现能力，v2 投递任务和回执**。Cell 根据项目授权选择目标，直接交给 Host 缺少权限或环境的那部分工作。Host 决定源代码、运行环境和权限。消息通过共享目录传递。
+0.14.2 使用 **v5 发现能力，v2 投递任务和回执**。Cell 根据项目授权选择目标，直接交给 Host 缺少权限或环境的那部分工作。Host 决定源代码、运行环境和权限。消息通过共享目录传递。
 
 启用菜单栏审批的目标可处于 `accepted / AWAITING_APPROVAL`。此时已固定 Git 版本，尚未启动 Codex。等待本机决定即可，不重复提交。任务被拒为 `blocked / APPROVAL_DENIED`，审批与固定请求不一致为 `blocked / APPROVAL_INVALID`。执行中的额外请求、许可、工具路径、令牌来源和账号信息只留在 Host；现有 v5 客户端可继续使用原有通知和回执机制。
 
@@ -94,9 +94,11 @@ DSH 工具返回 `jobId` 后结束当前轮，在自动唤醒时用投递 `id` �
 
 每项包含初始时长 `minutes`、含延期总上限 `max_minutes` 和 `expiry="host"`。**开启前告知用户，Mac 离线或缺少许可可能延迟回收。** 这是 Host 调度的到期任务，不能保证云端准时失效。窗口时限从环境就绪起算，独立于每份投递的 `ttl_seconds` 和每轮模型调用时限。
 
-0.14.1 在 v5 握手顶层可返回 `window_review` 数组，按 `target` 和 `grant` 对应窗口。`required` 表示每次开窗需在 Mac 审阅整份申请。`pending` 表示等待审批，`default` 表示项目默认范围，`enabled` 表示本窗口已启用专用授权，旧窗口单次核验授权仅在本次回收时有效。它不能证明凭据或业务验收有效。DSH 无权代批。操作说明、工具清单和凭证引用均保留在 Host。
+0.14.2 在 v5 握手顶层可返回 `window_review` 数组，按 `target` 和 `grant` 对应窗口。`required` 表示每次开窗需在 Mac 审阅整份申请。`pending` 表示等待审批，`default` 表示项目默认范围，`enabled` 表示本窗口已启用专用授权，旧窗口单次核验授权仅在本次回收时有效。它不能证明凭据或业务验收有效。DSH 无权代批。操作说明、工具清单和凭证引用均保留在 Host。
 
-未关闭的窗口另有 `current`，包含 `id`（开启窗口的根执行编号）、`latest`（最新关联执行编号）、`revision`、`state`、`expires_at` 和 `origin`。尚未就绪时截止时间可以是 `null`。只有 `ready` 且未到期时才提供 HTTPS 地址，其余状态为 `null`。客户端发现截止时间已过时也会隐藏地址并标记 `elapsed=true`。
+v5 的可选 `window_releases` 数组只列同目标同项目最近一次由用户明确解除占用的旧记录，字段为 `target`、`id`、`latest`、`state="released_unverified"`。旧操作仍为未完成，不证明已回收，不能续期或重试。没有当前窗口时，用户请求的新测试仍需独立核验现状、确认权限和验证备份恢复能力。
+
+仍占用目标的窗口另有 `current`，包含 `id`（开启窗口的根执行编号）、`latest`（最新关联执行编号）、`revision`、`state`、`expires_at` 和 `origin`。尚未就绪时截止时间可以是 `null`。只有 `ready` 且未到期时才提供 HTTPS 地址，其余状态为 `null`。客户端发现截止时间已过时也会隐藏地址并标记 `elapsed=true`。
 
 ### 委托动作
 

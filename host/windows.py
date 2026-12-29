@@ -23,7 +23,9 @@ def setup(db):
         origin TEXT NOT NULL, minutes INTEGER NOT NULL, max_minutes INTEGER NOT NULL,
         state TEXT NOT NULL, latest TEXT NOT NULL, expires_at TEXT, hard_end TEXT, proof TEXT,
         cleanup_due INTEGER DEFAULT 0);
-      CREATE UNIQUE INDEX IF NOT EXISTS one_window ON test_windows(target) WHERE state!='closed';
+      CREATE TABLE IF NOT EXISTS window_releases(
+        root TEXT PRIMARY KEY, latest TEXT UNIQUE NOT NULL, grant_id TEXT NOT NULL, revision TEXT NOT NULL,
+        target TEXT NOT NULL, review TEXT NOT NULL, stamp TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS window_access(
         root TEXT PRIMARY KEY, grant_id TEXT NOT NULL, elevated INTEGER NOT NULL CHECK(elevated IN (0,1)));
       CREATE TABLE IF NOT EXISTS window_recovery_access(
@@ -34,6 +36,15 @@ def setup(db):
         job TEXT PRIMARY KEY, root TEXT NOT NULL, action TEXT NOT NULL, parent TEXT,
         old_state TEXT, launched INTEGER DEFAULT 0, proposed TEXT, evidence TEXT);
     """)
+    # Replace the old partial index without an interval in which the target is unprotected.
+    # Keep one_window's name so an old installer cannot silently add its old predicate.
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        prior=db.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name='one_window'").fetchone()
+        if prior and "released_unverified" not in prior[0]:
+            db.execute("DROP INDEX one_window")
+        db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_window ON test_windows(target)
+                      WHERE state NOT IN ('closed','released_unverified')""")
 
 
 def _rows(db, condition, args=()):
@@ -52,7 +63,7 @@ def lookup(db,uid):
 
 
 def outstanding(db):
-    return _rows(db,"w.latest=t.job AND w.state!='closed'")
+    return _rows(db,"w.latest=t.job AND w.state NOT IN ('closed','released_unverified')")
 
 
 def recovery_choice(db,w,uid):
@@ -94,6 +105,24 @@ def require_idle(root,target):
 
 def later(stamp, minutes):
     return (datetime.fromisoformat(stamp)+timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def releases(db,scopes):
+    """A previous reservation is history, never a permission or a live URL."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='window_releases'").fetchone():
+        return []
+    result=[]
+    for target,record in scopes.items():
+        config=record["config"]
+        if "window" not in config:
+            continue
+        row=db.execute("""SELECT r.root,r.latest,j.result FROM window_releases r
+            JOIN test_windows w ON w.id=r.root AND w.latest=r.latest AND w.target=r.target
+            JOIN jobs j ON j.id=r.latest WHERE r.target=? AND w.state='released_unverified'
+            ORDER BY r.rowid DESC LIMIT 1""",(target,)).fetchone()
+        if row and json.loads(row[2]).get("project")==config["project"]:
+            result.append(dict(target=target,id=row[0],latest=row[1],state="released_unverified"))
+    return result
 
 
 def offers(db, scopes, now, *, reviews=None):

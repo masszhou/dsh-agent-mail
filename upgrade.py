@@ -24,7 +24,7 @@ import plans
 from router import UUID
 import windows
 
-VERSION = "0.14.1"
+VERSION = "0.14.2"
 BACKUP = "before-" + VERSION
 # The public 0.13.0 installer copied host/*.py without writing a version
 # marker. SHA-256 of the canonical {filename: SHA-256} map at fcc6b5f.
@@ -36,11 +36,11 @@ MODULES = ("windows","codex_settings","appserver","consent","vault","native","pr
 def recovery_upgrade(root, config, count):
     """Only the forward recovery release may carry an idle, failed window."""
     code = root / "bin"
-    if VERSION != "0.14.1" or code.is_symlink() or not code.is_dir():
+    if VERSION != "0.14.2" or code.is_symlink() or not code.is_dir():
         return False
     version = code / ".version"
     if os.path.lexists(version):
-        if read_file(version, 64).strip() not in (b"0.13.0",b"0.14.0"):
+        if read_file(version, 64).strip() not in (b"0.13.0",b"0.14.0",b"0.14.1"):
             return False
     else:
         manifest = {p.name: hashlib.sha256(read_file(p, 1024 * 1024)).hexdigest() for p in code.glob("*.py")}
@@ -88,6 +88,10 @@ def check_rollback(root, candidate):
     if db is None:
         return
     try:
+        if (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='window_releases'").fetchone()
+                and db.execute("SELECT 1 FROM window_releases LIMIT 1").fetchone()
+                and b"released_unverified" not in read_file(candidate/"windows.py",1024*1024)):
+            raise ValueError("Previous Host cannot distinguish a released slot from verified cleanup.")
         if db.execute("SELECT 1 FROM jobs WHERE code IN ('CELL_CHECK_REQUIRED','CELL_INPUT_REQUIRED') LIMIT 1").fetchone():
             raise ValueError("Let the current worker finish outstanding Cell checks before rollback.")
         # 0.5.1 predates the isolated checker and regenerates receipts without

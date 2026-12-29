@@ -1,7 +1,7 @@
 // From the repository root on macOS, compile with
 // scratch=$(mktemp -d)
 // xcrun swiftc -parse-as-library macos/{Model,Views,Review,Grants,Codex}.swift test/window_review.swift -o "$scratch/window-review"
-// Run "$scratch/window-review". The optional --synthetic-snapshot approve|deny
+// Run "$scratch/window-review". The optional --synthetic-snapshot approve|deny|release
 // mode reads one fixture snapshot from stdin and writes one reply to stdout.
 // Nothing is sent to the Host and the actual App is never opened.
 import AppKit
@@ -12,8 +12,10 @@ import SwiftUI
 private final class Buttons {
     var approve:(()->Void)?
     var deny:(()->Void)?
+    var cancel:(()->Void)?
     func record(_ button:PrimitiveButtonStyleConfiguration) {
         if button.role == .destructive {deny=button.trigger}
+        else if button.role == .cancel {cancel=button.trigger}
         else {approve=button.trigger}
     }
 }
@@ -55,21 +57,62 @@ private struct WindowReviewTests {
         return try JSONSerialization.jsonObject(with:data) as! Object
     }
 
+    @MainActor static func release(_ w:TestWindow,cancel:Bool=false,change:TestWindow?=nil)->[Object] {
+        let buttons=Buttons()
+        var sent=[Object]()
+        func card(_ window:TestWindow)->some View {
+            WindowRelease(w:window){sent.append($0)}.buttonStyle(ProbeStyle(buttons:buttons)).frame(width:680)
+        }
+        let view=NSHostingView(rootView:card(w))
+        func render() {
+            view.frame=NSRect(origin:.zero,size:view.fittingSize)
+            view.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until:Date().addingTimeInterval(0.02))
+            view.layoutSubtreeIfNeeded()
+            precondition(view.window==nil)
+        }
+        render()
+        precondition(buttons.approve != nil && buttons.deny==nil)
+        buttons.approve?()
+        render()
+        precondition(sent.isEmpty && buttons.cancel != nil && buttons.deny != nil)
+        if let change {
+            buttons.deny=nil
+            buttons.approve=nil
+            view.rootView=card(change)
+            render()
+            precondition(buttons.deny==nil && buttons.approve != nil)
+        } else if cancel {
+            buttons.cancel?()
+        } else {
+            buttons.deny?()
+        }
+        return sent
+    }
+
     @MainActor static func syntheticSnapshot() {
         do {
             let args=CommandLine.arguments
-            guard args.count==3,args[1]=="--synthetic-snapshot",["approve","deny"].contains(args[2]) else {
+            guard args.count==3,args[1]=="--synthetic-snapshot",["approve","deny","release"].contains(args[2]) else {
                 throw CocoaError(.fileReadUnsupportedScheme)
             }
             let data=FileHandle.standardInput.readDataToEndOfFile()
             let snapshot=try JSONDecoder().decode(Snapshot.self,from:data)
+            if args[2]=="release" {
+                let eligible=snapshot.warnings.filter{$0.releaseRequest != nil}
+                guard eligible.count==1,let w=eligible.first,let result=release(w).first else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject:result,options:.sortedKeys))
+                return
+            }
             guard snapshot.pending.count==1,let r=snapshot.pending.first,
                   let g=snapshot.grants.first(where:{$0.target==r.target && $0.id==r.grant}),
                   case .required=WindowReview(r,grant:g) else {throw CocoaError(.fileReadCorruptFile)}
             let result=try press(r,g,approvalAvailable:true,deny:args[2]=="deny",snapshot:snapshot)
             FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject:result,options:.sortedKeys))
         } catch {
-            FileHandle.standardError.write(Data("Expected one synthetic window review and approve|deny.\n".utf8))
+            FileHandle.standardError.write(Data("Expected one synthetic window review and approve|deny|release.\n".utf8))
             exit(2)
         }
     }
@@ -90,6 +133,23 @@ private struct WindowReviewTests {
                             "expires":"2099-01-01T00:00:00Z","choices":["deny","window"],"allow_tools":true,
                             "scope_review":"open","required_tools":tools,"window":initial]
         func changed(_ object:Object,_ overrides:Object)->Object {object.merging(overrides){_,new in new}}
+        let failed:Object=["id":"old","latest":"last","target":"sample-test","grant":"grant",
+                           "revision":"commit","state":"failed","releasable":"review-1"]
+        let stalled:TestWindow=try decode(failed)
+        let decisions=release(stalled)
+        let expectedRelease:Object=["action":"release_unverified","id":"old","latest":"last","target":"sample-test",
+                                    "grant":"grant","revision":"commit","review":"review-1","confirm":true]
+        precondition(decisions.count==1 && NSDictionary(dictionary:decisions[0]).isEqual(to:expectedRelease))
+        precondition(release(stalled,cancel:true).isEmpty)
+        let newer:TestWindow=try decode(changed(failed,["releasable":"review-2"]))
+        precondition(release(stalled,change:newer).isEmpty)
+        for invalid:Object in [["state":"unknown"],["state":"ready"],["releasable":NSNull()],["releasable":""],
+                               ["grant":NSNull()],["revision":NSNull()]] {
+            let unavailable:TestWindow=try decode(changed(failed,invalid))
+            precondition(unavailable.releaseRequest==nil)
+        }
+        let historical:Detail=try decode(["id":"last","released_unverified":true,"events":[],"steps":[],"context":[],"deployment":[]])
+        precondition(historical.released_unverified==true)
         let g:Grant=try decode(grant)
         let r:Request=try decode(request)
         let expected:Object=["id":"review","nonce":"nonce","action":"answer","choice":"window",
@@ -171,6 +231,6 @@ private struct WindowReviewTests {
         _=try press(r,evidence,approvalAvailable:true)
         _=try press(r,decode(changed(grant,["window_checks":["missing"]])),approvalAvailable:false,deny:true)
         _=try press(r,decode(changed(grant,["window_witnesses":["missing"]])),approvalAvailable:false,deny:true)
-        print("Window review passed: scoped and ordinary opening, recovery, denial, missing fields, follow-ups and presets.")
+        print("Window review passed: opening, recovery, denial, presets, unverified release, cancel and stale evidence.")
     }
 }

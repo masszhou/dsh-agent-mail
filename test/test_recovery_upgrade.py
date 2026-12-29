@@ -31,7 +31,7 @@ class RecoveryUpgrade(unittest.TestCase):
         self.private = self.root / "private"
         self.database = self.private / "mail-v2.sqlite"
         self.grant = self.private / "grants/worker.json"
-        self.backup = self.private / "before-0.14.1"
+        self.backup = self.private / "before-0.14.2"
         # A real 0.13 database has neither one-turn approvals nor status pins.
         with h.worker.db:
             h.worker.db.execute("DROP TABLE window_recovery_access")
@@ -53,7 +53,7 @@ class RecoveryUpgrade(unittest.TestCase):
         self.switch("--rollback", "--check")
         self.switch("--check", ok=True)
         self.switch(ok=True)
-        self.assertEqual(self.version.read_text().strip(), "0.14.1")
+        self.assertEqual(self.version.read_text().strip(), "0.14.2")
         self.assertEqual((self.backup / ".version").read_text().strip(), "0.13.0")
         self.assertEqual({p: p.read_bytes() for p in before}, before)
         self.switch("--rollback", "--check")
@@ -70,18 +70,21 @@ class RecoveryUpgrade(unittest.TestCase):
 
     def test_forward_from_previous_recovery_release(self):
         self.version.write_text("0.14.0\n")
+        self.switch("--check", ok=True)
+        self.version.write_text("0.14.1\n")
         with contextlib.closing(sqlite3.connect(self.database)) as db:
             db.execute("CREATE TABLE window_recovery_access(job TEXT PRIMARY KEY,root TEXT NOT NULL,grant_id TEXT NOT NULL)")
+            db.execute("CREATE TABLE window_recovery_pins(job TEXT PRIMARY KEY,digest TEXT NOT NULL)")
         self.switch("--check", ok=True)
         self.switch(ok=True)
-        self.assertEqual(self.version.read_text().strip(), "0.14.1")
-        self.assertEqual((self.backup / ".version").read_text().strip(), "0.14.0")
+        self.assertEqual(self.version.read_text().strip(), "0.14.2")
+        self.assertEqual((self.backup / ".version").read_text().strip(), "0.14.1")
         self.host.restart()
         self.assertFalse(self.host.worker.db.execute("SELECT * FROM window_recovery_pins").fetchall())
         self.recovery.assert_history_unchanged()
 
     def test_incompatible_source_version_or_modified_grant_is_refused(self):
-        for version in ("0.12.1", "0.14.1", "0.15.0", ""):
+        for version in ("0.12.1", "0.14.2", "0.15.0", ""):
             with self.subTest(version=version):
                 self.version.write_text(version)
                 self.switch("--check")

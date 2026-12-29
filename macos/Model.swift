@@ -60,6 +60,7 @@ struct Detail: Decodable {
     let id: String
     let grant_id: String?
     let window_elevated: Bool?
+    let released_unverified: Bool?
     let steps: [Step]
     let events: [Entry]
     let deployment, context: [String]
@@ -215,11 +216,18 @@ enum WindowReview {
         self = .required(Authorization(scope:w,recovery:mode=="recovery",grant:g,tools:tools,request:r))
     }
 }
-struct TestWindow:Decodable,Identifiable {
+struct TestWindow:Decodable,Identifiable,Equatable {
     let id, latest, target, state:String
     let grant, revision:String?
     let expires_at, hard_end:String?
     let elevated:Bool?
+    let releasable:String?
+    var releaseRequest:[String:Any]? {
+        guard state=="failed",let review=releasable,!review.isEmpty,
+              let grant,!grant.isEmpty,let revision,!revision.isEmpty else {return nil}
+        return ["action":"release_unverified","id":id,"latest":latest,"grant":grant,
+                "target":target,"revision":revision,"review":review,"confirm":true]
+    }
     func matches(_ g:Grant)->Bool {grant==g.id && target==g.target}
     var title:String {
         ["preparing":"准备中","ready":"保留中","unverified":"需重新核验","working":"处理中","closing":"回收中",

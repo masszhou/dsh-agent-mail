@@ -91,9 +91,15 @@ def snapshot(root):
             db.row_factory=sqlite3.Row
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
+            pinned=set()
             for w in windows.outstanding(db):
                 active.append({k:w[k] for k in ("id","target","state","latest","expires_at","hard_end","grant","revision")})
                 active[-1]["elevated"]=windows.scope_choice(db,w,w["latest"] if w["state"]=="closing" else None)
+                if w["state"]=="failed":
+                    review=consent.release_review(root,db,w,records.get(w["target"]))
+                    if review:
+                        active[-1]["releasable"]=review
+                        pinned.add(w["latest"])
                 for item in items:
                     if item["id"]==w["grant"] and item["window"] is not None:
                         key=consent.window_key(item["id"],w)
@@ -111,7 +117,11 @@ def snapshot(root):
                 ORDER BY CASE WHEN j.state IN ('running','dispatching','accepted','needs_decision') THEN 0 ELSE 1 END,
                 j.updated DESC, j.rowid DESC"""):
                 if len(jobs)>=300 and row["state"] not in ("running","dispatching","accepted","needs_decision"):
-                    break
+                    if not pinned:
+                        break
+                    if row["id"] not in pinned:
+                        continue
+                pinned.discard(row["id"])
                 jobs.append(job_summary(row,projects))
     waiting=[]
     if (root/"private/desktop").is_dir():
@@ -198,6 +208,7 @@ def detail(root, uid):
         w=windows.lookup(db,uid)
         elevated=windows.scope_choice(db,w,uid) if w and w["grant"]==grant_id else None
         return dict(codex=facts,attachment=attachment,id=uid,grant_id=grant_id,window_elevated=elevated,events=events,steps=steps,
+                    released_unverified=bool(w and w["state"]=="released_unverified"),
                     context=[plain(s) for s in context],deployment=deployment)
 
 
@@ -213,6 +224,9 @@ def dispatch(root, request):
         return snapshot(root)
     if cmd=="detail":
         return detail(root,request["id"])
+    if cmd=="release_unverified":
+        require(root!=mail.DEFAULT or (root/"bin/consent.py").is_file())
+        return consent.release_unverified(root,request,mail.route_for(root))
     if cmd=="models":
         import appserver
         return dict(models=appserver.models(mail.route_for(root)["binary"]))

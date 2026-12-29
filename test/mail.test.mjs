@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdtemp, mkdir, writeFile, opendir, readdir, readFile, rename, rm, symlink, link } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { mailbox } from '../index.mjs'
@@ -1490,6 +1490,20 @@ test('window review stays bound to a single advertised grant and never accepts p
     [{...review,target:'unknown'}],[{...review,grant:hash('wrong')}],[{...review,state:'unknown'}]])
     await assert.rejects(probe(bad),/INVALID_HANDOFF/)
   await assert.rejects(probe([review],active),/INVALID_HANDOFF/)
+})
+
+test('release history is separate from availability and never carries an address or permissions', async t => {
+  const [dir,box] = await setup(t)
+  const {peer, policy, current} = windowOffer()
+  const row = { target:policy.target, id:current.id, latest:randomUUID(), state:'released_unverified' }
+  const probe = (window_releases, w=policy) => exchange(dir,{...peer, windows:[w],window_releases},box.probe({}))
+  const r = await probe([row])
+  assert.deepEqual(r.window_releases,[row])
+  assert.equal(r.windows[0].current,undefined)
+  for (const bad of [false,null,{},[row,row],[null],[{...row,origin:current.origin}],[{...row,grant:policy.grant}],
+    [{...row,target:'unknown'}],[{...row,latest:row.id}],[{...row,state:'closed'}]])
+    await assert.rejects(probe(bad),/INVALID_HANDOFF/)
+  await assert.rejects(probe([row],{...policy,current}),/INVALID_HANDOFF/)
 })
 
 test('retained requests require a pinned opening and fresh matching latest job, never downgrade or change revision', async t => {
