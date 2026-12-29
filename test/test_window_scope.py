@@ -107,8 +107,13 @@ fi
                                              "mail_cli.py", LIMITED), (125, b""))
         elif active and self.cleanup_calls is not None and host["window"]["action"] == "close":
             self.assertTrue(host["window"]["recovery_only"])
-            self.assertEqual(host["window"]["cleanup_checks"], sorted(self.host.config["window_checks"]))
-            for name, argument in self.cleanup_calls:
+            checks = set(self.host.config.get("window_checks", ()))
+            checks.update(host["window"].get("status_only", ()))
+            self.assertEqual(host["window"]["cleanup_checks"], sorted(checks))
+            for name, argument, *expected_result in self.cleanup_calls:
+                if expected_result:
+                    self.assertEqual(self.invoke(work, env, halt, name, *argument), expected_result[0])
+                    continue
                 observed = self.invoke(work, env, halt, name, argument)
                 if argument=="expired":
                     self.assertEqual(observed, (1, b'{"credential_issue":"OP_ACCOUNT"}\n'))

@@ -351,6 +351,9 @@ def run(binary,work,request,started,stop,progress,*,audit,record,deployment=None
                 host["window"]["cleanup_checks"]=sorted(session.checks)
             if session.witnesses:
                 host["window"]["cleanup_witnesses"]=sorted(session.witnesses)
+            if session.readers:
+                host["window"]["status_only"]=sorted(session.readers)
+                host["window"]["recovery_note"]=session.recovery_note
         cell["prior_turns"]=turn.notes
         witness.domain=turn.row["origin"].removeprefix("https://")
     publication = preview.Publication(driver,preview_domain,public_files,witness) if driver else None
@@ -364,6 +367,10 @@ def run(binary,work,request,started,stop,progress,*,audit,record,deployment=None
                                "Do not retry denied requests or bypass a denial.")
     if broker:
         host["approved_clis"] = broker.instructions
+        if turn and turn.closing and session.readers:
+            host["approved_clis"] += (" For aliases in host.window.status_only the owner approved a "
+                "replacement verifier for this close only. Invoke each with exactly one argument, status. "
+                "No other arguments or actions are permitted. See host.window.recovery_note.")
     if publication:
         host.update(deployment="Temporary public release via the Host's managed publication interface.")
     elif witness and witness.domain:

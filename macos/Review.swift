@@ -199,12 +199,20 @@ struct WindowConsent:View {
             }
             WindowAuthority(g:a.grant,elevated:a.grant.hasWindowBrief,
                             heading:a.recovery ? "原授权范围 · 仅限回收部分" : a.grant.hasWindowBrief ? "本次操作范围" : "项目授权范围")
+            if let pin=r.recovery_review {
+                Label("替代核验工具仅可查询 status，其他工具按回收授权执行",systemImage:"magnifyingglass").font(.headline)
+                Text(verbatim:pin.note).textSelection(.enabled)
+            }
             Text(a.tools.isEmpty ? "本次不预先批准工具" : "一并批准的工具（\(a.tools.count)）").font(.headline)
             ForEach(a.tools){b in
                 VStack(alignment:.leading,spacing:2) {
                     Text(verbatim:b.alias+" · "+b.credentialLabel+(a.grant.cleanupLabel(b.alias).map{" · "+$0} ?? ""))
                         .textSelection(.enabled)
-                    Text(verbatim:b.executable).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                    if let path=r.recovery_review?.readers[b.alias] {
+                        Text(verbatim:"本次仅查询　"+path+" status").font(.caption.monospaced()).textSelection(.enabled)
+                    } else {
+                        Text(verbatim:b.executable).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
                 }
             }
             if !allowed.isEmpty {

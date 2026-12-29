@@ -220,10 +220,48 @@ def required_tools(config):
     return config.get("window_tools",config.get("window_only",[]))
 
 
+def recovery_offer(root,config,token,window_id):
+    """Local replacement status readers. Never change a retained grant or copy secrets."""
+    directory=root/"private/recovery-tools"
+    if not os.path.lexists(directory):
+        return None
+    plans.private(directory,True)
+    path=directory/(config["target"]+".json")
+    if not os.path.lexists(path):
+        return None
+    row=read(path)
+    require(isinstance(row,dict) and set(row)=={"grant","window","note","bindings"},"STALE")
+    if row["grant"]!=token or row["window"]!=window_id:
+        return None
+    note=row["note"]
+    require(isinstance(note,str) and note.strip() and len(note.encode())<=2048 and
+            not INVALID.search(note) and not SENSITIVE.search(note),"STALE")
+    check_options(dict(config["desktop"],bindings=row["bindings"]))
+    original={b["alias"]:b for b in config["desktop"]["bindings"]}
+    require(row["bindings"],"STALE")
+    for b in row["bindings"]:
+        name=b["alias"]
+        require(name in required_tools(config) and original[name]["source"]==b["source"]=="login"
+                and not b["variable"] and not b["reference"] and vault.validate(unpin(b))==unpin(b)
+                and identity(b["executable"])==b["identity"],"STALE")
+    return row
+
+
+def recovery_review(offer):
+    return dict(digest=plans.digest(offer),note=offer["note"],
+                readers={b["alias"]:b["executable"] for b in offer["bindings"]})
+
+
 def _selection(item, reply, config):
     """Validate the entire Host offer. The client cannot compose a different grant."""
     scope=item.get("window")
     review=item.get("scope_review")
+    supplemental=item.get("recovery_review")
+    if supplemental is not None:
+        require(review=="recovery" and isinstance(supplemental,dict)
+                and plans.match(KEY.pattern,supplemental.get("digest")),"STALE")
+    if "recovery_digest" in reply:
+        require(supplemental is not None and reply.get("choice")=="window","STALE")
     if review or (config and "window_brief" in config and item.get("allow_tools")):
         require(review in ("open","recovery") and config and "window_brief" in config
                 and "window" in config and isinstance(scope,dict)
@@ -241,6 +279,9 @@ def _selection(item, reply, config):
                 and len(tools)==len(item["required_tools"]) and all(isinstance(a,str) for a in tools)
                 and set(tools)==set(item["required_tools"]),"STALE")
         approved=dict(confirm=True,activate_window=True)
+        if supplemental is not None:
+            require(reply.get("recovery_digest")==supplemental["digest"],"STALE")
+            approved["recovery_digest"]=supplemental["digest"]
         if "tools" in reply:
             approved["tools"]=tools
         return approved
@@ -346,6 +387,9 @@ def answer(root, request, route):
         require(choice in item["choices"] and alive(root,item["job"],item["kind"],item),"STALE")
         active=grants.active(root,route).get(item["target"])
         require(active and plans.digest(active)==item["grant"],"STALE")
+        if choice!="deny" and "recovery_review" in item:
+            offer=recovery_offer(root,active["config"],item["grant"],item["window"]["id"])
+            require(offer and recovery_review(offer)==item["recovery_review"],"STALE")
         selection=_selection(item,request,active["config"])
         if selection:
             require(set(request)=={"action","id","choice","nonce"}|set(selection)
@@ -413,12 +457,20 @@ def _preflight(router,req,token,config,data,meta):
     can_select=scope and scope["action"]=="open" and not router.db.execute(
         "SELECT launched FROM window_turns WHERE job=?",(uid,)).fetchone()[0]
     review=None
+    extra=None
     if scope and "window_brief" in config:
         import windows
         if can_select:
             review="open"
-        elif scope["action"]=="close" and not windows.activated(router.db,uid,token):
-            review="recovery"
+        elif scope["action"]=="close":
+            turn=windows.lookup(router.db,uid)
+            if not turn["launched"] and turn["old_state"]=="failed":
+                offer=recovery_offer(router.root,config,token,scope["id"])
+                if offer:
+                    extra=recovery_review(offer)
+                    binding["recovery_review"]=extra
+            if extra or not windows.activated(router.db,uid,token):
+                review="recovery"
     if review:
         choices=["deny","window"]
         binding.update(scope_review=review,required_tools=required_tools(config),window=scope,allow_tools=True)
@@ -426,7 +478,7 @@ def _preflight(router,req,token,config,data,meta):
         choices.remove("project")
     if path.exists():
         item=read(path)
-        require(item.get("scope_review")==review,"STALE")
+        require(item.get("scope_review")==review and item.get("recovery_review")==extra,"STALE")
         if review:
             require(item.get("allow_tools") is True and item.get("required_tools")==binding["required_tools"],"STALE")
         if "allow_tools" in item:
@@ -453,8 +505,11 @@ def _preflight(router,req,token,config,data,meta):
         if review=="recovery" and choice!="deny":
             with router.db:
                 router.db.execute("INSERT INTO window_recovery_access VALUES(?,?,?)",(uid,scope["id"],token))
+                if extra:
+                    router.db.execute("INSERT INTO window_recovery_pins VALUES(?,?)",(uid,extra["digest"]))
                 audit(router.root,uid,"WINDOW_RECOVERY_APPROVED",grant=token,window=scope["id"],
-                      revision=meta["revision"],resources=["cli-"+a for a in tools])
+                      revision=meta["revision"],resources=["cli-"+a for a in tools],
+                      recovery_digest=extra["digest"] if extra else None)
         elif tools:
             _permit(router.root,token,scope,uid,meta["revision"],True,tools,"TASK_WINDOW_TOOLS")
         else:
@@ -477,6 +532,8 @@ def _preflight(router,req,token,config,data,meta):
         item["window"]=scope
     if review:
         item.update(scope_review=review,required_tools=binding["required_tools"])
+        if extra:
+            item["recovery_review"]=extra
     if can_select or review:
         item["allow_tools"]=binding["allow_tools"]=True
     item["binding"]=plans.digest(binding)
@@ -531,6 +588,18 @@ class Session:
         self.granted = set(required_tools(config)) if self.recovery else set()
         self.checks = set(config.get("window_checks",())) if self.elevated else set()
         self.witnesses = set(config.get("window_witnesses",())) if self.elevated else set()
+        self.readers={}
+        self.recovery_note=None
+        if self.recovery:
+            pin=router.db.execute("SELECT digest FROM window_recovery_pins WHERE job=?",(uid,)).fetchone()
+            if pin:
+                offer=recovery_offer(self.root,config,token,self.scope["id"])
+                require(offer and plans.digest(offer)==pin[0],"STALE")
+                self.readers={b["alias"]:b for b in offer["bindings"]}
+                self.recovery_note=offer["note"]
+                self.checks.update(self.readers)
+                self.settings=dict(self.settings,bindings=[self.readers.get(b["alias"],b)
+                                   for b in self.settings["bindings"]])
         self.verified = set()
         self.observed_tools = set()
         self.declined = set(self.restricted)
@@ -692,6 +761,9 @@ class Session:
     def authorize(self,binding,args):
         self.tool_request=None
         alias=binding["alias"]
+        if alias in self.readers and args!=["status"]:
+            audit(self.root,self.uid,"RECOVERY_STATUS_ONLY",alias=alias)
+            return False
         if alias in self.declined or not self.current():
             return False
         details=dict(tool=alias,executable=binding['executable'],credential=binding["source"],
@@ -930,6 +1002,7 @@ def window_permit(root,request,route):
 def command(root,request,route):
     action=request["action"]
     require("activate_window" not in request or action=="answer")
+    require("recovery_digest" not in request or action=="answer")
     require(not {"window_only","window_brief","window_tools","window_checks","window_witnesses"}.intersection(request)
             or action=="configure")
     require("tools" not in request or action in ("answer","window_permit"))

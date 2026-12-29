@@ -28,6 +28,8 @@ def setup(db):
         root TEXT PRIMARY KEY, grant_id TEXT NOT NULL, elevated INTEGER NOT NULL CHECK(elevated IN (0,1)));
       CREATE TABLE IF NOT EXISTS window_recovery_access(
         job TEXT PRIMARY KEY, root TEXT NOT NULL, grant_id TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS window_recovery_pins(
+        job TEXT PRIMARY KEY, digest TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS window_turns(
         job TEXT PRIMARY KEY, root TEXT NOT NULL, action TEXT NOT NULL, parent TEXT,
         old_state TEXT, launched INTEGER DEFAULT 0, proposed TEXT, evidence TEXT);

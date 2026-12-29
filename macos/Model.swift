@@ -79,6 +79,11 @@ struct Request: Decodable, Identifiable {
     let allow_tools:Bool?
     let required_tools:[String]?
     let scope_review:String?
+    struct RecoveryReview:Decodable {
+        let digest,note:String
+        let readers:[String:String]
+    }
+    let recovery_review:RecoveryReview?
     func answer(_ choice:String)->[String:Any] {
         ["action":"answer","id":id,"nonce":nonce,"choice":choice]
     }
@@ -164,6 +169,7 @@ enum WindowReview {
             guard grant.hasWindowBrief else {return answer}
             answer["activate_window"]=true
             answer["confirm"]=true
+            if let pin=request.recovery_review {answer["recovery_digest"]=pin.digest}
             if !tools.isEmpty {answer["tools"]=tools.map(\.alias)}
             return answer
         }
@@ -171,7 +177,7 @@ enum WindowReview {
 
     init(_ r:Request,grant g:Grant?) {
         let openTask=r.kind=="task" && r.window?.action=="open"
-        guard openTask || r.allow_tools==true || r.scope_review != nil || r.required_tools != nil
+        guard openTask || r.allow_tools==true || r.scope_review != nil || r.required_tools != nil || r.recovery_review != nil
                 || r.choices==["deny","window"] else {
             self = .ordinary
             return
@@ -181,7 +187,7 @@ enum WindowReview {
             self = .unavailable
             return
         }
-        if g.window_brief==nil && openTask && w.id==r.job && r.scope_review==nil && r.required_tools==nil
+        if g.window_brief==nil && openTask && w.id==r.job && r.scope_review==nil && r.required_tools==nil && r.recovery_review==nil
                 && g.windowTools.isEmpty && g.cleanupTools.isEmpty && (g.window_only ?? []).isEmpty
                 && r.choices.contains("deny") && r.choices.contains("window") && r.choices.contains("task") {
             self = .required(Authorization(scope:w,recovery:false,grant:g,tools:[],request:r))
@@ -200,6 +206,12 @@ enum WindowReview {
         guard tools.count==names.count,g.cleanupTools.isSubset(of:names),
               checks.isSubset(of:tools.filter{$0.source=="login"}.map(\.alias))
         else {self = .unavailable;return}
+        if let pin=r.recovery_review {
+            guard mode=="recovery", !pin.note.isEmpty, !pin.readers.isEmpty,
+                  pin.digest.count==64, pin.digest.allSatisfy({$0.isHexDigit}),
+                  Set(pin.readers.keys).isSubset(of:tools.filter{$0.source=="login"}.map(\.alias)),
+                  pin.readers.values.allSatisfy({$0.hasPrefix("/")}) else {self = .unavailable;return}
+        }
         self = .required(Authorization(scope:w,recovery:mode=="recovery",grant:g,tools:tools,request:r))
     }
 }

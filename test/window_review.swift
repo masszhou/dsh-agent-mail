@@ -104,6 +104,19 @@ private struct WindowReviewTests {
         let cleanup:Request=try decode(recovery)
         let cleanupApproval=try press(cleanup,g,approvalAvailable:true)
         precondition(NSDictionary(dictionary:cleanupApproval).isEqual(to:expected))
+        let digest=String(repeating:"a",count:64)
+        let pin:Object=["digest":digest,"note":"Read-only verifier","readers":["data":"/example/reader"]]
+        let pinned:Request=try decode(changed(recovery,["recovery_review":pin]))
+        let pinnedReply=try press(pinned,g,approvalAvailable:true)
+        precondition(NSDictionary(dictionary:pinnedReply).isEqual(to:changed(expected,["recovery_digest":digest])))
+        let refused=try press(pinned,g,approvalAvailable:true,deny:true)
+        precondition(NSDictionary(dictionary:refused).isEqual(to:rejected))
+        _=try press(decode(changed(request,["recovery_review":pin])),g,approvalAvailable:false,deny:true)
+        for bad:Object in [["digest":"wrong"],["readers":["unknown":"/example/reader"]],
+                           ["note":""],["readers":["data":"relative"]]] {
+            let invalid:Request=try decode(changed(recovery,["recovery_review":changed(pin,bad)]))
+            _=try press(invalid,g,approvalAvailable:false,deny:true)
+        }
 
         let inherited:Grant=try decode(grant.filter{$0.key != "window_tools"})
         let automaticallySelected=try press(decode(changed(request,["required_tools":["data"]])),inherited,approvalAvailable:true)
