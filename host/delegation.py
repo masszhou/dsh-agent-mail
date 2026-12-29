@@ -372,6 +372,15 @@ def _handle(router, req, quota_full, preparation):
             return change("blocked","APPROVAL_DENIED")
         if stop():
             return interrupted()
+        if window and window["action"]=="open" and "window_brief" in config:
+            try:
+                ready=consent.Session(router,uid,token,config,stop).check_open_credentials()
+            except (ValueError,OSError,KeyError,TypeError):
+                return change("blocked","APPROVAL_INVALID")
+            if not ready:
+                return change("blocked","APPROVAL_DENIED")
+            if stop():
+                return interrupted()
     if window and window["action"]!="close" and window["expires_at"] and window["expires_at"]<=router.clock():
         return change("expired","EXPIRED","host")
     with router.db:

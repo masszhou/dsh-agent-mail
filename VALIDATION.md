@@ -1,6 +1,8 @@
-# 0.14.2 验证
+# 0.14.3 验证
 
 ## 限时环境与真人反馈
+
+开窗前额外核对 1Password 超时分支。批准前不读字段。批准后同一引用只预检一次。预检等待时任务应为 `WAITING_TOKEN`，Codex 和部署工具均未启动。继续后复用任务，拒绝或超时后应为零部署、零回收。另测执行期间调用方离开，不得在旧命令失联后重放。回收任务须能独立启动并查看本窗各次执行的 Host 状态，不能把本机进程停止当作云端回收证明。
 
 1. 用没有历史消息的新会话，只给业务目标、测试范围和通过标准。核对首轮模型请求包含插件指南，保存模型自行探测和委托的证据。测试程序不能替模型选目标、调用委托工具或填写反馈。
 2. 核对接收、待审批、工具许可和实际运行。用专用测试条目验证 1Password 的可读性与失效提示。对照项目绑定，区分凭据无法读取、工具拒绝登录与应用访问控制。
@@ -141,7 +143,7 @@ python3 -B test/two_cells.py localhost/example-dsh:latest
 python3 -EsB test/flow.py localhost/example-dsh:latest
 python3 -EsB test/flow.py localhost/example-dsh:latest --live
 npm pack --ignore-scripts
-python3 -EsB test/flow.py localhost/example-dsh:latest --live --package dsh-agent-mail-0.14.2.tgz
+python3 -EsB test/flow.py localhost/example-dsh:latest --live --package dsh-agent-mail-0.14.3.tgz
 ```
 
 第一条使用脚本决策和替代执行器，仍实际运行 DSH 原生工具、任务通知和临时文件发布。加 `--live` 后会通过本机登录的 Codex CLI 调用模型，可能计费。断网 Cell 使用 DSH 原生模型接口和本地适配器选择工具，另一独立的 CLI 进程在 Mac 运行检查。演练不接入生产模型路由。包测试先对照源码逐项核对归档内容，检查 Linux 和 Mac 两侧证据以及切换后的原始字节。测试结束清理临时目录。

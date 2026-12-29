@@ -388,6 +388,31 @@ printf '%s' '{VALUE}'
             self.assertEqual(self.call("anonymous"),(9,"","HTTP 401 Unauthorized\n"))
             broker.recover.assert_not_called()
 
+    def test_timeout_before_open_does_not_expose_a_secret_or_require_a_command(self):
+        with patch.object(vault, "_op_program", return_value=str(self.cli)), \
+                patch.object(vault, "_run", side_effect=vault.Unavailable("TIMEOUT_UNKNOWN")):
+            self.assertEqual(vault.probe_field(REF, lambda: False), "OP_TIMEOUT")
+
+    def test_reader_exited_during_field_review_never_starts_cli(self):
+        self.binding.update(source="op", reference=REF)
+        broker=self.start()
+        proc=self.client("present")
+        def fixed(alias,hint):
+            proc.terminate()
+            proc.wait(timeout=2)
+            return True
+        broker.recover=fixed
+        with patch.object(vault, "_read_op", side_effect=vault.CredentialIssue("OP_TIMEOUT")), \
+                patch.object(vault, "_run") as invoke:
+            end=time.monotonic()+3
+            while not self.reports:
+                broker.poll()
+                self.assertLess(time.monotonic(),end)
+                time.sleep(.005)
+            invoke.assert_not_called()
+        self.assertEqual(self.reports[0]["result"],"CANCELLED")
+        self.assertTrue(self.reports[0]["client_lost_before_start"])
+
     def test_field_fix_retries_only_read_and_preserves_approved_directory(self):
         self.binding.update(source="op",reference=REF)
         broker=self.start()

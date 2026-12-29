@@ -20,7 +20,7 @@ struct ReviewList:View {
                             Label(w.target+" · "+(w.expired && !s.online ? "已到期，Host 离线" : w.title),systemImage:"exclamationmark.triangle")
                                 .font(.headline).foregroundStyle(Color.amber)
                             if w.releaseRequest != nil {
-                                Text("未开成，历史证据不全").font(.headline)
+                                Text(w.elevated==true ? "已授权，开窗中断，回收未核实" : "未开成，历史证据不全").font(.headline)
                                 Text("上次核验未能确认资源已全部回收。可让 DSH 继续核验，也可保留失败记录并解除项目占用。")
                             } else {
                                 Text(w.state=="failed"
@@ -66,6 +66,10 @@ struct WindowRelease:View {
                 if reviewed==w,let request=reviewed.releaseRequest {
                     Text("在本机解除 "+reviewed.target+" 的窗口占用？").font(.headline)
                     Text(verbatim:"上一笔委托 "+reviewed.latest).font(.caption.monospaced()).textSelection(.enabled)
+                    if reviewed.elevated==true {
+                        Text("本窗口曾获得操作权限。本机执行已停止，但仍无法排除中断前发生过外部变更。")
+                            .fontWeight(.semibold)
+                    }
                     Caution(text:"仍未确认回收，云端资源可能存在。此操作不删除任何记录、恢复文件或云端资源。解除后不再自动重试，也不会授权新窗口。")
                     HStack {
                         Button("取消",role:.cancel){self.reviewed=nil}
@@ -255,6 +259,10 @@ struct WindowConsent:View {
                         Text(verbatim:b.executable).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
                     }
                 }
+            }
+            if !a.recovery && a.grant.hasWindowBrief && a.tools.contains(where: {$0.source=="op"}) {
+                Text("批准后先检查上述 1Password 字段能否读取。需要处理时会在启动 Codex 前暂停，不保存检查值。")
+                    .font(.callout).foregroundStyle(.secondary)
             }
             if !allowed.isEmpty {
                 Text("已获许可的其他工具　"+allowed.map(\.alias).joined(separator:"、"))

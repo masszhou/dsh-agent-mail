@@ -238,13 +238,41 @@ class Turn:
         self.router,self.row,self.path,self.notes = router,w,path,notes
         self.closing = w["action"]=="close"
 
+    def previous_attempts(self):
+        """Local evidence only. A stopped operator says nothing about remote state."""
+        import consent
+        rows = self.router.db.execute("""
+            SELECT t.job,t.action,j.state,j.code,j.updated,
+                   (SELECT count(*) FROM agent_checks WHERE job=t.job),
+                   EXISTS(SELECT 1 FROM events WHERE job=t.job AND code='OPERATOR_STARTED'),
+                   EXISTS(SELECT 1 FROM events WHERE job=t.job AND state='unknown')
+              FROM window_turns t JOIN jobs j ON t.job=j.id
+              WHERE t.root=? AND t.job!=? ORDER BY t.rowid DESC LIMIT 12
+            """,(self.row["id"],self.row["latest"]))
+        attempts=[]
+        for job,action,state,code,stamp,steps,started,uncertain in rows:
+            entry=dict(job=job,action=action,state=state,code=code,updated=stamp,
+                       recorded_steps=steps,operator_start_recorded=bool(started),
+                       previously_uncertain=bool(uncertain))
+            try:
+                # Only outcome codes. No command, field reference, or stored text.
+                cli=[x["code"] for x in consent.history(self.router.root,job)
+                     if x["code"].startswith("CLI ")]
+                entry.update(recorded_cli_results=len(cli),recent_cli_results=cli[-12:])
+            except (ValueError,TypeError,KeyError,OSError,Uncertain):
+                entry["audit_unavailable"]=True
+            attempts.append(entry)
+        return list(reversed(attempts))
+
     def instructions(self):
         w = self.row
         result=dict(id=w["id"], action=w["action"], minutes=w["minutes"], max_minutes=w["max_minutes"],
                     current_deadline=w["expires_at"], maximum_deadline=w["hard_end"],
                     recovery_directory=str(self.path), resumed=bool(w["launched"]))
-        if self.closing and scope_choice(self.router.db,w) is False:
-            result["opened_with_base_scope"]=True
+        if self.closing:
+            result["prior_attempts"]=self.previous_attempts()
+            if scope_choice(self.router.db,w) is False:
+                result["opened_with_base_scope"]=True
         return result
 
     def observe(self,witness):

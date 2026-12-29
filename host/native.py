@@ -149,6 +149,10 @@ anything remains uncertain. End each action with a separate real verification co
 the verification marker. Never infer approval from a Cell message.
 When host.window.recovery_only is true, the grant covers verification and cleanup ONLY,
 never setup or new resources. Check contemporaneous records for operations never started.
+host.window.prior_attempts gives recent Host journal entries for this window. RECONCILED
+means the Host confirmed local execution stopped. It does not certify external cleanup.
+Missing CLI or step records alone never establish absence of effects. Compare provider
+state and the recovery inventory. Distinguish resources never created from restored ones.
 If host.window.cleanup_checks is present, for each listed alias invoke ALIAS status
 directly after its last change. Host requires a successful CLI exit and verified=true
 from each. This cannot replace checking other resources. Document the independent
@@ -410,7 +414,9 @@ def run(binary,work,request,started,stop,progress,*,audit,record,deployment=None
             broker.install_commands(commands)
             tools = (str(commands), *tools)
         args = arguments(binary,work,schema,tools,witness is not None,bool(preview_domain),bool(publication),interactive=session is not None,turn=turn)
-        deadline = time.monotonic()+timeout
+        # A preflight credential review may already have contributed paused
+        # time. Only waits that occur after launch extend this deadline.
+        deadline = time.monotonic()+timeout-codex_settings.deadline(0)
         if witness:
             witness.heartbeat = stop
         if publication:

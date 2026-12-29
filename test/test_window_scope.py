@@ -324,6 +324,55 @@ fi
         self.assertEqual([p["host"]["window"]["action"] for p in self.flow.turns], ["open", "close"])
         self.assertEqual(self.briefs(), [EXTRA, EXTRA])
 
+    def interrupted_with_readers(self, calls):
+        h=self.host
+        grants.revoke(h.root, "worker", h.key)
+        h.issue(window_tools=[BASIC,LIMITED],window_checks=[LIMITED],window_witnesses=[BASIC])
+        item=self.ask()
+        self.approve(item)
+        self.flow.crash=True
+        with self.assertRaises(window_tests.fixture.PowerLoss):
+            h.worker.work()
+        self.flow.crash=False
+        self.flow.status="blocked"
+        self.cleanup_calls=calls
+        h.restart()
+        self.assertTrue(h.worker.work())
+        self.assertEqual(self.flow.probe()["state"],"failed")
+        self.assertFalse(bridge.snapshot(h.root)["windows"][0].get("releasable"))
+        root=item["job"]
+        self.assertEqual(h.receipt(root)["state"],"unknown")
+        h.worker.change(root,"cancelled","RECONCILED","none")
+        return root
+
+    def test_owner_can_archive_only_after_stopped_execution_and_independent_checks(self):
+        h=self.host
+        root=self.interrupted_with_readers([(BASIC,"read"),(LIMITED,"status")])
+        w,=bridge.snapshot(h.root)["windows"]
+        self.assertTrue(w["elevated"])
+        self.assertRegex(w["releasable"],r"^[a-f0-9]{64}$")
+        request={k:w[k] for k in ("id","target","latest","grant","revision")}
+        request.update(action="release_unverified",review=w["releasable"])
+        with self.assertRaises(ValueError):
+            bridge.dispatch(h.root,request)
+        self.assertEqual(self.flow.probe()["state"],"failed")
+        receipts=[h.receipt(x) for x in (root,w["latest"])]
+        bridge.dispatch(h.root,dict(request,confirm=True))
+        self.assertIsNone(self.flow.probe())
+        self.assertEqual(receipts,[h.receipt(x) for x in (root,w["latest"])])
+        self.assertEqual(windows.lookup(h.worker.db,root)["state"],"released_unverified")
+        self.assertNotEqual(self.ask("Fresh request")["job"],root)
+
+    def test_interrupted_open_still_needs_all_evidence_and_no_confirmed_cli(self):
+        h=self.host
+        root=self.interrupted_with_readers([(LIMITED,"status")])
+        self.assertFalse(bridge.snapshot(h.root)["windows"][0].get("releasable"))
+        self.cleanup_calls=[(BASIC,"read"),(LIMITED,"status")]
+        self.flow.send("close",self.flow.probe()["latest"])
+        self.assertTrue(bridge.snapshot(h.root)["windows"][0].get("releasable"))
+        consent.audit(h.root,root,"CLI fixture-admin · OK · exit 0",alias=LIMITED,result="OK",exit=0)
+        self.assertFalse(bridge.snapshot(h.root)["windows"][0].get("releasable"))
+
     def test_denial_and_timeout_of_additional_tool_override_model_success(self):
         h = self.host
         item = self.ask()

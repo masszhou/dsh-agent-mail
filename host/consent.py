@@ -30,6 +30,7 @@ OP_REMEDY = {
     "OP_ACCOUNT": "请检查 Mac 钥匙串是否解锁、服务账号令牌是否有效，以及它能否访问下方保险库。无需修改业务密码。",
     "OP_UNLOCK": "请打开并解锁 1Password，确认已登录并允许 CLI 访问。",
     "OP_FIELD": "指定字段不可用。请在 1Password 中检查保险库、条目名称和字段，补齐或更新有效内容。",
+    "OP_TIMEOUT": "1Password CLI 读取超时。请检查 Mac 有没有待确认的系统访问提示，核对来源及 1Password 连接后继续。超时不能说明密码有误。",
     "OP_UNAVAILABLE": "暂时无法读取字段。请核对 1Password 的 CLI 集成、访问权限和连接。",
     "OP_REJECTED": "工具返回了凭证拒绝信息。请核对下方条目的账号与目标是否匹配，必要时在 1Password 中更新字段。",
 }
@@ -194,6 +195,54 @@ def history(root,uid):
     return rows
 
 
+def interrupted_open_review(root,db,w,record,rows,audit_rows):
+    """A stopped, never handed-over attempt may need an owner decision.
+
+    A cancelled call is not proof of no effects. Require independent checks
+    after the last interruption and retain the original failed evidence.
+    """
+    config=record["config"]
+    checks=set(config.get("window_checks",()))
+    witnesses=set(config.get("window_witnesses",()))
+    if not checks or not witnesses or rows[0][6]!="RECONCILED" or rows[-1][6]!="AGENT_INCOMPLETE":
+        return None
+    audits=[]
+    last={}
+    observed=set()
+    for row in rows:
+        job=row[0]
+        events=audit_rows(job)
+        audits.append(events)
+        calls=[e for e in events if e["code"].startswith("CLI ")]
+        if row[6]=="RECONCILED":
+            # Only a local stopped-worker assertion can settle an interrupted
+            # execution. Never use a later 404 as a substitute.
+            if not db.execute("SELECT 1 FROM events WHERE job=? AND state='unknown'",(job,)).fetchone():
+                return None
+            if any(e.get("result")!="CANCELLED" or e.get("exit") is not None for e in calls):
+                return None
+            last.clear()
+            observed.clear()
+        else:
+            for e in calls:
+                if e.get("result") not in ("OK","CLI_FAILED") or type(e.get("exit")) is not int:
+                    return None
+                last[e["alias"]]=e
+                if e["result"]=="OK" and e["exit"]==0:
+                    observed.add(e["alias"])
+    activation=[e for e in audits[0] if e["code"]=="WINDOW_SCOPE_ENABLED"]
+    if (len(activation)!=1 or activation[0].get("grant")!=w["grant"] or
+            activation[0].get("revision")!=w["revision"] or activation[0].get("window")!=w["id"]):
+        return None
+    if not witnesses.issubset(observed):
+        return None
+    for alias in checks:
+        e=last.get(alias,{})
+        if e.get("status_check") is not True or e.get("verified") is not True or e.get("exit")!=0:
+            return None
+    return plans.digest(["interrupted",w,[list(r) for r in rows],audits])
+
+
 def release_review(root,db,w,record):
     """Offer an explicit owner decision, never a successful cleanup receipt."""
     import windows
@@ -201,9 +250,10 @@ def release_review(root,db,w,record):
         if (not record or w["grant"]!=plans.digest(record) or w["state"]!="failed"
                 or w["cleanup_due"]!=0 or w["action"]!="close" or w["launched"]!=1
                 or any(w[k] is not None for k in ("expires_at","hard_end","proof"))
-                or windows.scope_choice(db,w) is not False
-                or not windows.recovery_choice(db,w,w["latest"])
                 or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='window_releases'").fetchone()):
+            return None
+        elevated=windows.scope_choice(db,w)
+        if elevated is None or (not elevated and not windows.recovery_choice(db,w,w["latest"])):
             return None
         uid=w["latest"]
         rows=db.execute("""SELECT t.job,t.action,t.old_state,t.evidence,t.proposed,
@@ -215,10 +265,13 @@ def release_review(root,db,w,record):
             return None
         for job,action,prior,evidence,proposed,state,code,result,grant,rev in rows:
             if (action!=("open" if job==w["id"] else "close") or prior not in (None,"unknown","failed")
-                    or evidence is not None or proposed is not None or state!="blocked"
-                    or code!="AGENT_INCOMPLETE" or grant!=w["grant"] or rev!=w["revision"]):
+                    or evidence is not None or proposed is not None or grant!=w["grant"] or rev!=w["revision"]):
                 return None
             require(JOB.fullmatch(job))
+            if elevated and state=="cancelled" and code=="RECONCILED" and result is None:
+                continue
+            if state!="blocked" or code!="AGENT_INCOMPLETE":
+                return None
             report=read_file(root/"in"/("report-"+job+".json"),8*1024*1024)
             if hashlib.sha256(report).hexdigest()!=json.loads(result)["report"]:
                 return None
@@ -235,6 +288,8 @@ def release_review(root,db,w,record):
             log=root/"private/desktop"/("log-"+job+".jsonl")
             plans.private(log)
             return [json.loads(line) for line in read_file(log,4*1024*1024).splitlines()]
+        if elevated:
+            return interrupted_open_review(root,db,w,record,rows,audit_rows)
         opening=audit_rows(w["id"])
         if ([x["code"] for x in opening]!=["WINDOW_SCOPE_DEFAULT","TASK_WINDOW"]
                 or opening[0]["window"]!=w["id"] or any(x["grant"]!=w["grant"] for x in opening)):
@@ -893,6 +948,46 @@ class Session:
             self.failures.add("DENIED")
         return value
 
+    def check_open_credentials(self):
+        """Check only the fields explicitly approved for this new window.
+
+        Complete any owner interaction before the dispatch fence. No shell,
+        command timeout, or external resource exists while the owner responds.
+        Never gate cleanup on the availability of a different resource.
+        """
+        if not (self.scope and self.scope["action"]=="open" and self.elevated):
+            return True
+        bindings={b["alias"]:b for b in self.settings["bindings"]}
+        key=window_key(self.token,self.scope)
+        seen=set()
+        self.deadline=time.monotonic()+codex_settings.options()["minutes"]*60
+        for alias in required_tools(self.config):
+            binding=bindings[alias]
+            if binding["source"]!="op" or binding["reference"] in seen:
+                continue
+            require(vault.validate(unpin(binding))==unpin(binding),"STALE")
+            seen.add(binding["reference"])
+            while True:
+                if (self.stop() or not self.current() or
+                        time.monotonic()>=codex_settings.deadline(self.deadline) or
+                        not remember(self.root,key,"cli-"+alias) or
+                        binding["identity"]!=identity(binding["executable"])):
+                    return False
+                reason=vault.probe_field(binding["reference"],self.stop)
+                if reason is None:
+                    if not self.current() or not remember(self.root,key,"cli-"+alias):
+                        return False
+                    audit(self.root,self.uid,"OP_FIELD_READY",alias=alias)
+                    break
+                if reason not in OP_REMEDY:
+                    return False
+                audit(self.root,self.uid,reason,alias=alias)
+                choice,_=self.request("credential","请检查 1Password · "+alias,
+                    OP_REMEDY[reason]+"\n开窗前检查。尚未启动 Codex 或执行部署。继续后会在原任务中重新检查。",["deny","once"],alias)
+                if choice!="once":
+                    return False
+        return True
+
     def recover(self,alias,reason):
         # The local App resolves the item name from its pinned project settings.
         # Never put a field reference, CLI diagnostic or token in the request.
@@ -924,6 +1019,8 @@ class Session:
                 self.verified.discard(alias)
         if event["result"] not in ("OK","CLI_FAILED"):
             self.failures.add(event["result"])
+        if event.get("client_lost_before_start"):
+            audit(self.root,self.uid,"CLI_CLIENT_LOST_BEFORE_START",alias=alias)
         code="CLI "+event["alias"]+" · "+event["result"]
         if event.get("exit") is not None:
             code+=" · exit "+str(event["exit"])

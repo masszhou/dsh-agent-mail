@@ -42,6 +42,12 @@ class _PolicyMismatch(Uncertain):
     pass
 
 
+class _RuntimeFailure(Uncertain):
+    """Local audit code only. Never include a server message or command."""
+    def __init__(self, reason):
+        self.reason = reason
+
+
 def _check(halt, deadline):
     if time.monotonic() >= codex_settings.deadline(deadline) or halt():
         raise _Stopped()
@@ -79,7 +85,8 @@ def _lines(process, halt, deadline, maximum):
                 if line.strip():
                     yield line
             _require(len(buf) <= _MAX_LINE)
-        _require(not buf.strip())
+        if buf.strip():
+            raise _RuntimeFailure("STREAM_TRUNCATED")
 
 
 def _display(binary, command, env, work, halt, deadline):
@@ -305,8 +312,13 @@ class _Session:
         else:
             # The server emits null for successful commands with no stdout/stderr.
             output = item.get("aggregatedOutput")
-            _require(item["status"] in ("failed", "completed") and type(item.get("exitCode")) is int
-                     and (output is None or isinstance(output, str)))
+            _require(item["status"] in ("failed", "completed"))
+            code = item.get("exitCode")
+            if code is None:
+                raise _RuntimeFailure("COMMAND_EXIT_MISSING")
+            if type(code) is not int or not 0 <= code <= 255:
+                raise _RuntimeFailure("COMMAND_EXIT_INVALID")
+            _require(output is None or isinstance(output, str))
             self.commands.append(dict(type="item.completed", item=dict(command, status=item["status"],
                                       exit_code=item["exitCode"], aggregated_output=output or "")))
             self.unverified = False  # The consumer still requires its exact independent marker.
@@ -376,13 +388,14 @@ class _Session:
                 raise Uncertain()
         elif method == "turn/completed":
             _require(self.phase == "running" and params["threadId"] == self.thread
-                     and params["turn"]["id"] == self.turn and not self.pending
-                     and not self.reviews and not self.tools and params["turn"]["status"] == "completed"
-                     and not params["turn"].get("error"))
+                     and params["turn"]["id"] == self.turn)
+            if params["turn"]["status"] != "completed" or params["turn"].get("error"):
+                raise _RuntimeFailure("TURN_FAILED")
+            _require(not self.pending and not self.reviews and not self.tools)
             self.phase = "finished"
             yield {"type": "turn.completed"}
         elif method == "error" and not params.get("willRetry"):
-            raise Uncertain()
+            raise _RuntimeFailure("TURN_ERROR")
 
 
 def events(args, env, work, prompt, schema, halt, deadline, review, mode, observed=None, *, allow_mcp=False):
@@ -412,15 +425,24 @@ def events(args, env, work, prompt, schema, halt, deadline, review, mode, observ
                     yield from session.read(decode(line))
                     if session.phase == "finished":
                         return
-                raise Uncertain()
+                raise _RuntimeFailure("STREAM_CLOSED")
             finally:
                 _terminate(proc)
     except _Stopped:
         raise
     except (Uncertain, OSError, ValueError, TypeError, IndexError, KeyError, AttributeError,
             subprocess.SubprocessError, StopIteration) as error:
-        if observed and (session is None or session.phase in ("initialize", "thread")):
-            reason = "POLICY_MISMATCH" if isinstance(error, _PolicyMismatch) else "STARTUP_FAILED"
+        if observed:
+            if session is None or session.phase in ("initialize", "thread"):
+                reason = "POLICY_MISMATCH" if isinstance(error, _PolicyMismatch) else "STARTUP_FAILED"
+            elif session.phase in ("turn", "pending"):
+                reason = "TURN_START_FAILED"
+            elif isinstance(error, _RuntimeFailure):
+                reason = error.reason
+            elif isinstance(error, (BrokenPipeError, ConnectionResetError)):
+                reason = "STREAM_CLOSED"
+            else:
+                reason = "STREAM_INVALID"
             observed("agentMail/runtimeUnavailable", dict(reason=reason))
         raise Uncertain() from None
 

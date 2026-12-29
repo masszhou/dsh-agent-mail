@@ -118,6 +118,10 @@ class WindowFlow(unittest.TestCase):
         self.assertEqual(self.send("extend",extension["id"])["code"],"DELEGATION_DENIED")
         h.restart()
         close=self.send("close",extension["id"])
+        ledger=self.turns[-1]["host"]["window"]["prior_attempts"]
+        self.assertEqual([a["job"] for a in ledger],[root,second["id"],extension["id"]])
+        self.assertTrue(all(a["operator_start_recorded"] and a["recorded_steps"] for a in ledger))
+        self.assertNotIn("User saw a problem",json.dumps(ledger))
         self.assertEqual(self.proof(close)["withdrawn_status"],404)
         self.assertIsNone(self.probe())
         self.assertEqual(len({p["host"]["preview_origin"] for p in self.turns}),1)
@@ -307,6 +311,9 @@ class WindowFlow(unittest.TestCase):
         self.assertFalse(self.host.worker.work())
         self.after=410
         row=self.send("close",reply["id"])
+        prior=self.turns[-1]["host"]["window"]["prior_attempts"][-1]
+        self.assertEqual((prior["job"],prior["state"],prior["previously_uncertain"]),
+                         (reply["id"],"unknown",True))
         self.assertEqual(self.proof(row)["withdrawn_status"],410)
         self.assertIsNone(self.probe())
 

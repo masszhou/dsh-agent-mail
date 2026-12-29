@@ -332,8 +332,10 @@ def _read_op(reference, stop):
     except OSError:
         _require(not stop.is_set(), "CANCELLED")
         raise CredentialIssue("OP_CLI") from None
-    except Unavailable:
+    except Unavailable as issue:
         _require(not stop.is_set(), "CANCELLED")
+        if str(issue) == "TIMEOUT_UNKNOWN":
+            raise CredentialIssue("OP_TIMEOUT") from None
         raise CredentialIssue("OP_UNAVAILABLE") from None
     _require(not stop.is_set(), "CANCELLED")
     if code:
@@ -344,6 +346,29 @@ def _read_op(reference, stop):
         return _token(raw.decode())
     except (UnicodeError, Unavailable):
         raise CredentialIssue("OP_FIELD") from None
+
+
+def probe_field(reference, halt):
+    """Pre-dispatch check. The worker returns no field value or raw exception."""
+    stopped = threading.Event()
+
+    def probe():
+        try:
+            _read_op(reference, stopped)
+        except CredentialIssue as issue:
+            return issue.hint
+        return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(probe)
+        try:
+            while not future.done():
+                if halt():
+                    raise Unavailable("CANCELLED")
+                concurrent.futures.wait([future], timeout=.15)
+            return future.result()
+        finally:
+            stopped.set()
 
 
 def check_op(reference, expected=None):
@@ -715,12 +740,14 @@ class Broker:
             result = future.result()
             alias = event["alias"]
             if isinstance(result, str):
+                event["client_lost_before_start"]=True
                 _connected(reply, self.stop)
                 if self.recover is None:
                     raise Unavailable("AUTH_REQUIRED")
                 if self.recover(alias, result) is not True:
                     raise Unavailable("DENIED")
                 _connected(reply, self.stop)
+                del event["client_lost_before_start"]
                 _require(_identity(self.bindings[alias]["executable"]) == self.pins[alias], "CLI_CHANGED")
                 self._submit(reply, event, folder, args)
                 folder = None
@@ -759,6 +786,8 @@ class Broker:
             if folder is not None:
                 os.close(folder)
             self.reviewing = False
+        if result[0]!="CANCELLED" or self.stop.is_set():
+            event.pop("client_lost_before_start", None)
         self._record(reply, event, result)
 
     def poll(self):
