@@ -1,6 +1,6 @@
 # Agent Mail 文件协议
 
-0.11.0 使用 **v5 发现能力，v2 投递任务和回执**。Cell 根据项目授权选择目标，直接交给 Host 缺少权限或环境的那部分工作。Host 决定源代码、运行环境和权限。消息通过共享目录传递。
+0.12.0 使用 **v5 发现能力，v2 投递任务和回执**。Cell 根据项目授权选择目标，直接交给 Host 缺少权限或环境的那部分工作。Host 决定源代码、运行环境和权限。消息通过共享目录传递。
 
 启用菜单栏审批的目标可处于 `accepted / AWAITING_APPROVAL`。此时已固定 Git 版本，尚未启动 Codex。等待本机决定即可，不重复提交。任务被拒为 `blocked / APPROVAL_DENIED`，审批与固定请求不一致为 `blocked / APPROVAL_INVALID`。执行中的额外请求、许可、工具路径、令牌来源和账号信息只留在 Host；现有 v5 客户端可继续使用原有通知和回执机制。
 
@@ -12,13 +12,14 @@ Node 22.13+ 可直接导入 `dsh-agent-mail/mailbox`。下例只探测，不投�
 import { mailbox } from 'dsh-agent-mail/mailbox'
 const box = mailbox('/run/agent-mail', { requireReadOnlyInbox: true })
 const peer = await box.probe({})
-console.log(peer.state, peer.protocol, peer.access, peer.grants)
+console.log(peer.state, peer.protocol, peer.access, peer.grants, peer.windows)
 ```
 
 | 用途 | DSH 工具 | Node 客户端 |
 | --- | --- | --- |
 | 查能力 | `handoff_probe` | `box.probe({})` |
-| 委托项目内的工作 | `handoff_delegate` | `box.delegate({target, grant, intent, task, context})`，可另带 `revision` 或 `bundle` |
+| 查历史 | `handoff_history` | `box.history({})`，可选 `target`、`offset` |
+| 委托项目内的工作 | `handoff_delegate` | `box.delegate({target, grant, intent, task, context})`，可另带 `revision` 或 `bundle`，限时窗口另用 `window`、`parent` |
 | 补充 Host 所需事实 | `handoff_respond` | `box.respond({id, reply})` |
 | 收取结果 | `handoff_status` | `box.status({id})` |
 | 触发可选的单次计划 | `handoff_run` | `box.run({target, plan})` |
@@ -26,7 +27,18 @@ console.log(peer.state, peer.protocol, peer.access, peer.grants)
 | 使用普通路由 | `handoff_submit` | `box.submit({target, task, context})` |
 | 明确重做普通任务 | `handoff_retry` | `box.retry({id})` |
 
-DSH 工具返回 `jobId` 后结束当前轮，在自动唤醒时用投递 `id` 收件。独立客户端自行保存投递编号、轮询和处理超时。[Python 示例](examples/mailbox_peer.py) 仅演示 v2 普通路由，需要 Python 3.11+。v5 需要两端为 0.9.0 或更高版本。
+DSH 工具返回 `jobId` 后结束当前轮，在自动唤醒时用投递 `id` 收件。独立客户端自行保存投递编号、轮询和处理超时。[Python 示例](examples/mailbox_peer.py) 仅演示 v2 普通路由，需要 Python 3.11+。v5 基础能力需要两端为 0.9.0 或更高版本。保留环境和接续窗口需要两端为 0.12.0 或更高版本。
+
+## 新会话与接续
+
+插件把委托指南注册到 `handoff_probe` 的 `guidance.text`。DSH 为能使用该工具的新会话自动加载指南。无需复制说明、预设具体任务或手动转发。
+
+1. 在 Cell 内完成可做的开发和核验。需要 Host 的工具、设备、凭证或部署环境时，在已有授权内先探测，再按项目、版本和目标委托。用户只要求探测或讨论时不投递。
+2. 说明目标、限制、可复核的验收标准和所需证据。需要结果文件时，首次委托就选择支持 `share=cell` 的 `deliver`。等待期间只转达进度。缺少能力时说明缺口，不用文字答复代替执行。
+3. 收件后复核版本、命令、附件和未达成的条件。人工测试需要可保留的入口。告诉用户地址、步骤、预期结果和截止时间，等待用户直接在 DSH 反馈。不要代替用户确认或把未反馈当作通过。
+4. 换会话或收到反馈后，先查 `handoff_history` 和最新 `handoff_probe`。用 `handoff_status({id, watch:true})` 在当前会话观察仍在进行的投递。已完成的轮次按证据复核，后续工作按窗口规则关联。切换会话不会自动转移通知。
+
+`handoff_history` 只读同一信箱中的投递和回执元数据，不调用 Host、启动观察或返回正文、命令、凭证与地址。首页扫描完整发件目录，可按目标别名 `target` 筛选。按更新时间倒序、同一秒按投递编号升序排列，每页至多 12 条。保持筛选条件，用 `next_offset` 作为下一次的 `offset`，直到没有下一页。翻页时客户端可复用最近 60 秒内的一批元数据。信箱有变化时用 `offset=0` 重新扫描，按投递编号去重。`skipped` 非零或 `truncated=true` 表示结果不完整。列表只帮助定位，不能单独证明任务完成、当前授权或资源状态。
 
 ## 文件与信任
 
@@ -54,7 +66,7 @@ DSH 工具返回 `jobId` 后结束当前轮，在自动唤醒时用投递 `id` �
 | 2 | 普通目标。已知模式有 `text-only`、`files-read`、`isolated-check`、`evidence-only`。旧 Host 未声明权限时客户端标记为 `unknown` |
 | 3 | 增加单次计划 `plans` 和模式 `host-verify`、`host-release`。0.7 Host 没有可用计划时可能选择 2 |
 | 4 | 增加持久项目授权 `grants` 和模式 `host-agent`。v4 看不到要求 `report=true` 的授权 |
-| 5 | 增加 `host-cli`、Git 输入、执行报告和可选临时部署。若没有授权，`grants` 为空数组 |
+| 5 | 增加 `host-cli`、Git 输入、执行报告和可选临时部署。若没有授权，`grants` 为空数组。0.12.0 另可在握手顶层声明 `windows` |
 
 `access` 与 `targets` 按下标对应。探测不公开路径、文件列表、命令、授权说明、镜像 ID 或凭据。`busy` 仅反映采样时状态。`reachable` 只证明信箱双向可达，无法判断模型登录、镜像或项目是否可用。
 
@@ -73,8 +85,47 @@ DSH 工具返回 `jobId` 后结束当前轮，在自动唤醒时用投递 `id` �
 - Host 需要 Cell 补充事实时返回 `blocked / CELL_INPUT_REQUIRED`。读取 `cell_request`，只对原目标提供实际证据。工具参数 `id` 是当前投递编号，客户端把它转换为 `respond:<grant>:<parent_job>`，信封 `context` 仅含一段回复。每次提问只接受一次有效回复，最多两轮。沿用原意图、授权及快照，项目变化时停止。
 - 原投递更新为 `CELL_RESPONDED`，`continuation` 指向后续投递。查看后续结果，不再回复同一提问。若原会话缺少观察任务，可用 `handoff_status({id: continuation, watch: true})`。
 - 完成码 `AGENT_EXECUTED` 对应检查，`AGENT_DELIVERED` 对应本地交付。客户端将结构化结果解析为 `evidence`，包含 `target`、`grant`、`project`、`intent`、`runtime`、`snapshot`、`commands`、`trace`、`summary`。交付另有 `artifact` 摘要。补充请求使用同样的基本字段。摘要文字最多 1100 个 UTF-8 字节。
-- 原生 CLI 和离线 Linux 的完成、追问及部分结果均要求 `cleanup=removed`，表示 Host 清理了临时工作区或容器。部署回收另查 `deployment`。只有 `share=cell` 的成功交付带有 `returned`，对应 `in/delivery-<job>.json` 的原始字节 SHA-256。客户端复核后给出 `returned_path`。文件缺失或不一致返回 `RETURN_UNVERIFIED`，禁止重发。
+- 原生 CLI 和离线 Linux 的普通完成、追问及部分结果使用 `cleanup=removed`，表示 Host 清理了临时工作区或容器。成功保留环境或窗口任务只返回部分结果时使用 `cleanup=workspace_removed`，不代表远端资源已回收。部署回收另查 `deployment`。只有 `share=cell` 的成功交付带有 `returned`，对应 `in/delivery-<job>.json` 的原始字节 SHA-256。客户端复核后给出 `returned_path`。文件缺失或不一致返回 `RETURN_UNVERIFIED`，禁止重发。
 - `commands` 记录命令数量，`trace` 是执行记录摘要。完成时 `check_exit=0` 表示执行器观察到最后的验证成功。早期尝试可能失败，仍须核对项目快照和未覆盖的验收条件。
+
+## 限时窗口
+
+`windows` 只列出明确启用[限时保留](GRANTS.md#限时保留环境)的原生远程部署授权。按 `target` 和 `grant` 与 `grants[].target`、`grants[].id` 配对。`staging=true`、`remote=true` 或协议 5 单独都不能授权保留。没有相应条目时，不能用普通部署替代真人验收。
+
+每项包含初始时长 `minutes`、含延期总上限 `max_minutes` 和 `expiry="host"`。**开启前告知用户，Mac 离线或缺少许可可能延迟回收。** 这是 Host 调度的到期任务，不能保证云端准时失效。窗口时限从环境就绪起算，独立于每份投递的 `ttl_seconds` 和每轮模型调用时限。
+
+未关闭的窗口另有 `current`，包含 `id`（开启窗口的根执行编号）、`latest`（最新关联执行编号）、`revision`、`state`、`expires_at` 和 `origin`。尚未就绪时截止时间可以是 `null`。只有 `ready` 且未到期时才提供 HTTPS 地址，其余状态为 `null`。客户端发现截止时间已过时也会隐藏地址并标记 `elapsed=true`。
+
+### 委托动作
+
+沿用 `handoff_delegate`。普通委托省略 `window` 和 `parent`，严格参数模式可传空字符串。窗口内每次操作都产生独立投递和执行证据。同一目标只允许一个未关闭窗口。
+
+| `window` | 需要的参数和行为 |
+| --- | --- |
+| `open` | 指定完整 Git `revision`，不带 `parent`。Host 分配临时地址、准备环境并独立验证 |
+| `continue` | 用户反馈后继续诊断或核验。引用刚探测到的 `current.latest`，保留原截止时间 |
+| `extend` | 按用户请求延期。引用 `current.latest`，成功后从原截止时间增加 `minutes`，最多延至首次就绪后的 `max_minutes` |
+| `close` | 测试结束或需要回收时引用 `current.latest`。要求 Host 撤回入口并核对全部临时变更 |
+
+后续三种动作把 `current.latest` 作为 `parent`，同一授权、地址和提交保持不变。客户端省略后续 `revision` 时从最新探测补齐。不要传 `jobId`、重复投递的别名或较早的父编号。需要切换提交时先完成回收。窗口操作不使用 `bundle`、`previous` 或 `handoff_respond`。
+
+原始信封的 `task` 编码为 `delegate:<grant>:<intent>:<revision>:open` 或 `delegate:<grant>:<intent>:<revision>:<action>:<parent>`。自然语言目标仍在 `context[0]`。Host 从固定版本恢复工作副本，提供私有恢复目录和最近几轮的目标、观察摘要。每轮分别核验来源、执行授权和结果。
+
+### 状态与证据
+
+| 窗口状态 | 接续规则 |
+| --- | --- |
+| `preparing`、`working` | 正在准备或处理后续任务，查看最新投递并等待通知 |
+| `ready` | 核对当前版本、地址、截止时间和对应执行证据，再交给用户。收到反馈后可继续、延期或关闭 |
+| `unverified` | 上一轮接续未取得有效证明，隐藏旧地址，原期限不变。到期前可 `continue` 复查或 `close` 回收，通过复查后才能延期 |
+| `closing` | 已进入回收流程或已到期等待回收。查询最新回收投递，避免重复执行 |
+| `failed`、`unknown` | 回收失败或资源状态不明。先复核残留及是否已有回收任务，确认需要补救时只能接续 `close` |
+
+原投递的 `completed` 只说明该轮执行完成。成功时客户端给出 `window_action` 以及经报告摘要校验的 `report_summary.window`，后者对应 `deployment.window` 的 `id`、`action`、`origin`、`expires_at`。接续报告还包含 `parent`，与发件记录一致才向 DSH 返回该字段。旧版报告缺少此字段时，历史列表里的上游编号只能用作查找线索。保留中的部署要求 `removed=false`，关闭成功要求 `removed=true`、`withdrawn_status` 为 404 或 410、窗口截止时间为 `null`。异常中断后若未曾取得上线证据，关闭报告可带 `absence_only=true`，只证明复核时入口不可用。其他资源、账号和数据恢复还需独立核查。
+
+历史报告中的地址只代表当时的观测。每次分享地址前重新探测，确认 `current` 与报告一致。若 Host 触发到期回收，使用 `handoff_history` 查找关联的 `close` 并收取证据。到期、缺少 `current`、暂停、任务被拒或报告缺失都不能证明回收成功。自动回收仍受工具和任务许可约束。
+
+客户端如返回 `WINDOW_UNAVAILABLE`、`WINDOW_ACTIVE`、`WINDOW_CHANGED` 或 `WINDOW_NOT_READY`，表示本次请求未投递。若投递后状态已变或超出延期上限，Host 可返回 `DELEGATION_DENIED`。先查现状和原回执，不能通过重发、换目标或新开窗口规避限制。
 
 ## 执行报告
 
@@ -137,15 +188,15 @@ DSH 工具返回 `jobId` 后结束当前轮，在自动唤醒时用投递 `id` �
 
 ## 进度与最终通知
 
-0.11.0 保持 v5 发现与 v2 信封。在途回执可附加 `progress`，包含去重的 `milestones`、已记录的命令数 `steps`、接收与阶段开关 `accept`、`stages` 和分钟间隔 `interval`。只有 Host 决定这些值。旧版 Cell 仍可读状态、收最终回执。
+自 0.11.0 起，在途回执可附加 `progress`，包含去重的 `milestones`、已记录的命令数 `steps`、接收与阶段开关 `accept`、`stages` 和分钟间隔 `interval`。只有 Host 决定这些值。旧版 Cell 仍可读普通任务状态、收最终回执。
 
 观察任务按原所有者投递阶段通知，使用固定文案与数字，不把命令、审批详情或结果正文插入对话。相邻变化可合并。等待任务许可为 `accepted / AWAITING_APPROVAL`，执行中等待命令、工具或凭据分别为 `running / WAITING_CODEX`、`WAITING_TOOL`、`WAITING_TOKEN`。定时通知描述最近一次观测，不能证明进程存活。快速完成的任务可能只收到最终通知。
 
-进度不结束观察，不触发重投或主动查询。只有完成通知、需要补充或暂停时才调用 `handoff_status` 收件。校验证据后再判断任务是否完成。
+进度不结束观察，不触发重投或主动查询。只有完成通知、需要补充或暂停时才调用 `handoff_status` 收件。遇到 `WAITING_TOKEN` 时让用户查看 Host App，按[1Password 与操作许可](GRANTS.md#1password-与操作许可)处理。不要在信箱中收集凭证。校验证据后再判断任务是否完成。
 
 ## 去重与恢复
 
 1. 同一投递编号只能对应一份信封。新编号且 `target`、信封 `task`、`context` 相同，通常关联最近一轮。改变输入视为另一项任务。请勿修改文字绕过去重。
-2. 已完成的初次委托按同一授权和快照复用。Git 按提交号判断，固定提交的重复件可直接复用。未指定提交时再核对授权分支头。Host 沿已回答的补充链核对最新终态。补充回复、已中断或结果未知的任务不能据此重跑。若首次仅因输入缺失而未派发，输入恢复后可提交新编号。重复的初次投递若收到 `CELL_RESPONDED`，应跟随后续投递。
+2. 已完成的初次委托按同一授权和快照复用。Git 按提交号判断，固定提交的重复件可直接复用。未指定提交时再核对授权分支头。Host 沿已回答的补充链核对最新终态。补充回复、已中断或结果未知的任务不能据此重跑。若首次仅因输入缺失而未派发，输入恢复后可提交新编号。重复的初次投递若收到 `CELL_RESPONDED`，应跟随后续投递。旧窗口关闭后，经授权再次开启使用新投递编号，不复用旧地址。
 3. 单次计划、项目委托及其后续回复都禁止 `previous`。普通路由即使源文件改变也默认复用。只有明确要求重做已结束且无需核对的普通任务时，才用新编号并将上一轮 `job` 作为 `previous`。同一 `previous` 的重复投递合并。
 4. Host 先持久化 `dispatching` 再启动执行器。中断后继续处理未派发的 `accepted`，已进入执行阶段的任务须有独立证据才能确认结果。不要因观察超时、服务重启或回执暂缺而重新委托。跨机器传输无法保证恰好执行一次。

@@ -101,6 +101,7 @@ final class Delegate:NSObject,NSApplicationDelegate,UNUserNotificationCenterDele
         timer?.tolerance=0.4
         if !CommandLine.arguments.contains("--background") {
             if CommandLine.arguments.contains("--settings") {model.page = .settings}
+            if CommandLine.arguments.contains("--approvals") {model.page = .approvals}
             show()
         }
         #if TESTING

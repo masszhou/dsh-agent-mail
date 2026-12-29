@@ -179,7 +179,8 @@ def waiting(kind):
     if not run:
         yield
         return
-    code = {"token":"WAITING_TOKEN","codex":"WAITING_CODEX","permissions":"WAITING_CODEX"}.get(kind,"WAITING_TOOL")
+    code = {"token":"WAITING_TOKEN","credential":"WAITING_TOKEN",
+            "codex":"WAITING_CODEX","permissions":"WAITING_CODEX"}.get(kind,"WAITING_TOOL")
     run.router.change(run.uid,"running",code)
     start = time.monotonic()
     try:

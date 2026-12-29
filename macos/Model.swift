@@ -15,7 +15,9 @@ struct Job: Decodable, Identifiable {
         case "unknown": return "需核实"
         case "accepted": return code == "AWAITING_APPROVAL" ? "待授权" : "已接收"
         case "needs_decision": return code == "HOST_AUTH_REQUIRED" ? "待登录" : "待决策"
-        case "dispatching","running": return code.hasPrefix("WAITING_") ? "待授权" : "执行中"
+        case "dispatching","running":
+            if code=="WAITING_TOKEN" { return "待处理凭据" }
+            return code.hasPrefix("WAITING_") ? "待授权" : "执行中"
         case "blocked": return "已阻塞"
         case "cancelled": return "已取消"
         case "rejected": return "已拒绝"
@@ -34,6 +36,10 @@ struct Entry: Decodable {
     var title:String {
         ["TASK_TASK":"已批准本次任务","TASK_PROJECT":"已记住项目许可","TASK_PROJECT_ALLOWED":"沿用项目许可",
          "TASK_DENY":"已拒绝委托","TOOL_DENY":"已拒绝工具","TOKEN_DENY":"已拒绝令牌",
+         "TASK_WINDOW_TOOLS":"已允许本窗口委托和所选工具","WINDOW_PERMIT":"已补充本窗口许可","TASK_WINDOW":"已允许此窗口的后续委托","TASK_WINDOW_ALLOWED":"沿用窗口许可","TOOL_WINDOW":"已允许此窗口调用工具",
+         "CREDENTIAL_REVIEW":"请检查 1Password","CREDENTIAL_ONCE":"已确认凭证处理","CREDENTIAL_DENY":"未继续处理凭证",
+         "OP_ACCOUNT":"请检查服务账号或钥匙串","OP_UNLOCK":"1Password 需要解锁或授权","OP_FIELD":"1Password 字段不可用","OP_CLI":"op CLI 不可用",
+         "OP_REJECTED":"工具报告凭证被拒绝","OP_UNAVAILABLE":"1Password 暂时不可用",
          "CODEX_REVIEW":"Codex 正在申请权限","TOKEN_REVIEW":"等待单次令牌","TOOL_REVIEW":"等待工具授权",
          "CODEX_ONCE":"已批准一次命令","TOKEN_ONCE":"已提交单次令牌","TOOL_ONCE":"已批准一次工具调用",
          "AUTO_REVIEW_APPROVED":"Codex 自动审阅通过","AUTO_REVIEW_DENIED":"Codex 自动审阅拒绝",
@@ -63,11 +69,33 @@ struct Attachment: Decodable {
 struct Request: Decodable, Identifiable {
     let id, nonce, job, target, grant, kind, title, body, expires, alias: String
     let choices: [String]
+    let window: Scope?
+    let allow_tools:Bool?
+    struct Scope: Decodable {
+        let id, action:String
+        let expires_at, hard_end:String?
+        let minutes, max_minutes:Int
+        var title:String {
+            ["open":"开启","continue":"继续","extend":"延期","close":"回收"][action] ?? action
+        }
+    }
 }
 struct ToolBinding: Decodable, Identifiable {
     let alias, executable, source, variable, reference: String
-    let trusted: Bool?
+    let trusted, window_tool: Bool?
     var id: String { alias }
+    var credentialLabel:String {
+        if source=="op" {return "1Password · "+itemPath}
+        return ["login":"本机登录","once":"逐次提供令牌","keychain":"Mac 钥匙串"][source] ?? source
+    }
+    var permission:String {
+        if trusted==true {return "项目已允许"}
+        if window_tool==true {return "窗口内允许"}
+        return "需授权"
+    }
+    var itemPath:String {
+        String(reference.dropFirst(5)).replacingOccurrences(of:"/",with:"  ›  ")
+    }
 }
 struct Grant: Decodable, Identifiable {
     let id, project, target, runtime, scope, brief, domain, review: String
@@ -75,11 +103,31 @@ struct Grant: Decodable, Identifiable {
     let staging, remote, report, mcp: Bool?
     let ref, repository, tracking, share: String?
     let bindings: [ToolBinding]
+    let window:Policy?
+    let window_task:Bool?
+    struct Policy:Decodable {let minutes,max_minutes:Int}
+    var hasPermits:Bool {
+        remember || window_task==true || bindings.contains{$0.trusted==true || $0.window_tool==true}
+    }
     var environment: String {
         if managed { return "受管静态预览" }
         if remote==true { return "独立远程预览" }
         return staging==true ? "本机 HTTPS" : "检查与构建"
     }
+}
+struct TestWindow:Decodable,Identifiable {
+    let id, latest, target, state:String
+    let grant, revision:String?
+    let expires_at, hard_end:String?
+    var title:String {
+        ["preparing":"准备中","ready":"保留中","unverified":"需重新核验","working":"处理中","closing":"回收中",
+         "unknown":"回收待核实","failed":"回收失败"][state] ?? state
+    }
+    var expired:Bool {
+        guard let value=expires_at,let date=ISO8601DateFormatter().date(from:value) else {return false}
+        return date<=Date()
+    }
+    var noticeID:String { "window-"+id+"-"+state }
 }
 struct Snapshot: Decodable {
     let online, integrated: Bool
@@ -89,10 +137,14 @@ struct Snapshot: Decodable {
     let jobs: [Job]
     let grants: [Grant]
     let pending: [Request]
-    var waiting: Int { pending.count + jobs.filter(\.paused).count }
+    let windows:[TestWindow]
+    var warnings:[TestWindow] {
+        windows.filter{["failed","unknown"].contains($0.state) || (!online && $0.expired)}
+    }
+    var waiting: Int { pending.count + jobs.filter(\.paused).count + warnings.count }
     var active: [Job] { jobs.filter(\.live) }
     var executing: Int { jobs.filter {["running","dispatching"].contains($0.state)}.count }
-    static let empty = Snapshot(online:false,integrated:false,cleanup:nil,codex:nil,version:"—",jobs:[],grants:[],pending:[])
+    static let empty = Snapshot(online:false,integrated:false,cleanup:nil,codex:nil,version:"—",jobs:[],grants:[],pending:[],windows:[])
 }
 extension Color {
     static var sea: Color { Color(red:0.045,green:0.59,blue:0.50) }
@@ -125,7 +177,8 @@ struct LocalIssue: LocalizedError {
     var errorDescription: String? {
         switch code {
         case "STALE": return "请求已过期、已撤销或已由其他窗口处理。请核对最新状态。"
-        case "BUSY": return "有任务尚未结束，暂时无法切换。"
+        case "BUSY": return "有任务或请求尚未结束。请先处理现有审批，再重试。"
+        case "WINDOW_ACTIVE": return "请先让 DSH 回收此目标的临时环境，确认回收后再修改项目或工具绑定。"
         case "DUPLICATE":return "该目标已存在，请使用其他名称。"
         case "INVALID_BINDING": return "无法验证工具或凭据来源。请核对绝对路径、变量名及引用。"
         case "KEYCHAIN": return "钥匙串未能完成操作，凭据未保存。"
@@ -221,10 +274,14 @@ final class Model: ObservableObject {
             switch res {
             case .success(let value):
                 self.health=""
-                let waiting=Set(value.pending.map(\.id)+value.jobs.filter(\.paused).map{ $0.id+"-"+String($0.seq) })
+                let waiting=Set(value.pending.map(\.id)+value.jobs.filter(\.paused).map{ $0.id+"-"+String($0.seq) }+value.warnings.map(\.noticeID))
                 let ids=Set(value.jobs.map(\.id))
                 if self.previouslyLoaded {
-                    if !waiting.subtracting(self.seen).isEmpty {
+                    if value.warnings.contains(where:{!self.seen.contains($0.noticeID)}) {
+                        self.notice("Agent Mail · 请核实回收","临时资源可能仍在运行，请查看待处理。","approvals")
+                    } else if value.pending.contains(where:{$0.kind=="credential" && !self.seen.contains($0.id)}) {
+                        self.notice("Agent Mail · 请检查 1Password","打开待处理，核对需要更新或解锁的条目。","approvals")
+                    } else if !waiting.subtracting(self.seen).isEmpty {
                         self.notice("Agent Mail · 需要你确认","打开授权中心查看详情。","approvals")
                     } else if !ids.subtracting(self.seen).isEmpty {
                         self.notice("Agent Mail · 收到委托","已收到新的 DSH 任务。","jobs")

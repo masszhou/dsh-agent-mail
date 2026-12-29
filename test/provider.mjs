@@ -47,17 +47,24 @@ async function serve(req,res) {
   for await (const chunk of req) data.push(chunk)
   const raw = Buffer.concat(data)
   const body = JSON.parse(req.headers['content-encoding'] === 'zstd' ? zstdDecompressSync(raw) : raw)
-  if (step === 0) assert(JSON.stringify(body).includes('autonomously delegate the missing part'))
+  if (step === 0) {
+    const prompt = JSON.stringify(body.instructions ?? (responses ? body.input : body.messages)
+      .filter(m => ['system','developer'].includes(m.role)))
+    for (const phrase of ['autonomously delegate the missing part','inspect handoff_history',
+      'Do not start a self-continuing goal','reply here in DSH','wait for actual feedback','Verify cleanup separately']) assert(prompt.includes(phrase))
+  }
   const tools = body.tools.map(t => responses ? t : t.function).filter(t => t.name.startsWith('handoff_'))
   const submit = tools.find(t => t.name === 'handoff_submit')
   assert.deepEqual(Object.keys(submit.parameters.properties).sort(), ['context','target','task'])
-  assert.deepEqual(tools.map(t => t.name).sort(), ['handoff_delegate','handoff_probe','handoff_report','handoff_respond',
+  assert.deepEqual(tools.map(t => t.name).sort(), ['handoff_delegate','handoff_history','handoff_probe','handoff_report','handoff_respond',
     'handoff_retry','handoff_run','handoff_status','handoff_submit'])
   for (const [name, keys] of [['handoff_run',['plan','target']], ['handoff_report',['id','outcome']],
-    ['handoff_delegate',['bundle','context','grant','intent','revision','target','task']], ['handoff_respond',['id','reply']]]) {
+    ['handoff_delegate',['bundle','context','grant','intent','parent','revision','target','task','window']],
+    ['handoff_history',['offset','target']], ['handoff_respond',['id','reply']]]) {
     const schema = tools.find(t => t.name === name).parameters
     assert.deepEqual(Object.keys(schema.properties).sort(), keys)
-    assert.deepEqual([...schema.required].sort(), keys.filter(k => k !== 'bundle' && k !== 'revision'))
+    assert.deepEqual([...(schema.required ?? [])].sort(), name === 'handoff_history' ? []
+      : keys.filter(k => !['bundle','revision','window','parent'].includes(k)))
     assert.equal(schema.additionalProperties, false)
     if (name === 'handoff_delegate') {
       const { type, pattern, description } = schema.properties.bundle

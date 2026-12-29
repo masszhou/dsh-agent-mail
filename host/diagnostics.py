@@ -61,6 +61,7 @@ def snapshot(root, route):
     denied = set()
     history = "new"
     awaiting_cell = 0
+    outstanding_windows = cleanup_windows = 0
     try:
         if db is not None:
             db.execute("BEGIN")
@@ -76,6 +77,13 @@ def snapshot(root, route):
             deliveries = {row[0] for row in db.execute("SELECT id FROM deliveries")}
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rejected'").fetchone():
                 denied = {row[0] for row in db.execute("SELECT id FROM rejected")}
+            # Older mailboxes have no window tables. Read only the resource
+            # ledger: a missing turn or a finished job cannot prove cleanup.
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='test_windows'").fetchone():
+                outstanding_windows, cleanup_windows = db.execute("""
+                    SELECT COUNT(*), COUNT(CASE WHEN cleanup_due OR expires_at<=?
+                        OR state IN ('closing','failed','unknown') THEN 1 END)
+                    FROM test_windows WHERE state!='closed'""", (now(),)).fetchone()
         scopes = grants.records(root, route)
         active = plans.offers(plans.records(root, route, now()), db, now())
     finally:
@@ -92,6 +100,8 @@ def snapshot(root, route):
     return dict(
         active_plans=len(active),
         awaiting_cell=awaiting_cell,
+        outstanding_windows=outstanding_windows,
+        cleanup_windows=cleanup_windows,
         standing_grants=len(scopes),
         state="stopped" if lock == "free" else "locked",
         worker_lock=lock,

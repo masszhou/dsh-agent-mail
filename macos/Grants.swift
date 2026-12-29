@@ -43,6 +43,38 @@ struct GrantList:View {
 enum Editor:String,Identifiable { case configure,attach,create
     var id:String {rawValue}
 }
+struct WindowDraft {
+    var enabled=false
+    var minutes="60"
+    var limit="120"
+    var valid:Bool {
+        guard enabled else {return true}
+        guard let n=Int(minutes),let m=Int(limit) else {return false}
+        return (1...1440).contains(n) && (n...1440).contains(m)
+    }
+    var payload:Any {
+        guard enabled,let n=Int(minutes),let m=Int(limit) else {return NSNull()}
+        return ["minutes":n,"max_minutes":m]
+    }
+}
+struct WindowEditor:View {
+    @Binding var draft:WindowDraft
+    var body:some View {
+        Toggle("允许 DSH 申请限时保留环境",isOn:$draft.enabled)
+        if draft.enabled {
+            HStack {
+                Text("就绪后保留")
+                TextField("60",text:$draft.minutes).frame(width:60)
+                Text("分钟，含延期最多")
+                TextField("120",text:$draft.limit).frame(width:60)
+                Text("分钟")
+            }
+            Text(draft.valid ? "到期由 Mac 发起回收。离线、休眠或缺少许可可能导致延迟。" :
+                 "请输入 1 至 1440 之间的整数。上限不得低于初始时长。")
+                .font(.callout).foregroundStyle(draft.valid ? Color.secondary:Color.amber)
+        }
+    }
+}
 struct GrantCard:View {
     @ObservedObject var model:Model
     let g:Grant
@@ -60,6 +92,7 @@ struct GrantCard:View {
                 Text(verbatim:g.project).foregroundStyle(.secondary)
                 Spacer()
                 if g.remember {Badge(title:"自动接收",color:.blue)}
+                else if g.window_task==true {Badge(title:"窗口内自动接收",color:.blue)}
                 Badge(title:g.runtime=="host-cli" ? modeName(g.review):g.runtime,color:interactive ? .sea:.secondary)
             }
             HStack{
@@ -68,6 +101,9 @@ struct GrantCard:View {
                 if let ref=g.ref {Text("·  "+ref)}
                 if g.mcp==true {Text("·  MCP")}
             }.font(.callout).foregroundStyle(.secondary)
+            if let w=g.window {
+                Label("可申请保留 \(w.minutes) 分钟，含延期最多 \(w.max_minutes) 分钟",systemImage:"clock").font(.callout)
+            }
             if !g.domain.isEmpty {Text(verbatim:"*."+g.domain).font(.callout.monospaced()).textSelection(.enabled)}
             if let repo=g.repository,!repo.isEmpty {
                 Text(verbatim:repo+(g.tracking=="origin" ? " · origin":"")).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
@@ -81,10 +117,10 @@ struct GrantCard:View {
                         VStack(alignment:.leading,spacing:4){
                             HStack{Text(verbatim:b.alias).bold();Text(sourceName(b.source));Text(verbatim:b.variable)}
                             Text(verbatim:b.executable).font(.caption.monospaced()).textSelection(.enabled)
-                            if b.source=="op" {Text(verbatim:b.reference).font(.caption).textSelection(.enabled)}
+                            if b.source=="op" {Text(verbatim:b.itemPath).font(.caption).textSelection(.enabled)}
                         }
                         Spacer()
-                        Badge(title:b.trusted==true ? "项目已允许":"需授权",color:b.trusted==true ? .sea:.secondary)
+                        Badge(title:b.permission,color:b.trusted==true || b.window_tool==true ? .sea:.secondary)
                         Button("移除"){remove=b.alias}
                     }
                 }
@@ -96,7 +132,7 @@ struct GrantCard:View {
                     Button(interactive ? "审阅设置":"接入审批"){editor = .configure}
                     if interactive {
                         Button("添加 CLI"){editor = .attach}
-                        if g.remember || g.bindings.contains(where:{$0.trusted==true}) {Button("撤销记住的许可"){change("forget")}}
+                        if g.hasPermits {Button("撤销记住的许可"){change("forget")}}
                     }
                     Spacer()
                     Button("新建云端目标"){editor = .create}
@@ -134,6 +170,7 @@ struct GrantEditor:View {
     @State private var name=""
     @State private var domain=""
     @State private var brief=""
+    @State private var window=WindowDraft()
     @State private var agreed=false
     @AppStorage("defaultVault") private var vault=""
     var title:String {kind == .attach ? "添加 CLI" : kind == .create ? "新建云端目标":"审阅设置"}
@@ -142,8 +179,8 @@ struct GrantEditor:View {
             return !alias.isEmpty && binary.hasPrefix("/") && (source=="login" || !variable.isEmpty)
             && (source != "op" || reference.hasPrefix("op://")) && (source != "keychain" || !token.isEmpty)
         }
-        if kind == .create {return !domain.isEmpty && !name.isEmpty && !brief.isEmpty}
-        return true
+        if kind == .create {return !domain.isEmpty && !name.isEmpty && !brief.isEmpty && window.valid}
+        return mode=="legacy" || (!brief.isEmpty && brief.utf8.count<=1024 && window.valid)
     }
     func save(){
         var req:[String:Any]=["action":kind.rawValue,"target":g.target,"grant":g.id]
@@ -155,7 +192,10 @@ struct GrantEditor:View {
             token=""
         } else {
             req["review"]=mode
-            if kind == .create {req["name"]=name;req["domain"]=domain;req["brief"]=brief}
+            req["confirm"]=agreed
+            req["brief"]=brief
+            if mode != "legacy" && (kind == .create || (g.remote==true && !g.managed)) {req["window"]=window.payload}
+            if kind == .create {req["name"]=name;req["domain"]=domain}
             else {req["mcp"]=mcp}
         }
         model.invoke(req){dismiss()}
@@ -169,7 +209,6 @@ struct GrantEditor:View {
                 if kind == .create {
                     TextField("新目标名，例如 web-staging",text:$name)
                     TextField("独立测试域名，不含 https:// 或 *.",text:$domain)
-                    TextField("授权说明，写明可用的测试账号、项目和资源边界。勿填密钥。",text:$brief,axis:.vertical).lineLimit(3...5)
                     Text("沿用此项目的 Git 来源和交付范围，使用独立的临时 HTTPS 地址。由 Codex 自行选用工具，无静态驱动。保存后可添加 CLI。").font(.callout)
                 }
                 Picker("额外权限",selection:$mode){
@@ -178,6 +217,10 @@ struct GrantEditor:View {
                     if kind == .configure && g.bindings.isEmpty && g.review != "legacy" {Text("原有后台").tag("legacy")}
                 }.pickerStyle(.segmented)
                 if mode != "legacy" {
+                    TextField("授权说明，写明可用的测试账号、项目和资源边界。勿填密钥。",text:$brief,axis:.vertical).lineLimit(2...4)
+                    if kind == .create || (g.remote==true && !g.managed) {
+                        WindowEditor(draft:$window)
+                    }
                     Text(mode=="auto" ? "由 Codex 的自动审阅器决定额外权限。新任务和已绑定的 CLI 仍会单独请求许可，除非你选择记住。" :
                          "首个任务与额外权限交给你决定。工作目录内的命令与联网默认可用。可按任务或项目允许 CLI。")
                     if kind == .configure {
@@ -197,7 +240,12 @@ struct GrantEditor:View {
             }.controlSize(.large).disabled(model.busy)
         }.textFieldStyle(.roundedBorder).padding(25).frame(width:580)
         .onAppear{
-            if kind == .configure {mode=g.review=="legacy" ? "ask":g.review;mcp=g.mcp ?? false}
+            if kind == .configure {
+                mode=g.review=="legacy" ? "ask":g.review
+                mcp=g.mcp ?? false
+                brief=g.brief
+                if let w=g.window {window=WindowDraft(enabled:true,minutes:String(w.minutes),limit:String(w.max_minutes))}
+            }
             if !vault.isEmpty {reference="op://"+vault+"/"}
         }
     }
@@ -233,7 +281,7 @@ struct GrantEditor:View {
             TextField("该 CLI 接收令牌的环境变量名（大写字母、数字和下划线）",text:$variable)
             if source=="op" {TextField("op://保险库/项目/字段",text:$reference)}
             if source=="keychain" {SecureField("粘贴令牌并存入本机钥匙串",text:$token)}
-            Text(source=="op" ? "只保存引用。在调用获准之后，由 Host 通过 op 读取指定字段。" :
+            Text(source=="op" ? "只保存字段引用。获准调用后才读取，撤销记住的许可不影响绑定。" :
                  source=="keychain" ? "使用 Mac 钥匙串。移除绑定时一并删除此 App 保存的条目。":"在待处理中粘贴，单次调用后不保存。")
         } else {
             Text("运行此 CLI 时使用 Mac 用户目录和现有登录。不会自动导入终端的环境变量。")
@@ -252,18 +300,20 @@ struct ProjectForm:View {
     @State private var tracking=false
     @State private var brief=""
     @State private var level="build"
+    @State private var window=WindowDraft()
     @State private var domain=""
     @State private var review="ask"
     @State private var share=false
     @State private var confirm=false
     var valid:Bool {
         !project.isEmpty && !target.isEmpty && !repo.isEmpty && !branch.isEmpty && !brief.isEmpty &&
-        (level != "remote" || !domain.isEmpty) && confirm
+        (level != "remote" || (!domain.isEmpty && window.valid)) && confirm
     }
     func save(){
-        let args:[String:Any]=["action":"register","confirm":true,"name":target,"project":project,
+        var args:[String:Any]=["action":"register","confirm":true,"name":target,"project":project,
             "ref":"refs/heads/"+branch,"repository":repo,"tracking":tracking && repo.hasPrefix("/"),
             "brief":brief,"level":level,"domain":domain,"review":review,"share":share,"scope":share ? "deliver":"inspect"]
+        if level=="remote" {args["window"]=window.payload}
         model.invoke(args){dismiss()}
     }
     var body:some View {
@@ -301,7 +351,7 @@ struct ProjectForm:View {
             }.pickerStyle(.segmented)
             if level=="remote" {
                 TextField("非生产预览域名，不含 https:// 或 *.",text:$domain)
-                Text("为每个任务生成独立子域名。保存后可添加部署 CLI。").font(.callout)
+                WindowEditor(draft:$window)
             }
             TextField("允许操作的测试资源、用途和边界（不要填写任何密钥）",text:$brief,axis:.vertical).lineLimit(3...5)
             Picker("Codex 额外权限",selection:$review){

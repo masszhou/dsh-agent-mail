@@ -45,6 +45,12 @@ def validate(config, route):
                     and "." in domain and not domain.rsplit(".",1)[-1].isdigit()
                     and all(plans.match(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",part)
                             for part in domain.split(".")))
+            if "window" in config:
+                fields.add("window")
+                w = config["window"]
+                require("desktop" in config and "preview_driver" not in config and isinstance(w,dict)
+                        and set(w)=={"minutes","max_minutes"} and all(type(n) is int for n in w.values())
+                        and 1 <= w["minutes"] <= w["max_minutes"] <= 1440)
             if "preview_driver" in config:
                 fields.add("preview_driver")
                 if "preview_recovery" in config:
@@ -184,6 +190,9 @@ def revoke(root, target, key):
         plans.private(path)
         row=decode(read_file(path,8192))
         require(plans.digest(row)==key)
+        if "window" in row["config"]:
+            import windows
+            windows.require_idle(root, target)
         entries=[b["reference"] for b in row.get("config",{}).get("desktop",{}).get("bindings",[])
                  if b["source"]=="keychain"]
         if entries:

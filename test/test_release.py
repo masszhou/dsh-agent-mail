@@ -257,9 +257,45 @@ class Upgrade(unittest.TestCase):
         self.switch(ok=False)
         self.assertTrue((self.bin / "previous.txt").exists())
 
+    def test_pre_window_database_upgrades_without_schema_changes(self):
+        worker = router.Router(self.root, self.route, notify=None)
+        try:
+            worker.db.executescript("DROP TABLE window_turns; DROP TABLE test_windows;")
+        finally:
+            worker.close()
+        path = self.root / "private/mail-v2.sqlite"
+        before = path.read_bytes()
+        self.switch("--check")
+        self.switch()
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_unclosed_windows_block_upgrade_and_rollback_between_jobs(self):
+        for flags in ((), ("--rollback",)):
+            with self.subTest(flags=flags):
+                worker = router.Router(self.root, self.route, notify=None)
+                key = uid()
+                try:
+                    with worker.db:
+                        worker.db.execute("""INSERT INTO test_windows
+                            (id,target,grant_id,revision,origin,minutes,max_minutes,state,latest)
+                            VALUES(?,?,?,?,?,60,120,'ready',?)""",
+                            (key, "sample", "fixture", "fixture", "https://example.invalid", key))
+                finally:
+                    worker.close()
+                self.switch(*flags, "--check", ok=False)
+                self.switch(*flags, ok=False)
+                worker = router.Router(self.root, self.route, notify=None)
+                try:
+                    with worker.db:
+                        worker.db.execute("UPDATE test_windows SET state='closed' WHERE id=?", (key,))
+                finally:
+                    worker.close()
+                self.switch(*flags)
+        self.assertTrue((self.bin / "previous.txt").exists())
+
     def test_pre_checker_backup_cannot_drop_execution_evidence(self):
         self.switch()
-        backup = self.root / "private/before-0.11.1"
+        backup = self.root / "private/before-0.12.0"
         (backup / "isolated.py").unlink()
         # A legacy doctor can be healthy while its worker drops fields.
         (backup / "mail.py").write_text('print(\'{"binary_executable":true}\')')

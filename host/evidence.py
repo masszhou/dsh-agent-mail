@@ -178,11 +178,40 @@ def _manifest(files, executable):
 
 def _deployment(value):
     if isinstance(value,dict) and value.get("kind") == "host-cli":
+        if "window" in value:
+            item = value["window"]
+            _require(isinstance(item,dict))
+            fields={"id","action","origin","expires_at"}
+            if item.get("action")!="open":
+                fields.add("parent")
+                _require(plans.match(JOB,item.get("parent")))
+            _require(set(item)==fields
+                     and plans.match(JOB,item["id"]) and item["action"] in ("open","continue","extend","close")
+                     and plans.match(r"https://am-[a-f0-9]{20}\.[a-z0-9.-]{3,220}",item["origin"])
+                     and value.get("remote") is True and value.get("tls_verified") is True)
+            if item["action"]=="close":
+                _require(item["expires_at"] is None)
+                if "absence_only" in value:
+                    _require(set(value)=={"kind","window","remote","path","removed","tls_verified","withdrawn_status","absence_only"}
+                             and value["absence_only"] is True and value["path"]=="/" and value["removed"] is True
+                             and type(value["withdrawn_status"]) is int and value["withdrawn_status"] in (404,410))
+                    return dict(value)
+            else:
+                _require(plans.match(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",item["expires_at"])
+                         and set(value)=={"kind","window","remote","path","removed","tls_verified","status","bytes","response_sha256"}
+                         and value["removed"] is False
+                         and type(value["bytes"]) is int and 0<=value["bytes"]<=33554432
+                         and type(value["status"]) is int and 200<=value["status"]<400
+                         and plans.match(plans.HEX,value["response_sha256"])
+                         and plans.match(r"/[a-zA-Z0-9./_~-]{0,240}",value["path"]))
+                return dict(value)
         remote = value.get("remote")
         proof = "withdrawn_status" if remote else "ports_closed"
         resource = {"resource_sha256"} if "resource_sha256" in value else set()
         if resource:
             _require(remote is True and plans.match(plans.HEX, value["resource_sha256"]))
+        if "window" in value:
+            resource.add("window")
         if "post_delete_statuses" in value:
             statuses = value["post_delete_statuses"]
             _require(resource and isinstance(statuses, list) and 3 <= len(statuses) <= 12
@@ -314,6 +343,8 @@ class Evidence:
                 _require(native and self._native)
             if not partial:
                 _require(steps and steps[-1]["verified"] and (native or any(step["exit"] == 0 for step in deployments)))
+            if "window" in deployment:
+                _require(self._native and not partial)
             report["deployment"] = _deployment(deployment)
         # Sacrifice earlier output before dropping final verification commands.
         excess = _size(report) - LIMIT

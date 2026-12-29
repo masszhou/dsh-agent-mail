@@ -19,8 +19,8 @@ from mail import DEFAULT, route_for
 import plans
 from router import UUID
 
-BACKUP = "before-0.11.1"
-MODULES = ("codex_settings","appserver","consent","vault","native","preview","evidence","git_source","staging","autonomous_cli", "delegation", "grants", "lab", "check", "diagnostics", "discovery", "forum", "history", "isolated",
+BACKUP = "before-0.12.0"
+MODULES = ("windows","codex_settings","appserver","consent","vault","native","preview","evidence","git_source","staging","autonomous_cli", "delegation", "grants", "lab", "check", "diagnostics", "discovery", "forum", "history", "isolated",
            "gate", "mail", "operator_cli", "plans", "policy", "promotion", "workflow", "router", "scanner", "service")
 
 
@@ -28,6 +28,8 @@ def ready(root):
     inspect_dirs(root)
     config = route_for(root)
     report = snapshot(root, config)
+    if report["outstanding_windows"]:
+        raise ValueError("Close test windows and verify cleanup before switching versions.")
     if (report["attention"] or report["awaiting_cell"] or report["missing_receipts"] or report["pending_files"]
             or any(report["jobs"][s] for s in ("accepted", "dispatching", "running"))):
         raise ValueError("Check pending work and receipts before switching versions.")

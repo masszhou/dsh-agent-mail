@@ -27,6 +27,8 @@ case "$1" in
     cwd) [ -f flag ] && echo project ;;
     echo) printf '%s' "$PROBE_TOKEN"; echo details >&2 ;;
     stderr) printf '%s' "$PROBE_TOKEN" >&2 ;;
+    rejected) echo launched >>calls; echo 'password authentication failed for user' >&2; exit 9 ;;
+    anonymous) echo 'HTTP 401 Unauthorized' >&2; exit 9 ;;
     fail) echo "not ready" >&2; exit 23 ;;
     sleep) sleep 30 ;;
     large) yes abc ;;
@@ -40,6 +42,13 @@ class Vault(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name).resolve()
+        self.enterContext(patch.dict(os.environ, {"HOME":str(self.base)}))
+        self.bin = self.base/"synthetic-bin"
+        self.bin.mkdir()
+        self.default_op = self.bin/"op"
+        self.default_op.write_text("#!/bin/sh\nexit 70\n")
+        self.default_op.chmod(0o700)
+        self.enterContext(patch.object(vault,"PATH",str(self.bin)+":"+vault.PATH))
         self.work = self.base / "task"
         self.work.mkdir(mode=0o700)
         self.project = self.work / "project"
@@ -173,6 +182,110 @@ class Vault(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertNotIn(REF, repr(self.reports))
 
+    def private_entry(self):
+        config=self.base/".config/dsh-agent-mail/op.json"
+        config.parent.mkdir(parents=True,mode=0o700)
+        wrapper=self.base/"private tools"/"field reader"
+        wrapper.parent.mkdir(mode=0o700)
+        wrapper.write_text(f"""#!/bin/sh
+[ "$#" = 3 ] && [ "$1" = read ] && [ "$2" = --no-newline ] && [ "$3" = '{REF}' ] || exit 6
+[ -z "$UNRELATED_VARIABLE" ] && [ -z "$OP_SERVICE_ACCOUNT_TOKEN" ] || exit 7
+printf '%s' '{VALUE}'
+""")
+        wrapper.chmod(0o700)
+        config.write_text(json.dumps({"executable":str(wrapper)}))
+        config.chmod(0o600)
+        return config,wrapper
+
+    def test_private_entry_takes_precedence_for_check_and_approved_field_read(self):
+        _,wrapper=self.private_entry()
+        self.binding.update(source="op",reference=REF)
+        broker=self.start()
+        self.assertNotIn(str(wrapper),broker.instructions)
+        with patch.dict(os.environ,{"UNRELATED_VARIABLE":"private","OP_SERVICE_ACCOUNT_TOKEN":"never passed"}), \
+                patch.object(vault,"_run",wraps=vault._run) as invoke:
+            self.allowed=False
+            self.assertIn("DENIED",self.call("present")[2])
+            invoke.assert_not_called()
+            self.assertTrue(vault.check_op(REF,VALUE))
+            self.allowed=True
+            self.assertEqual(self.call("present"),(0,"yes\n",""))
+            self.assertEqual(invoke.call_count,3)
+            for attempt in invoke.call_args_list[:2]:
+                self.assertEqual(attempt.args[0],[str(wrapper),"read","--no-newline",REF])
+        for secret in (VALUE,REF,str(wrapper)):
+            self.assertNotIn(secret,repr(self.reports))
+
+    def test_explicit_override_rejects_bad_config_and_never_uses_default(self):
+        config,wrapper=self.private_entry()
+        valid=config.read_text()
+        self.default_op.write_text(f"#!/bin/sh\nprintf '%s' '{VALUE}'\n")
+        with patch.object(vault,"_run",side_effect=AssertionError("unexpected execution")):
+            for invalid in ("", "broken", "{}", "[]", "null", '{"executable":"relative"}',
+                            '{"executable":1}', '{"executable":"/a","executable":"/b"}',
+                            json.dumps({"executable":str(wrapper),"extra":VALUE}), "x"*8193):
+                config.write_text(invalid)
+                self.assertFalse(vault.check_op(REF))
+            config.write_text(valid)
+            config.chmod(0o644)
+            self.assertFalse(vault.check_op(REF))
+            config.chmod(0o600)
+            real=config.rename(config.with_suffix(".source"))
+            config.symlink_to(real)
+            self.assertFalse(vault.check_op(REF))
+            config.unlink()
+            config.symlink_to(config.with_suffix(".missing"))
+            self.assertFalse(vault.check_op(REF))
+            config.unlink()
+            os.mkfifo(config,0o600)
+            self.assertFalse(vault.check_op(REF))
+            config.unlink()
+        self.assertTrue(vault.check_op(REF,VALUE))
+
+    def test_missing_unsafe_or_redirected_launcher_cannot_fall_back(self):
+        _,wrapper=self.private_entry()
+        self.default_op.write_text(f"#!/bin/sh\nprintf '%s' '{VALUE}'\n")
+        with patch.object(vault,"_run",side_effect=AssertionError("unexpected execution")):
+            for mode in (0o777,0o755,0o711,0o600,0o4700):
+                wrapper.chmod(mode)
+                self.assertFalse(vault.check_op(REF))
+            wrapper.chmod(0o700)
+            wrapper.parent.chmod(0o770)
+            self.assertFalse(vault.check_op(REF))
+            wrapper.parent.chmod(0o700)
+            other=wrapper.rename(wrapper.with_suffix(".moved"))
+            self.assertFalse(vault.check_op(REF))
+            wrapper.symlink_to(other)
+            self.assertFalse(vault.check_op(REF))
+            wrapper.unlink()
+            os.link(other,wrapper)
+            self.assertFalse(vault.check_op(REF))
+
+    def test_wrapper_failure_does_not_expose_diagnostic_or_run_any_other_cli(self):
+        _,wrapper=self.private_entry()
+        self.binding.update(source="op",reference=REF)
+        broker=self.start()
+        wrapper.write_text(f"#!/bin/sh\nprintf '%s' '{VALUE} {REF}' >&2\nexit 127\n")
+        broker.recover=Mock(return_value=False)
+        with patch.object(vault,"_run",wraps=vault._run) as invoke:
+            self.assertEqual(self.call("present"),(125,"","Host CLI: DENIED\n"))
+            self.assertEqual(invoke.call_count,1)
+            broker.recover.assert_called_once_with("sample","OP_CLI")
+        for secret in (VALUE,REF,str(wrapper)):
+            self.assertNotIn(secret,repr(self.reports))
+
+    def test_vault_readers_are_not_bindable_under_any_credential_source(self):
+        _,wrapper=self.private_entry()
+        alias=self.base/"another-name"
+        alias.symlink_to(wrapper)
+        for path in (self.default_op,wrapper,alias):
+            for source,ref in [("login",""),("once",""),("op",REF),("keychain","a"*32)]:
+                row=dict(self.binding,executable=str(path),source=source,reference=ref)
+                if source=="login":
+                    row["variable"]=""
+                with self.subTest(path=path,source=source), self.assertRaisesRegex(vault.Unavailable,"CREDENTIAL_MANAGER"):
+                    vault.validate(row)
+
     def test_explicit_one_field_check_exposes_only_boolean(self):
         with patch.object(vault,"_read_op",return_value=VALUE) as provider, \
                 patch.object(sys,"stdout") as out, patch.object(sys,"stderr") as err:
@@ -209,6 +322,79 @@ class Vault(unittest.TestCase):
             self.assertEqual(argv, [str(self.cli), "read", "--no-newline", REF])
             self.assertNotIn("PROBE_TOKEN", env)
             self.assertEqual(timeout, vault.OP_TIMEOUT)
+
+    def test_op_hints_are_private_and_not_taken_from_cli_http_status(self):
+        self.binding.update(source="op", reference=REF)
+        broker=self.start()
+        broker.recover=Mock(return_value=False)
+        with patch.object(vault.shutil,"which",return_value=str(self.cli)):
+            for raw,diagnostic,hint in [
+                (b"","vault is locked","OP_UNLOCK"),
+                (b"","keychain locked","OP_ACCOUNT"),
+                (b"","invalid service account token","OP_ACCOUNT"),
+                (b"","field not found","OP_FIELD"),
+                (b"","unrelated failure","OP_UNAVAILABLE"),
+                (b"\n","","OP_FIELD")]:
+                with patch.object(vault,"_run",return_value=(int(bool(diagnostic)),raw,
+                                 (diagnostic+" "+VALUE+" "+REF).encode())) as op:
+                    self.assertEqual(self.call("present"),(125,"","Host CLI: DENIED\n"))
+                    broker.recover.assert_called_with("sample",hint)
+                    self.assertEqual(op.call_count,1)
+                    self.assertNotIn(VALUE,repr(self.reports))
+                    self.assertNotIn(REF,repr(self.reports))
+        with patch.object(vault.shutil,"which",return_value=None):
+            self.assertEqual(self.call("present")[0],125)
+            broker.recover.assert_called_with("sample","OP_CLI")
+        broker.recover.reset_mock()
+        with patch.object(vault,"_read_op",return_value=VALUE):
+            self.assertEqual(self.call("anonymous"),(9,"","HTTP 401 Unauthorized\n"))
+            broker.recover.assert_not_called()
+
+    def test_field_fix_retries_only_read_and_preserves_approved_directory(self):
+        self.binding.update(source="op",reference=REF)
+        broker=self.start()
+        def fixed(alias,hint):
+            self.assertTrue(broker.reviewing)
+            self.assertEqual((alias,hint),("sample","OP_FIELD"))
+            self.project.rename(self.work/"previous")
+            self.project.mkdir()
+            return True
+        broker.recover=fixed
+        with patch.object(vault,"_read_op",side_effect=[vault.CredentialIssue("OP_FIELD"),VALUE]) as read, \
+                patch.object(vault,"_run",wraps=vault._run) as invoke:
+            self.assertEqual(self.call("cwd",cwd=self.project),(0,"project\n",""))
+            self.assertEqual(read.call_count,2)
+            self.assertTrue(all(call.args[0]==REF for call in read.call_args_list))
+            self.assertEqual(invoke.call_count,1)
+        self.assertEqual(len(self.approvals),1)
+        self.assertEqual(len(self.reports),1)
+        self.assertEqual(self.reports[0]["result"],"OK")
+
+    def test_explicit_rejection_never_replays_even_after_user_update(self):
+        self.binding.update(source="op",reference=REF)
+        broker=self.start()
+        broker.recover=Mock(return_value=True)
+        with patch.object(vault,"_read_op",return_value=VALUE) as read:
+            code,_,err=self.call("rejected")
+        self.assertEqual(code,9)
+        self.assertIn("Verify effects",err)
+        self.assertEqual((self.work/"calls").read_text(),"launched\n")
+        self.assertEqual(read.call_count,1)
+        broker.recover.assert_called_once_with("sample","OP_REJECTED")
+        self.assertEqual(self.reports[0]["result"],"CLI_FAILED")
+
+    def test_window_expires_during_field_read_before_cli_start(self):
+        self.binding.update(source="op",reference=REF)
+        broker=self.start()
+        broker.expires=time.time()+60
+        def read(reference,stop):
+            # Move only the observed wall clock, not the monotonic helper budget.
+            clock.return_value=broker.expires+1
+            return VALUE
+        with patch.object(vault.time,"time",return_value=time.time()) as clock, \
+                patch.object(vault,"_read_op",side_effect=read),patch.object(vault,"_run") as invoke:
+            self.assertEqual(self.call("present"),(125,"","Host CLI: WINDOW_EXPIRED\n"))
+            invoke.assert_not_called()
 
     def test_synthetic_provider_returns_one_field_and_diagnostics_stay_private(self):
         stub = self.base/"provider-stub"

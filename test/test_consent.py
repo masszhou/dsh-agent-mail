@@ -1,6 +1,7 @@
 """Offline App approvals with real grant generations, mailbox, SQLite history and FIFO."""
 import json
 import os
+import subprocess
 import time
 import unittest
 from unittest.mock import patch
@@ -16,6 +17,7 @@ import grants
 import plans
 import service
 import vault
+import windows
 import workflow
 
 
@@ -483,6 +485,404 @@ class Consent(unittest.TestCase):
             self.host.worker.change(session.uid, "blocked", "AGENT_BLOCKED")
         self.edit("forget")
         self.assertFalse(self.settings()["bindings"][0]["trusted"])
+
+    def test_credential_prompt_uses_alias_without_sending_or_storing_reference(self):
+        reference="op://Examples/Synthetic/access"
+        self.edit("attach",binding=dict(self.binding,source="op",reference=reference),confirm=True)
+        session=self.session()
+        binding=dict(self.binding,cwd="project",source="op",reference=reference)
+        with self.choose("tool","task"):
+            self.assertTrue(session.authorize(binding,["status"]))
+        with self.choose("credential","once"):
+            self.assertTrue(session.recover("sample","OP_FIELD"))
+        prompt=self.last_prompt
+        self.assertIn("字段",prompt["body"])
+        self.assertEqual(prompt["alias"],"sample")
+        self.assertEqual(prompt["choices"],["deny","once"])
+        self.assertNotIn(reference,str(prompt))
+        with self.choose("credential","once"):
+            self.assertTrue(session.recover("sample","OP_ACCOUNT"))
+        self.assertIn("服务账号", self.last_prompt["body"])
+        self.assertNotIn(reference, str(self.last_prompt))
+        with self.choose("credential","deny"):
+            self.assertFalse(session.recover("sample","OP_REJECTED"))
+        self.assertFalse(session.authorize(binding,["status"]))
+        self.assertFalse(session.recover("unknown","OP_UNLOCK"))
+        self.assertFalse(session.recover("sample","unknown"))
+        self.assertIn("OP_FIELD",self.codes(session.uid))
+        for directory in (self.folder,self.root/"in"):
+            for path in directory.iterdir():
+                self.assertNotIn(reference.encode(),path.read_bytes())
+        self.assertEqual(self.settings()["bindings"][0]["reference"],reference)
+
+    def window_request(self,extra=()):
+        import delegation
+        h=self.host
+        grants.revoke(self.root,"worker",h.key)
+        h.issue(staging=True,preview_domain="preview.invalid")
+        self.edit("configure",review="ask",confirm=True,window=dict(minutes=60,max_minutes=120))
+        self.edit("attach",binding=self.binding,confirm=True)
+        for alias in extra:
+            path=self.tool.with_name("tool-"+alias)
+            path.write_bytes(self.tool.read_bytes())
+            path.chmod(0o700)
+            self.edit("attach",binding=dict(self.binding,alias=alias,executable=str(path)),confirm=True)
+        config=grants.records(self.root,self.route)["worker"]["config"]
+        tag=f"delegate:{h.key}:inspect:{fixture.FIRST}:open"
+        uid=h.send("Window fixture",task=tag,run=False)["job"]
+        with h.worker.db as db:
+            req=json.loads(db.execute("SELECT request FROM jobs WHERE id=?",(uid,)).fetchone()[0])
+            windows.claim(h.worker,req,config,delegation.DELEGATE.fullmatch(tag))
+        return dict(action="window_permit",target="worker",grant=h.key,id=uid,latest=uid,
+                    revision=fixture.FIRST,confirm=True,task=True,tools=["sample"])
+
+    def open_review(self,legacy=False):
+        req=self.window_request(("second","other"))
+        h=self.host
+        job=req["id"]
+        config=grants.records(self.root,self.route)["worker"]["config"]
+        request=json.loads(h.worker.db.execute("SELECT request FROM jobs WHERE id=?",(job,)).fetchone()[0])
+        data=dict(task=request["context"][0],context=[],intent="inspect")
+        meta=dict(revision=fixture.FIRST)
+        def verify():
+            return consent.preflight(h.worker,request,h.key,config,data,meta)
+        self.assertIsNone(verify())
+        h.worker.change(job,"accepted","AWAITING_APPROVAL")
+        item,=consent.pending(self.root)
+        self.assertIs(item["allow_tools"],True)
+        if legacy:
+            item.pop("allow_tools")
+            item["binding"]=plans.digest(dict(request=request,grant=h.key,data=data,meta=meta))
+            consent.put(self.folder/("pending-"+item["id"]+".json"),item)
+        return item,verify,consent.window_key(h.key,req)
+
+    def test_open_review_applies_only_selected_tools_and_task_at_acceptance(self):
+        item,verify,key=self.open_review()
+        self.decide(item,"window",confirm=True,tools=["sample","second"])
+        self.assertFalse(list(self.folder.glob("permit-*")))
+        self.host.restart()
+        self.assertTrue(verify())
+        for resource in ("cli-sample","cli-second","task"):
+            self.assertTrue(consent.remember(self.root,key,resource))
+            self.assertFalse(consent.remember(self.root,self.host.key,resource))
+        self.assertFalse(consent.remember(self.root,key,"cli-other"))
+        self.assertEqual(self.codes(item["job"]),["TASK_WINDOW_TOOLS"])
+        entry=json.loads((self.folder/("log-"+item["job"]+".jsonl")).read_bytes())
+        self.assertEqual(entry["resources"],["cli-sample","cli-second","task"])
+        self.assertFalse(list(self.folder.glob("reply-*")))
+
+    def test_forget_before_open_reply_is_consumed_requires_a_new_review(self):
+        item,verify,key=self.open_review()
+        self.decide(item,"window",confirm=True,tools=["sample"])
+        self.edit("forget")
+        self.host.restart()
+        self.assertIsNone(verify())
+        prompt,=consent.pending(self.root)
+        self.assertNotEqual(item["nonce"],prompt["nonce"])
+        with self.assertRaisesRegex(consent.Error,"STALE"):
+            self.decide(item,"window",confirm=True,tools=["sample"])
+        self.assertFalse(consent.remember(self.root,key,"task"))
+        self.assertFalse(consent.remember(self.root,key,"cli-sample"))
+        self.decide(prompt,"task")
+        self.assertTrue(verify())
+        self.assertFalse(list(self.folder.glob("permit-*")))
+
+    def test_forget_clears_unconsumed_project_reply_but_not_one_off_approval(self):
+        first=self.ask("First")
+        second=self.ask("Second")
+        self.decide(first,"project")
+        self.decide(second,"task")
+        self.edit("forget")
+        self.tick()
+        self.tick()
+        self.assertEqual(self.status(first),"AWAITING_APPROVAL")
+        self.assertEqual(self.status(second),"AGENT_EXECUTED")
+        self.assertFalse(self.settings()["remember"])
+
+    def test_forget_during_unconsumed_tool_approval_does_not_restore_window_permission(self):
+        request=self.window_request()
+        h=self.host
+        h.worker.change(request["id"],"dispatching","DISPATCHING")
+        config=grants.records(self.root,self.route)["worker"]["config"]
+        session=consent.Session(h.worker,request["id"],h.key,config,lambda:False)
+        session.deadline=time.monotonic()+15
+        def callback(_):
+            item,=consent.pending(self.root)
+            self.decide(item,"window")
+            self.edit("forget")
+        with patch.object(consent.time,"sleep",side_effect=callback):
+            self.assertFalse(session.authorize(dict(self.binding,cwd="project"),["status"]))
+        self.assertIn("TOOL_REVOKED",self.codes(session.uid))
+        self.assertFalse(list(self.folder.glob("permit-*")))
+        self.assertFalse(consent.pending(self.root))
+
+    def test_close_retires_changed_or_missing_tool_but_keeps_other_pinned_commands(self):
+        import delegation
+        request=self.window_request(("backup",))
+        h=self.host
+        root=request["id"]
+        h.worker.change(root,"dispatching","DISPATCHING")
+        with h.worker.db as db:
+            db.execute("UPDATE window_turns SET proposed=?,evidence='{}' WHERE job=?",
+                       (windows.later(h.now,60),root))
+        h.worker.change(root,"completed","AGENT_EXECUTED")
+        consent.command(self.root,dict(request,tools=["sample","backup"]),self.route)
+        tag=f"delegate:{h.key}:inspect:{fixture.FIRST}:close:{root}"
+        uid=h.send("Cleanup",task=tag,run=False)["job"]
+        config=grants.records(self.root,self.route)["worker"]["config"]
+        with h.worker.db as db:
+            req=json.loads(db.execute("SELECT request FROM jobs WHERE id=?",(uid,)).fetchone()[0])
+            windows.claim(h.worker,req,config,delegation.DELEGATE.fullmatch(tag))
+        h.worker.change(uid,"dispatching","DISPATCHING")
+        work=self.root.parent/"cleanup"
+        work.mkdir(mode=0o700)
+        for scenario in ("changed","missing"):
+            with self.subTest(scenario=scenario):
+                if scenario=="changed":
+                    self.tool.write_text("#!/bin/sh\nexit 99\n")
+                else:
+                    self.tool.unlink()
+                session=consent.Session(h.worker,uid,h.key,config,lambda:False)
+                broker=session.broker(work)
+                self.assertEqual(list(broker.bindings),["backup"])
+                self.assertIn("unavailable: sample",broker.instructions)
+                self.assertFalse(session.authorize(dict(self.binding,cwd="project"),["list"]))
+                self.assertTrue(session.authorize(dict(broker.bindings["backup"],cwd="project"),["list"]))
+                commands=self.root.parent/scenario
+                broker.install_commands(commands)
+                result=subprocess.run(["sample"],env={"PATH":os.pathsep.join(map(str,(commands,self.tool.parent)))},
+                                      capture_output=True,timeout=5)
+                self.assertEqual((result.returncode,result.stderr.strip()),(125,b"Host CLI: CLI_CHANGED"))
+        self.assertIn("CLI_CHANGED sample",self.codes(uid))
+        validate=vault.validate
+        def update_during_checks(binding):
+            value=validate(binding)
+            self.tool.with_name("tool-backup").write_text("#!/bin/sh\nexit 99\n")
+            return value
+        with patch.object(vault,"validate",side_effect=update_during_checks),self.assertRaises(consent.Uncertain):
+            consent.Session(h.worker,uid,h.key,config,lambda:False).broker(work)
+        self.tool.with_name("tool-backup").unlink()
+        with self.assertRaises(consent.Uncertain):
+            consent.Session(h.worker,uid,h.key,config,lambda:False).broker(work)
+
+    def test_open_review_selection_cannot_change_scope_skip_confirmation_or_invent_aliases(self):
+        item,verify,key=self.open_review()
+        expected=dict(choice="window",confirm=True,tools=["sample"])
+        for changes in (dict(confirm=False),dict(confirm=1),dict(choice="task"),dict(choice="project"),
+                        dict(choice="deny"),dict(nonce="wrong"),dict(tools=["sample","sample"]),
+                        dict(tools=["missing"]),dict(tools=["sample",1]),dict(tools="sample"),
+                        dict(tools=None),dict(tools=[]),dict(window=item["window"])):
+            with self.subTest(changes=changes),self.assertRaises(consent.Error):
+                self.decide(item,**dict(expected,**changes))
+        with self.assertRaises(consent.Error):
+            self.decide(item,"window",tools=["sample"])
+        path=self.folder/("pending-"+item["id"]+".json")
+        for action in ("continue","extend","close"):
+            consent.put(path,dict(item,window=dict(item["window"],action=action)))
+            with self.assertRaises(consent.Error):
+                self.decide(item,**expected)
+        consent.put(path,item)
+        self.decide(item,"task")
+        self.assertTrue(verify())
+        self.assertEqual(self.codes(item["job"]),["TASK_TASK"])
+        self.assertFalse(list(self.folder.glob("permit-*")))
+
+    def test_open_review_reply_cannot_omit_replace_or_extend_selected_tools(self):
+        item,verify,key=self.open_review()
+        self.decide(item,"window",confirm=True,tools=["sample"])
+        path=self.folder/("reply-"+item["id"]+".json")
+        original=consent.read(path)
+        dropped={k:v for k,v in original.items() if k not in ("tools","confirm")}
+        for forged in (dropped,dict(original,confirm=False),dict(original,tools=["second"]),
+                       dict(original,tools=["sample","second"]),dict(original,choice="project")):
+            consent.put(path,forged)
+            with self.assertRaises(consent.Error):
+                verify()
+            self.assertFalse(list(self.folder.glob("permit-*")))
+        consent.put(path,original)
+        with patch.object(consent,"audit",side_effect=OSError()),self.assertRaises(OSError):
+            verify()
+        self.assertFalse(list(self.folder.glob("permit-*")))
+
+    def test_open_review_accepts_existing_packet_without_granting_new_tools(self):
+        item,verify,key=self.open_review(legacy=True)
+        with self.assertRaises(consent.Error):
+            self.decide(item,"window",confirm=True,tools=["sample"])
+        self.decide(item,"window")
+        path=self.folder/("reply-"+item["id"]+".json")
+        legacy=consent.read(path)
+        self.assertEqual(legacy["bound"],plans.digest([item,"window"]))
+        consent.put(path,dict(legacy,confirm=True,tools=["sample"]))
+        with self.assertRaises(consent.Error):
+            verify()
+        consent.put(path,legacy)
+        self.assertTrue(verify())
+        self.assertTrue(consent.remember(self.root,key,"task"))
+        self.assertFalse(consent.remember(self.root,key,"cli-sample"))
+        self.assertEqual(self.codes(item["job"]),["TASK_WINDOW"])
+
+    def test_non_window_review_never_accepts_tool_selection(self):
+        item=self.ask()
+        self.assertNotIn("allow_tools",item)
+        with self.assertRaises(consent.Error):
+            self.decide(item,"task",tools=["sample"],confirm=True)
+        self.assertEqual(consent.pending(self.root),[item])
+
+    def test_add_window_permissions_independently_during_open_and_revoke(self):
+        request=self.window_request()
+        token=self.host.key
+        key=consent.window_key(token,request)
+        uid=request["id"]
+        with self.assertRaisesRegex(consent.Error,"STALE"):
+            consent.command(self.root,request,self.route)
+        self.host.worker.change(uid,"dispatching","DISPATCHING")
+        consent.command(self.root,dict(request,task=False),self.route)
+        self.assertTrue(consent.remember(self.root,key,"cli-sample"))
+        self.assertFalse(consent.remember(self.root,key,"task"))
+        self.host.worker.change(uid,"running","OPERATOR_STARTED")
+        consent.command(self.root,dict(request,tools=[]),self.route)
+        self.assertTrue(consent.remember(self.root,key,"task"))
+        self.assertEqual(self.codes(uid),["WINDOW_PERMIT","WINDOW_PERMIT"])
+        self.assertFalse(self.settings()["remember"])
+        self.assertFalse(self.settings()["bindings"][0]["trusted"])
+        with self.assertRaisesRegex(consent.Error,"STALE"):
+            consent.command(self.root,request,self.route)
+        self.edit("forget")
+        self.assertFalse(consent.remember(self.root,key,"task"))
+        self.assertFalse(consent.remember(self.root,key,"cli-sample"))
+
+    def test_add_window_permissions_rejects_stale_unconfirmed_or_cancelled_selection(self):
+        request=self.window_request()
+        uid=request["id"]
+        self.host.worker.change(uid,"running","OPERATOR_STARTED")
+        other="00000000-0000-4000-8000-000000000000"
+        for edit in (dict(confirm=False),dict(confirm=1),dict(task=1),dict(target="other"),
+                     dict(tools=["sample","other"]),dict(tools=["sample","sample"]),
+                     dict(tools=[],task=False),dict(id=other),dict(latest=other),
+                     dict(revision=fixture.SECOND),dict(grant="0"*64),dict(project=True)):
+            with self.subTest(edit=edit),self.assertRaises(consent.Error):
+                consent.command(self.root,dict(request,**edit),self.route)
+        with self.host.worker.db as db:
+            db.execute("INSERT INTO cancel VALUES(?)",(uid,))
+        with self.assertRaisesRegex(consent.Error,"STALE"):
+            consent.command(self.root,request,self.route)
+        self.assertFalse(list(self.folder.glob("permit-*")))
+        self.assertEqual(self.codes(uid),[])
+
+    def test_add_window_permissions_cannot_answer_or_replace_pending_tool(self):
+        request=self.window_request()
+        uid=request["id"]
+        self.host.worker.change(uid,"running","OPERATOR_STARTED")
+        item=consent.packet(uid,self.host.key,"worker","tool","Review","Synthetic",
+                            windows.later(self.host.now,10),["deny","once","window"],alias="sample")
+        consent.put(self.folder/("pending-"+item["id"]+".json"),item)
+        with self.assertRaisesRegex(consent.Error,"BUSY"):
+            consent.command(self.root,request,self.route)
+        self.assertFalse(list(self.folder.glob("permit-*")))
+        consent.command(self.root,dict(request,tools=[]),self.route)
+        self.assertEqual(consent.pending(self.root),[item])
+        self.assertFalse(list(self.folder.glob("reply-*")))
+
+    def test_add_window_permissions_after_open_checks_latest_deadline_and_state(self):
+        request=self.window_request()
+        uid=request["id"]
+        worker=self.host.worker
+        worker.change(uid,"dispatching","DISPATCHING")
+        with worker.db as db:
+            db.execute("UPDATE window_turns SET proposed=?,evidence='{}' WHERE job=?",
+                       (windows.later(self.host.now,60),uid))
+        worker.change(uid,"completed","AGENT_EXECUTED")
+        consent.command(self.root,dict(request,tools=[]),self.route)
+        with patch.object(consent,"stamp",return_value=windows.later(self.host.now,60)):
+            with self.assertRaisesRegex(consent.Error,"STALE"):
+                consent.command(self.root,request,self.route)
+        for state in ("unknown","failed","closing","closed"):
+            with worker.db as db:
+                db.execute("UPDATE test_windows SET state=? WHERE id=?",(state,uid))
+            with self.subTest(state=state),self.assertRaisesRegex(consent.Error,"STALE"):
+                consent.command(self.root,request,self.route)
+        self.assertFalse(consent.remember(self.root,consent.window_key(self.host.key,request),"cli-sample"))
+
+    def test_followup_permission_pins_current_turn_and_rolls_back_on_audit_failure(self):
+        import delegation
+        request=self.window_request()
+        h=self.host
+        uid=request["id"]
+        key=consent.window_key(h.key,request)
+        h.worker.change(uid,"dispatching","DISPATCHING")
+        with h.worker.db as db:
+            db.execute("UPDATE window_turns SET proposed=?,evidence='{}' WHERE job=?",
+                       (windows.later(h.now,60),uid))
+        h.worker.change(uid,"completed","AGENT_EXECUTED")
+        consent.command(self.root,dict(request,tools=[]),self.route)
+        tag=f"delegate:{h.key}:inspect:{fixture.FIRST}:continue:{uid}"
+        next_id=h.send("Follow-up",task=tag,run=False)["job"]
+        config=grants.records(self.root,self.route)["worker"]["config"]
+        with h.worker.db as db:
+            req=json.loads(db.execute("SELECT request FROM jobs WHERE id=?",(next_id,)).fetchone()[0])
+            windows.claim(h.worker,req,config,delegation.DELEGATE.fullmatch(tag))
+        h.worker.change(next_id,"dispatching","DISPATCHING")
+        with self.assertRaisesRegex(consent.Error,"STALE"):
+            consent.command(self.root,request,self.route)
+        follow=dict(request,latest=next_id)
+        with patch.object(consent,"audit",side_effect=OSError()),self.assertRaises(OSError):
+            consent.command(self.root,follow,self.route)
+        self.assertTrue(consent.remember(self.root,key,"task"))
+        self.assertFalse(consent.remember(self.root,key,"cli-sample"))
+        consent.command(self.root,follow,self.route)
+        self.assertTrue(consent.remember(self.root,key,"cli-sample"))
+        self.assertEqual(self.codes(next_id),["WINDOW_PERMIT"])
+
+    def test_window_permit_allows_only_related_commands_and_delayed_close(self):
+        grants.revoke(self.root,"worker",self.host.key)
+        self.host.issue(staging=True,preview_domain="preview.invalid")
+        limits=dict(minutes=60,max_minutes=120)
+        self.edit("configure",review="ask",confirm=True,window=limits)
+        self.edit("attach",binding=self.binding,confirm=True)
+        binding=dict(self.binding,cwd="project")
+        config=grants.records(self.root,self.route)["worker"]["config"]
+        def claim(action,previous=None):
+            import delegation
+            tag=f"delegate:{self.host.key}:inspect:{fixture.FIRST}:{action}"
+            if previous:
+                tag+=":"+previous.uid
+            row=self.host.send("Window "+action,task=tag,run=False)
+            db=self.host.worker.db
+            req=json.loads(db.execute("SELECT request FROM jobs WHERE id=?",(row["job"],)).fetchone()[0])
+            with db:
+                self.assertIsNotNone(windows.claim(self.host.worker,req,config,delegation.DELEGATE.fullmatch(tag)))
+            self.host.worker.change(row["job"],"running","OPERATOR_STARTED")
+            session=consent.Session(self.host.worker,row["job"],self.host.key,config,lambda:False)
+            session.deadline=time.monotonic()+15
+            return session
+        def ready(session):
+            with self.host.worker.db as db:
+                db.execute("UPDATE test_windows SET state='ready', expires_at=?,hard_end=? WHERE latest=?",
+                           (windows.later(self.host.now,60),windows.later(self.host.now,120),session.uid))
+        start=claim("open")
+        with self.choose("tool","window"):
+            self.assertTrue(start.authorize(binding,["status"]))
+            self.assertEqual(self.last_prompt["window"]["id"],start.uid)
+        self.assertFalse(self.settings()["bindings"][0]["trusted"])
+        ready(start)
+        continuation=claim("continue",start)
+        with patch.object(consent.Session,"request",side_effect=AssertionError("unexpected review")):
+            self.assertFalse(start.authorize(binding,["status"]))
+            self.assertTrue(continuation.authorize(binding,["status"]))
+            ready(continuation)
+            extension=claim("extend",continuation)
+            self.assertTrue(extension.authorize(binding,["status"]))
+            ready(extension)
+            self.host.now=windows.later(self.host.now,61)
+            self.assertFalse(extension.authorize(binding,["status"]))
+            close=claim("close",extension)
+            self.assertTrue(close.authorize(binding,["cleanup"]))
+        with self.assertRaisesRegex(consent.Error,"WINDOW_ACTIVE"):
+            self.edit("detach",alias="sample")
+        self.edit("forget")
+        with self.choose("tool","deny"):
+            self.assertFalse(close.authorize(binding,["cleanup"]))
+        self.assertEqual(len(self.settings()["bindings"]),1)
 
     def test_tool_history_shows_result_and_exit_without_internal_digests(self):
         session = self.session()

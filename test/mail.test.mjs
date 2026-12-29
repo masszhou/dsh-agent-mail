@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtemp, mkdir, writeFile, readdir, readFile, rename, rm, symlink, link } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, opendir, readdir, readFile, rename, rm, symlink, link } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { mailbox } from '../index.mjs'
 import { isPaused } from '../client.mjs'
@@ -1427,4 +1427,279 @@ test('shared text vectors match delivery on the wire', async t => {
     }
   }
   assert.deepEqual(mismatches, [])
+})
+
+const windowJob = '00000000-0000-4000-8000-000000000022'
+const previewOrigin = 'https://am-' + 'a'.repeat(20) + '.preview.invalid'
+const inAnHour = () => new Date(Date.now()+3600000).toISOString().slice(0,19)+'Z'
+const past = '2000-01-01T10:00:00Z'
+
+function windowOffer() {
+  const { args, peer, grant, evidence } = reportOffer({runtime:'host-cli',staging:true})
+  grant.remote = true
+  const policy = { target:grant.target, grant:grant.id, minutes:60, max_minutes:120, expiry:'host' }
+  const current = { id:windowJob, latest:windowJob, revision:evidence.revision,
+    state:'ready', origin:previewOrigin, expires_at:inAnHour() }
+  const open = {...args, revision:evidence.revision, window:'open'}
+  const follow = {...args, parent:windowJob, window:'continue'}
+  peer.windows = [policy]
+  return { args, peer, grant, evidence, policy, current, open, follow }
+}
+
+test('discovery advertises the window policy only for a matching remote grant, validates the address and hides elapsed windows', async t => {
+  const [dir,box] = await setup(t)
+  const { peer, grant, policy, current } = windowOffer()
+  const probe = windows => exchange(dir,{...peer, windows},box.probe({}))
+  const active = { ...policy,current }
+  const info = await probe([active])
+  assert.deepEqual(info.windows,[active])
+  assert.match(info.window_instructions,/offline/)
+  for (const bad of [false,null,{},[active,active],[null]]) await assert.rejects(probe(bad),/INVALID_HANDOFF/)
+  for (const change of [{target:'other'}, {grant:hash('wrong')}, {expiry:'unverified'}, {minutes:0},
+    {max_minutes:1}, {minutes:0.1}, {max_minutes:1441}, {current:null}, {credentials:true}])
+    await assert.rejects(probe([{ ...active,...change }]),/INVALID_HANDOFF/)
+  for (const origin of [null,'https://other.invalid',previewOrigin+'/',previewOrigin+'?x=3',previewOrigin+':1234',
+    previewOrigin+'@other.invalid',previewOrigin+'.8',previewOrigin.replace('https','http'),previewOrigin.replace('am-','other-')])
+    await assert.rejects(probe([{...policy,current:{...current,origin}}]),/INVALID_HANDOFF/)
+  for (const change of [{state:'failed'}, {id:'root'}, {latest:'latest'}, {expires_at:null}, {expires_at:'expired'},
+    {revision:'HEAD'}, {extra:'other'}])
+    await assert.rejects(probe([{...policy,current:{...current,...change}}]),/INVALID_HANDOFF/)
+  const expired = await probe([{...policy,current:{...current,expires_at:past}}])
+  assert.equal(expired.windows[0].current.elapsed,true)
+  assert.equal(expired.windows[0].current.origin,null)
+  delete grant.remote
+  await assert.rejects(probe([policy]),/INVALID_HANDOFF/)
+  assert.deepEqual(await readdir(dir+'/out'),[])
+})
+
+test('retained requests require a pinned opening and fresh matching latest job, never downgrade or change revision', async t => {
+  const [dir,box] = await setup(t)
+  const { args, peer, policy, current, open, follow } = windowOffer()
+  for (const bad of [{...open,window:'change'}, {...open,revision:''}, {...open,parent:windowJob},
+    {...open,bundle:hash('bundle')}, {...args,parent:windowJob}, {...follow,parent:''}, {...follow,parent:'bad'}])
+    await assert.rejects(box.delegate(bad),/INVALID_HANDOFF/)
+  const no = async (offer, request, code) => {
+    const row = await exchange(dir,offer,box.delegate(request))
+    assert.equal(row.sent,false)
+    assert.equal(row.code,code)
+    assert.equal(row.id,undefined)
+  }
+  await no({...peer,windows:undefined},open,'WINDOW_UNAVAILABLE')
+  await no(peer,follow,'WINDOW_CHANGED')
+  policy.current = current
+  await no(peer,args,'WINDOW_ACTIVE')
+  await no(peer,open,'WINDOW_ACTIVE')
+  await no(peer,{...follow,parent:windowJob.replace('22','23')},'WINDOW_CHANGED')
+  await no(peer,{...follow,revision:'4'.repeat(40)},'WINDOW_CHANGED')
+  current.expires_at = past
+  await no(peer,follow,'WINDOW_NOT_READY')
+  current.origin = null
+  for (const state of ['working','failed','unknown','closing','preparing']) {
+    current.state = state
+    await no(peer,follow,'WINDOW_NOT_READY')
+  }
+  assert.deepEqual(await readdir(dir+'/out'),[])
+})
+
+test('independent Cell clients open, continue after feedback, extend and close only the latest window', async t => {
+  const [dir] = await setup(t)
+  const { args, peer, policy, current, evidence, open } = windowOffer()
+  let previous, root
+  for (const action of ['open','continue','extend','close']) {
+    const sender = mailbox(dir)
+    const close = action === 'close'
+    const request = !previous ? {...open,parent:''}
+      : {...args, revision:'', parent:previous, window:action, task:'Test feedback',context:[]}
+    const sent = await exchange(dir,peer,sender.delegate(request))
+    const { id } = sent
+    root ??= id
+    const raw = JSON.parse(await readFile(dir+'/out/'+id+'.json'))
+    assert.equal(raw.task,['delegate',args.grant,args.intent,evidence.revision,action,previous].filter(Boolean).join(':'))
+    const window = {id:root, action, origin:previewOrigin, expires_at:close ? null : current.expires_at,
+      ...(previous ? {parent:previous} : {})}
+    const deployment = {kind:'host-cli',remote:true,tls_verified:true,path:'/check',status:200,
+      response_sha256:hash('up'), bytes:2, removed:close,window, ...(close ? {withdrawn_status:404} : {})}
+    const report = JSON.stringify({...documentFor(id,evidence),deployment})
+    const cleanup = close ? 'removed' : 'workspace_removed'
+    await writeFile(dir+'/in/report-'+id+'.json',report)
+    await respond(dir,sent,inspected({...evidence,report:hash(report),cleanup}))
+    for (const client of [sender,mailbox(dir)]) {
+      const row = await client.status({id})
+      assert.equal(row.state,'completed')
+      assert.equal(row.report_summary.deployment_removed,close)
+      assert.equal(row.report_summary.withdrawn_status,close ? 404 : undefined)
+      assert.deepEqual(row.report_summary.window,window)
+      assert.equal(row.parent,previous)
+      assert.match(row.reason,/fresh handoff_probe/)
+    }
+    if (previous) {
+      const file = dir+'/out/'+id+'.json'
+      await writeFile(file,JSON.stringify({...raw,task:raw.task.replace(previous,windowJob)}))
+      invalidReport(await mailbox(dir).status({id}))
+      await writeFile(file,JSON.stringify(raw))
+    }
+    policy.current = { ...current, id:root, latest:id }
+    previous = id
+  }
+  const records = await mailbox(dir).history({target:args.target})
+  assert.equal(records.deliveries.length,4)
+  assert.equal(records.deliveries.find(d=>d.window_action==='close').id,previous)
+  assert.equal(records.deliveries.find(d=>d.window_action==='continue').parent,root)
+  assert.doesNotMatch(JSON.stringify(records),/preview\.invalid|feedback|output|Viewer|Verify/)
+})
+
+test('withhold an unverified origin and allow diagnosis or retirement but no extension', async t => {
+  const [dir,box] = await setup(t)
+  const { peer, current, policy, follow } = windowOffer()
+  policy.current = {...current,state:'unverified',origin:null}
+  const probe = await exchange(dir,peer,box.probe({}))
+  assert.equal(probe.windows[0].current.origin,null)
+  const rejected = await exchange(dir,peer,box.delegate({...follow,window:'extend'}))
+  assert.equal(rejected.code,'WINDOW_NOT_READY')
+  for (const window of ['continue','close']) {
+    const row = await exchange(dir,peer,box.delegate({...follow,window}))
+    assert.ok(row.id)
+  }
+})
+
+test('an incomplete window never attests to remote removal', async t => {
+  const [dir,box] = await setup(t)
+  const { peer, evidence, open } = windowOffer()
+  const sent = await exchange(dir,peer,box.delegate(open))
+  const { id } = sent
+  const report = JSON.stringify({...documentFor(id,evidence),partial:true})
+  await writeFile(dir+'/in/report-'+id+'.json',report)
+  async function attempt(cleanup,seq) {
+    await respond(dir,sent,{mode:'host-agent',state:'blocked',next:'host',code:'AGENT_INCOMPLETE',seq,
+      result:JSON.stringify({...evidence,report:hash(report),cleanup})})
+    return box.status({id})
+  }
+  await assert.rejects(attempt('removed',1),/INVALID_HANDOFF/)
+  const row = await attempt('workspace_removed',2)
+  assert.equal(row.partial_evidence.cleanup,'workspace_removed')
+  assert.equal(row.report_summary.deployment_removed,undefined)
+})
+
+test('window evidence must agree with the requested action, origin, receipt, workspace cleanup and independent witness', async t => {
+  const [dir,box] = await setup(t)
+  const { peer, policy, current, evidence, open } = windowOffer()
+  const sent = await exchange(dir,peer,box.delegate(open))
+  const { id } = sent
+  const window = {id,action:'open',origin:previewOrigin,expires_at:current.expires_at}
+  const deployment = {kind:'host-cli',remote:true,tls_verified:true,path:'/',status:200,
+    response_sha256:hash('up'), bytes:2, removed:false,window}
+  let seq = 0
+  async function check(d,cleanup='workspace_removed') {
+    const report = JSON.stringify({...documentFor(id,evidence),deployment:d})
+    await writeFile(dir+'/in/report-'+id+'.json',report)
+    await respond(dir,sent,{...inspected({...evidence,report:hash(report),cleanup}),seq:++seq})
+    return box.status({id})
+  }
+  await assert.rejects(check(deployment,'removed'),/INVALID_HANDOFF/)
+  invalidReport(await check(undefined))
+  for (const change of [{window:undefined}, {window:null}, {removed:true}, {withdrawn_status:404}, {remote:false},
+    {status:undefined}, {ports_closed:true}, {tls_verified:false}, {absence_only:true}])
+    invalidReport(await check({...deployment,...change}))
+  for (const change of [{origin:'https://other.invalid'}, {id:windowJob}, {action:'continue'}, {expires_at:null},
+    {action:'close',expires_at:null}, {extra:'private'}])
+    invalidReport(await check({...deployment,window:{...window,...change}}))
+  assert.equal((await check(deployment)).state,'completed')
+  policy.current = {...current,id,latest:id}
+  const next = await exchange(dir,peer,box.delegate({...open,window:'continue',parent:id}))
+  for (const change of [{id:windowJob},{origin:previewOrigin.replace('-a','-0')}]) {
+    const report = JSON.stringify({...documentFor(next.id,evidence),
+      deployment:{...deployment,window:{...window,action:'continue',...change}}})
+    await writeFile(dir+'/in/report-'+next.id+'.json',report)
+    await respond(dir,next,{...inspected({...evidence,report:hash(report),cleanup:'workspace_removed'}),seq:++seq})
+    invalidReport(await box.status({id:next.id}))
+  }
+})
+
+test('a failed or uncertain environment can be closed with absence-only evidence, never live proof', async t => {
+  const [dir,box] = await setup(t)
+  const { peer, policy, current, evidence, follow } = windowOffer()
+  for (const state of ['failed','unknown']) {
+    policy.current = {...current,state,origin:null,expires_at:null}
+    const sent = await exchange(dir,peer,box.delegate({...follow,window:'close'}))
+    const { id } = sent
+    const window = {id:windowJob,action:'close',origin:previewOrigin,expires_at:null}
+    const d = {kind:'host-cli',remote:true,tls_verified:true,path:'/',removed:true,absence_only:true,
+      window,withdrawn_status:410}
+    let seq = 0
+    async function check(change) {
+      const report = JSON.stringify({...documentFor(id,evidence),deployment:{...d,...change}})
+      await writeFile(dir+'/in/report-'+id+'.json',report)
+      await respond(dir,sent,{...inspected({...evidence,report:hash(report)}),seq:++seq})
+      return mailbox(dir).status({id})
+    }
+    for (const change of [{status:200},{removed:false},{tls_verified:false},{withdrawn_status:500},
+      {absence_only:undefined},{window:{...window,expires_at:inAnHour()}}]) invalidReport(await check(change))
+    const row = await check({})
+    assert.equal(row.report_summary.absence_only,true)
+    assert.equal(row.parent,undefined) // Older reports do not attest to a parent.
+    assert.match(row.reason,/Absence proof only/)
+  }
+})
+
+test('a new session can find prior work without leaking prompts, attaching observers or trusting malformed files', async t => {
+  const [dir,box] = await setup(t)
+  const sent = await box.submit(task)
+  const other = await box.submit({...task,target:'reader'})
+  await respond(dir,sent,{state:'running',code:'RUNNING',mode:'text-only',next:'host'})
+  await symlink(dir+'/out/'+sent.id+'.json',dir+'/out/'+windowJob+'.json')
+  const history = await mailbox(dir).history()
+  assert.equal(history.skipped,1)
+  assert.equal(history.deliveries.length,2)
+  assert.equal(history.deliveries.find(d=>d.id===sent.id).state,'running')
+  assert.equal(history.deliveries.find(d=>d.id===other.id).state,'submitted')
+  assert.equal((await box.history({target:other.target ?? 'reader'})).deliveries.length,1)
+  assert.doesNotMatch(JSON.stringify(history),/Summarize|Data/)
+  for (const bad of [null, [], {offset:-1}, {target:'../other'}, {include_text:true}])
+    await assert.rejects(box.history(bad),/INVALID_HANDOFF/)
+  for (let i=0;i<11;i++) await box.submit({...task,task:'Private request '+i})
+  const first = await box.history({target:'',offset:0})
+  assert.equal(first.next_offset,12)
+  const last = await box.history({offset:12})
+  assert.equal(last.deliveries.length,1)
+  assert(!first.deliveries.some(d=>d.id===last.deliveries[0].id))
+  assert.equal((await readdir(dir+'/out')).length,14)
+})
+
+test('history finds late directory entries and pages all deliveries across bounded blocks', async t => {
+  const [dir,box] = await setup(t)
+  const letter = {v:2,...task,created_at:'2025-01-01T00:00:00Z',expires_at:'2025-01-01T00:15:00Z'}
+  const ids = Array.from({length:2065},(_,i) => '00000000-0000-4000-8000-' + String(i).padStart(12,'0'))
+  const write = (id,extra) => writeFile(dir+'/out/'+id+'.json',JSON.stringify({...letter,id,...extra}))
+  for (let i=0;i<ids.length;i+=16)
+    await Promise.all(ids.slice(i,i+16).map(id => write(id)))
+  let latest
+  for await (const entry of await opendir(dir+'/out')) latest = entry.name.slice(0,-5)
+  const parent = ids.find(id=>id!==latest)
+  const taskName = ['delegate',hash('grant'),'inspect',hash('revision').slice(0,40),'close',parent].join(':')
+  await write(latest,{target:'cleanup',task:taskName})
+  const done = {state:'completed',code:'AGENT_EXECUTED',mode:'host-agent',next:'none',updated_at:'2025-01-01T03:00:00Z'}
+  await respond(dir,{id:latest},done)
+  const filtered = await box.history({target:'cleanup'})
+  assert.equal(filtered.truncated,false)
+  assert.deepEqual(filtered.deliveries.map(row=>[row.id,row.window_action,row.parent]),[[latest,'close',parent]])
+  const expected = [latest,...ids.filter(id=>id!==latest)]
+  let offset = 0
+  const found = []
+  do {
+    const page = await box.history({offset})
+    assert.equal(page.skipped,0)
+    assert.equal(page.truncated,false)
+    assert(page.deliveries.length <= 12)
+    found.push(...page.deliveries.map(row=>row.id))
+    if (page.next_offset !== undefined) assert.equal(page.next_offset,offset+12)
+    offset = page.next_offset
+  } while (offset !== undefined)
+  assert.deepEqual(found,expected)
+  assert.deepEqual((await box.history({offset:Number.MAX_SAFE_INTEGER})).deliveries,[])
+  const aligned = await mailbox(dir).history({offset:1019})
+  assert.deepEqual(aligned.deliveries.map(row=>row.id),expected.slice(1019,1031))
+  const updated = ids.find(id=>id!==latest)
+  await respond(dir,{id:updated},{...done,updated_at:'2025-01-01T04:00:00Z'})
+  assert.equal((await box.history()).deliveries[0].id,updated)
+  await assert.rejects(box.history({offset:12},{signal:AbortSignal.abort()}),{name:'AbortError'})
 })

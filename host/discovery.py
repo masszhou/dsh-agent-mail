@@ -94,6 +94,11 @@ class Discovery:
                     scopes = {k:v for k,v in scopes.items() if not v["config"].get("report")}
                 if version >= 4:
                     reply["grants"] = [projects.public(record) for record in scopes.values()]
+                if version >= 5 and self.db is not None:
+                    import windows
+                    offers = windows.offers(self.db,scopes,self.clock())
+                    if offers:
+                        reply["windows"] = offers
                 targets = sorted(set(self.route["targets"]) | set(grants) | set(scopes))
                 access = [projects.MODE if name in scopes else
                           plans.mode(grants[name]["manifest"]) if name in grants else

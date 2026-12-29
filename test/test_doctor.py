@@ -44,7 +44,31 @@ class Diagnostics(unittest.TestCase):
         self.assertEqual(report["worker_lock"], "free")
         self.assertEqual(report["history"], "new")
         self.assertEqual(report["state"], "stopped")
+        self.assertEqual(report["outstanding_windows"], 0)
         self.assertEqual(before, list((self.root / "private").iterdir()))
+
+    def test_windows_are_counted_without_job_or_turn_and_never_appear_as_job_errors(self):
+        worker = router.Router(self.root, self.route, notify=None)
+        self.addCleanup(worker.close)
+        with worker.db:
+            worker.db.execute("""INSERT INTO test_windows
+                (id,target,grant_id,revision,origin,minutes,max_minutes,state,latest,expires_at)
+                VALUES(?,?,?,?,?,60,120,'ready',?,'9999-12-31T23:59:59Z')""",
+                (self.id, "internal-only", "hidden", "hidden", "https://hidden.invalid", self.id))
+        report = self.report()
+        self.assertEqual((report["outstanding_windows"], report["cleanup_windows"]), (1, 0))
+        self.assertEqual(report["attention"], 0)
+        self.assertFalse(any(report["jobs"].values()))
+        with worker.db:
+            worker.db.execute("UPDATE test_windows SET expires_at='2000-01-01T00:00:00Z'")
+        self.assertEqual(self.report()["cleanup_windows"], 1)
+        for state in ("unknown", "failed", "closing", "closed"):
+            with self.subTest(state=state):
+                with worker.db:
+                    worker.db.execute("UPDATE test_windows SET state=?,expires_at=NULL", (state,))
+                report = self.report()
+                count = int(state != "closed")
+                self.assertEqual((report["outstanding_windows"], report["cleanup_windows"]), (count, count))
 
     def test_counts_only_and_missing_projection(self):
         worker = router.Router(self.root, self.route, notify=None, clock=lambda: "2030-01-01T10:05:00Z")

@@ -15,6 +15,7 @@ from discovery import Discovery
 import codex_settings
 import workflow
 import delegation
+import windows
 from history import enroll, open_database
 from scanner import Outbox, stamp
 from policy import HANDLERS, PUBLIC_ACCESS, TARGET, valid_text, sensitive, validate
@@ -116,6 +117,7 @@ def connect(root):
     """)
     workflow.setup(db)
     delegation.setup(db)
+    windows.setup(db)
     return db
 
 
@@ -207,6 +209,7 @@ class Router:
                         (state, code, actor, self.clock(), result, uid))
         self.db.execute("INSERT INTO events SELECT id,seq,state,code,updated FROM jobs WHERE id=?", (uid,))
 
+        windows.transition(self,uid,state)
         if code in ("HOST_CLI_WORKING","HOST_CLI_VERIFIED","MAC_WORKING","MAC_VERIFIED"):
             self.db.execute("UPDATE job_progress SET steps=steps+1 WHERE job=?", (uid,))
         if code in MILESTONES:
@@ -414,11 +417,16 @@ class Router:
         return json.loads(row[0]) if row else codex_settings.resolve(codex_settings.load(self.root),target)
 
     def work(self):
+        windows.tick(self)
+        try:
+            windows.purge(self)
+        except (ValueError,OSError):
+            print("WINDOW_LOCAL_CLEANUP_PENDING",flush=True)
         delegation.pause_check(self)
         workflow.resume(self)
         import consent
         rows = self.db.execute("""SELECT * FROM jobs WHERE state='accepted'
-                               ORDER BY (code='WAITING_CAPACITY'), rowid""")
+                               ORDER BY (source!='host'),(code='WAITING_CAPACITY'), rowid""")
         row = next((item for item in rows if consent.ready(self,item)),None)
         if not row or self.stopping:
             return False
@@ -446,7 +454,7 @@ class Router:
                                 (cutoff,)).fetchone()[0]
         limit = codex_settings.load(self.root)["global"].get("hourly",self.route["hourly_limit"])
         if delegation.reserved(request["task"]):
-            return delegation.handle(self, request, count >= limit)
+            return delegation.handle(self, request, count >= limit and row["source"]!="host")
         reserved = RESERVED.fullmatch(request["task"])
         if reserved or row["code"] == "HOST_RESUMED":
             return workflow.handle(self, request, count >= limit)

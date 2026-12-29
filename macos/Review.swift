@@ -4,14 +4,35 @@ struct ReviewList:View {
     @ObservedObject var model:Model
     var body:some View {
         let s=model.snapshot
-        if s.waiting==0 {
+        let windows=s.windows.filter{ w in
+            !w.expired && w.grant != nil && (w.state=="ready" ||
+                (["preparing","working"].contains(w.state) &&
+                 s.jobs.contains{ $0.id==w.latest && ["running","dispatching"].contains($0.state) }))
+        }
+        if s.waiting==0 && windows.isEmpty {
             Blank(icon:"checkmark.shield",title:"暂无待处理请求",hint:"新的委托、命令授权、登录和产品决策会出现在这里。")
         } else {
             ScrollView {
                 LazyVStack(alignment:.leading,spacing:17){
                     Header(name:"待处理",hint:"所有决定只在 Mac 上生效。请核对目标、来源与操作范围。")
+                    ForEach(s.warnings){w in
+                        VStack(alignment:.leading,spacing:10) {
+                            Label(w.target+" · "+(w.expired && !s.online ? "已到期，Host 离线" : w.title),systemImage:"exclamationmark.triangle")
+                                .font(.headline).foregroundStyle(Color.amber)
+                            Text("临时资源可能仍在运行。请确认后台在线，让 DSH 查询这笔委托并核对或重试回收。")
+                            Text(verbatim:w.latest).font(.caption.monospaced()).textSelection(.enabled)
+                            if s.jobs.contains(where:{$0.id==w.latest}) {
+                                Button("查看任务"){model.search="";model.select(w.latest);model.page = .jobs}.buttonStyle(.link)
+                            }
+                        }.panel()
+                    }
                     ForEach(s.pending){r in
                         ReviewCard(model:model,r:r).id(r.nonce)
+                    }
+                    ForEach(windows){w in
+                        if let g=s.grants.first(where:{$0.target==w.target && $0.id==w.grant}) {
+                            WindowPermissions(model:model,w:w,g:g).id(w.latest+g.id)
+                        }
                     }
                     ForEach(s.jobs.filter(\.paused)){j in
                         PausedCard(model:model,j:j).id(j.id+String(j.seq))
@@ -21,15 +42,159 @@ struct ReviewList:View {
         }
     }
 }
+struct WindowPermissions:View {
+    @ObservedObject var model:Model
+    let w:TestWindow
+    let g:Grant
+    @State private var task=false
+    @State private var selected=Set<String>()
+    @State private var confirm=false
+    var accepted:Bool {g.remember || g.window_task==true}
+    var available:[ToolBinding] {
+        g.bindings.filter { b in
+            b.trusted != true && b.window_tool != true &&
+            !model.snapshot.pending.contains{$0.job==w.latest && $0.alias==b.alias}
+        }
+    }
+    var tools:[String] {available.map(\.alias).filter{selected.contains($0)}}
+    var includeTask:Bool {task && !accepted}
+    var names:[String] {(includeTask ? ["后续委托与回收"]:[]) + tools}
+    var sourceLabel:String {
+        let rev=String((w.revision ?? "").prefix(12))
+        return [g.project,rev,g.repository ?? ""].joined(separator:" · ")
+    }
+    var explanation:String {
+        let head=g.target+" · "+String(w.id.prefix(8))
+        return head+"\n"+names.joined(separator:"、")+"\n工具将使用所绑定账号的实际权限。可在项目授权撤销。"
+    }
+    func approveSelection() {
+        guard !names.isEmpty,let revision=w.revision else {return}
+        let request:[String:Any]=["action":"window_permit","id":w.id,"latest":w.latest,"grant":g.id,"target":g.target,
+                          "revision":revision,"task":includeTask,"tools":tools,"confirm":true]
+        model.invoke(request){
+            task=false
+            selected=[]
+        }
+    }
+    var body:some View {
+        panelContent.panel(20)
+            .alert("仅在这个窗口允许所选项？",isPresented:$confirm) {
+                Button("取消",role:.cancel){}
+                Button("确认允许"){approveSelection()}
+            } message: {Text(verbatim:explanation)}
+    }
+    var panelContent:some View {
+        VStack(alignment:.leading,spacing:10) {
+            HStack {
+                Label("本窗口许可",systemImage:"clock").font(.headline)
+                Badge(title:g.target)
+                Text(String(w.id.prefix(8))).font(.caption.monospaced())
+                Spacer()
+                Text(w.title).foregroundStyle(.secondary)
+            }
+            Text(verbatim:sourceLabel).textSelection(.enabled)
+            DisclosureGroup("查看授权边界") {Text(verbatim:g.brief).textSelection(.enabled)}
+            if accepted {
+                Label("后续委托与回收已允许",systemImage:"checkmark.circle.fill").foregroundStyle(Color.sea)
+            } else {
+                Toggle("允许本窗口后续委托与回收",isOn:$task)
+                Text("包括继续处理、限额内延期和到期回收。未选时，每笔新委托都需确认。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            permissionRows
+            controlRow
+        }
+    }
+    var permissionRows:some View {
+            ForEach(g.bindings){b in
+                if b.trusted==true || b.window_tool==true {
+                    Label(b.alias+" · "+b.permission,systemImage:"checkmark.circle.fill").foregroundStyle(Color.sea)
+                } else if available.contains(where:{$0.alias==b.alias}) {
+                    Toggle(isOn:Binding(get:{selected.contains(b.alias)},set:{yes in
+                        if yes {selected.insert(b.alias)} else {selected.remove(b.alias)}
+                    })) {
+                        Text(verbatim:b.alias+" · "+b.credentialLabel)
+                    }.help(b.executable)
+                } else {Text(b.alias+" · 请在上方请求中单独审阅").foregroundStyle(.secondary)}
+            }
+    }
+    @ViewBuilder var controlRow:some View {
+            Text("仅对本窗口生效。已授权工具可以接受不同参数。未选的工具仍按次询问，窗口关闭后本次许可失效。")
+                .font(.callout).foregroundStyle(.secondary)
+            if !accepted || !available.isEmpty {
+                Button("允许所选项…"){confirm=true}.buttonStyle(.borderedProminent).tint(.sea)
+                    .disabled(names.isEmpty || model.busy || !model.health.isEmpty || !model.snapshot.online || w.expired)
+            }
+    }
+}
+
+struct OpeningReview:View {
+    let g:Grant
+    let scope:Request.Scope
+    let accept:([String])->Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var selected=Set<String>()
+    var body:some View {
+        VStack(alignment:.leading,spacing:14) {
+            Text("允许本窗口委托与回收").font(.title2.bold())
+            Text(verbatim:g.project+" · "+g.target+" · "+String(scope.id.prefix(8)))
+            Text("含本次委托、后续排查、延期及到期回收。就绪后 \(scope.minutes) 分钟，含延期最多 \(scope.max_minutes) 分钟。")
+            Divider()
+            Text("一并允许的工具").font(.headline)
+            Text("未选工具在首次调用时单独询问。所选工具可用不同参数调用，并使用绑定账号的实际权限。")
+                .font(.callout).foregroundStyle(.secondary)
+            ScrollView {
+                VStack(alignment:.leading,spacing:10) {
+                    if g.bindings.isEmpty {Text("此目标未绑定工具。")}
+                    ForEach(g.bindings){b in
+                        if b.trusted==true {
+                            Label(b.alias+" · 项目已允许",systemImage:"checkmark.circle.fill").foregroundStyle(Color.sea)
+                        } else {
+                            Toggle(isOn:Binding(get:{selected.contains(b.alias)},set:{yes in
+                                if yes {selected.insert(b.alias)} else {selected.remove(b.alias)}
+                            })) {
+                                VStack(alignment:.leading,spacing:3) {
+                                    Text(verbatim:b.alias+" · "+b.credentialLabel)
+                                    Text(verbatim:b.executable).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                }
+                            }.toggleStyle(.checkbox)
+                        }
+                    }
+                }.frame(maxWidth:.infinity,alignment:.leading)
+            }.frame(maxHeight:210)
+            Divider()
+            Text("本窗口许可在关闭后失效，可在项目授权撤销。").font(.callout)
+            HStack {
+                Button("取消"){dismiss()}.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button(selected.isEmpty ? "仅允许窗口委托与回收" : "允许窗口及 \(selected.count) 个工具"){
+                    accept(selected.sorted())
+                }.buttonStyle(.borderedProminent).tint(.sea)
+            }
+        }.padding(24).frame(width:570)
+    }
+}
+
 struct ReviewCard:View {
     @ObservedObject var model:Model
     let r:Request
     @State private var token=""
+    @State private var selectTools=false
     @State private var extended=""
     @State private var expanded=false
     var g:Grant? {model.snapshot.grants.first{$0.id==r.grant}}
     var isTool:Bool {r.kind=="tool"}
     func caption(_ choice:String)->String {
+        if r.kind=="credential" && choice=="once" {return "已处理，继续"}
+        if r.window != nil && (isTool || r.kind=="task") {
+            switch choice {
+            case "once":return "仅本次调用"
+            case "task":return "仅本任务"
+            case "window":return "本窗口内允许…"
+            case "project":return "项目长期允许…"
+            default:break
+            }
+        }
         switch choice {
         case "once": return r.kind=="permissions" ? "允许本轮" : r.kind=="token" ? "仅使用一次" : "允许一次"
         case "task": return isTool ? "任务内允许此工具":"允许此任务"
@@ -38,8 +203,12 @@ struct ReviewCard:View {
         default:return "拒绝"
         }
     }
-    func decide(_ choice:String) {
+    func decide(_ choice:String,tools:[String]=[]) {
         var request:[String:Any]=["action":"answer","id":r.id,"nonce":r.nonce,"choice":choice]
+        if choice=="window" && !tools.isEmpty {
+            request["tools"]=tools
+            request["confirm"]=true
+        }
         if r.kind=="token" && choice != "deny" {request["token"]=token}
         token=""
         model.invoke(request)
@@ -52,7 +221,13 @@ struct ReviewCard:View {
                 Spacer()
                 Label(clockText(r.expires,full:true)+" 到期",systemImage:"clock").font(.callout).foregroundStyle(.secondary)
             }
-            if let grant=g {
+            if r.kind=="credential" {
+                if let b=g?.bindings.first(where:{$0.alias==r.alias && $0.source=="op"}) {
+                    Label("1Password · 保险库 › 条目 › 字段",systemImage:"key.horizontal").font(.callout).foregroundStyle(.secondary)
+                    Text(verbatim:b.itemPath).font(.headline).textSelection(.enabled)
+                    Text("只在 1Password 中修改。不要把密码或令牌发给 DSH。").font(.callout)
+                }
+            } else if let grant=g {
                 HStack{
                     Text(verbatim:grant.project).fontWeight(.semibold)
                     Text(verbatim:grant.environment)
@@ -68,12 +243,23 @@ struct ReviewCard:View {
                 Text(verbatim:grant.brief).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                 if !grant.domain.isEmpty {Text(verbatim:"*."+grant.domain).font(.callout.monospaced())}
                 if !grant.bindings.isEmpty {
-                    Text("可申请的工具 · "+grant.bindings.map{$0.alias+($0.trusted==true ? "（已允许）":"")}.joined(separator:"、"))
+                    Text("工具许可 · "+grant.bindings.map{$0.alias+"（"+$0.permission+"）"}.joined(separator:"、"))
                         .font(.callout)
                 }
             }
+            if let w=r.window {
+                HStack {
+                    Label(w.title+"临时窗口 · "+String(w.id.prefix(8)),systemImage:"clock")
+                    if w.action=="close" {Text("仅核对和回收")}
+                    else if let end=w.expires_at {Text(clockText(end)+" 到期")}
+                    else {Text("就绪后 \(w.minutes) 分钟，含延期最多 \(w.max_minutes) 分钟")}
+                }.font(.callout).foregroundStyle(.secondary)
+                if w.action=="open" && r.kind=="task" {
+                    Caution(text:"到期由 Mac 发起回收。离线、休眠或缺少许可都会延迟回收，无法保证云端准时删除。任务和工具的窗口许可需分别选择。")
+                }
+            }
             Divider()
-            Text(r.kind=="task" ? "DSH 的请求 · 请独立审阅":"本次请求的原文").font(.headline)
+            Text(r.kind=="task" ? "DSH 的请求 · 请独立审阅" : r.kind=="credential" ? "恢复操作":"本次请求的原文").font(.headline)
             Text(verbatim:r.body).font(.system(size:13,design:r.kind=="task" ? .default:.monospaced))
                 .lineSpacing(3).lineLimit(r.kind=="task" && !expanded ? 7:nil)
                 .textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
@@ -84,7 +270,7 @@ struct ReviewCard:View {
                 SecureField("粘贴令牌，仅传给本次调用",text:$token).controlSize(.large)
             }
             if isTool {
-                Caution(text:"工具可能加载项目配置、扩展和子进程。它们能使用该账号的实际权限。按任务或项目允许后，工作区内运行的项目代码也能用其他参数调用此工具。")
+                Caution(text:"工具可能加载项目配置、扩展和子进程。它们能使用该账号的实际权限。记住许可后，工作区内运行的代码也能用其他参数调用此工具。")
             } else if r.kind=="task" {
                 Caution(text:"允许后，Codex 可以在任务目录运行代码并联网。额外权限按审阅模式处理。CLI 登录由你另行授权。")
             } else if r.kind=="permissions" {
@@ -95,7 +281,11 @@ struct ReviewCard:View {
                 Spacer()
                 ForEach(r.choices.filter{$0 != "deny" && $0 != r.choices[1] && !(r.kind=="permissions" && $0=="session")},id:\.self){c in
                     Button(caption(c)){
-                        if ["session","project"].contains(c) {extended=c} else {decide(c)}
+                        if c=="window" && r.kind=="task" && r.allow_tools==true && r.window?.action=="open" {
+                            selectTools=true
+                        } else if ["session","project","window"].contains(c) {
+                            extended=c
+                        } else {decide(c)}
                     }
                 }
                 Button(caption(r.choices[1])){decide(r.choices[1])}
@@ -103,14 +293,27 @@ struct ReviewCard:View {
                     .disabled(g==nil || (r.kind=="token" && token.isEmpty))
             }.controlSize(.large).disabled(model.busy || !model.health.isEmpty || !model.snapshot.online)
         }.panel(20)
-        .alert(extended=="session" ? "扩大到此 Codex 会话？":"为此目标记住许可？",
+        .sheet(isPresented:$selectTools) {
+            if let grant=g, let scope=r.window {
+                OpeningReview(g:grant,scope:scope){tools in
+                    selectTools=false
+                    decide("window",tools:tools)
+                }
+            }
+        }
+        .alert(extended=="session" ? "扩大到此 Codex 会话？":extended=="window" ? "为本次窗口记住许可？":"为此目标记住许可？",
                isPresented:Binding(get:{!extended.isEmpty},set:{if !$0 {extended=""}}),presenting:extended){scope in
             Button("取消",role:.cancel){}
             Button("确认允许"){decide(scope)}
         } message:{ _ in
-            Text(extended=="session" ? "本次任务的 Codex 会话可以复用该权限。":isTool ?
-                 "此目标以后的任务也能调用该工具，可更改参数并使用其实际账号权限。可从项目授权撤销。":
-                 "此目标下未来的委托，包括新提交的源码，将直接执行。工具仍按各自的授权处理。在项目授权中可以取消。")
+            if extended=="window" {
+                Text((isTool ? "本窗口后续委托也能用其他参数调用此工具。" : "本窗口后续委托将自动接收，工具许可另行决定。")
+                     + "包括限额内延期和到期后的回收。关闭后失效，可在项目授权撤销。")
+            } else {
+                Text(extended=="session" ? "本次任务的 Codex 会话可以复用该权限。":isTool ?
+                     "此目标以后的任务也能调用该工具，可更改参数并使用其实际账号权限。可从项目授权撤销。":
+                     "此目标下未来的委托，包括新提交的源码，将直接执行。工具仍按各自的授权处理。在项目授权中可以取消。")
+            }
         }
     }
 }

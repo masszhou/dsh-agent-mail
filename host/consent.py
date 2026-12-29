@@ -22,6 +22,15 @@ from policy import INVALID, TARGET
 
 KEY = re.compile(r"[a-f0-9]{64}")
 JOB = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
+OPEN_TOOL_SELECTION = True
+OP_REMEDY = {
+    "OP_CLI": "Host 无法启动 op。请检查 1Password CLI 和指定启动器的路径及文件权限。",
+    "OP_ACCOUNT": "请检查 Mac 钥匙串是否解锁、服务账号令牌是否有效，以及它能否访问下方保险库。无需修改业务密码。",
+    "OP_UNLOCK": "请打开并解锁 1Password，确认已登录并允许 CLI 访问。",
+    "OP_FIELD": "指定字段不可用。请在 1Password 中检查保险库、条目名称和字段，补齐或更新有效内容。",
+    "OP_UNAVAILABLE": "暂时无法读取字段。请核对 1Password 的 CLI 集成、访问权限和连接。",
+    "OP_REJECTED": "工具返回了凭证拒绝信息。请核对下方条目的账号与目标是否匹配，必要时在 1Password 中更新字段。",
+}
 SENSITIVE = re.compile(r"(?i)-----BEGIN |op://|://[^\s/:]+:[^\s@]+@|"
                        r"\b(?:token|secret|password|authorization|cookie|api[-_]?key|"
                        r"(?:[a-z0-9]+[_-])+(?:secret|token|key|password))['\"]?\s*[:=]\s*\S|"
@@ -108,6 +117,31 @@ def remember(root, grant, resource, mode=None):
     return entry["grant"]==grant and entry["resource"]==resource
 
 
+def window_scope(db,uid,target,grant,now):
+    """Only Host-owned state qualifies a job for reuse of window permissions."""
+    import windows
+    row=windows.lookup(db,uid)
+    if not row:
+        return None
+    close=row["action"]=="close"
+    expires=row.get("expires_at")
+    require(JOB.fullmatch(row["id"]) and row["target"]==target and row["grant"]==grant
+            and row["latest"]==uid and row["action"] in ("open","continue","extend","close")
+            and row["state"]==("closing" if close else "preparing" if row["action"]=="open" else "working")
+            and (close or (expires>now if expires else row["state"]=="preparing")),"STALE")
+    return {k:row.get(k) for k in ("id","action","expires_at","hard_end","minutes","max_minutes")}
+
+
+def window_key(grant,scope):
+    return plans.digest(["window",grant,scope["id"]])
+
+
+def expiry(scope,limit):
+    if scope and scope["action"]!="close" and scope.get("expires_at"):
+        return min(scope["expires_at"],limit)
+    return limit
+
+
 def public(root,target,token):
     require(re.fullmatch(TARGET,target))
     record=read(root/"private/grants"/(target+".json"))
@@ -173,17 +207,46 @@ def pending(root):
     return sorted(result,key=lambda r:r['expires'])
 
 
-def consume(root,item):
+def _selection(item, reply, config):
+    """Only an advertised first open can carry a separate, explicit tool selection."""
+    if "tools" not in reply:
+        require("confirm" not in reply,"STALE")
+        return {}
+    scope=item.get("window")
+    require(reply.get("confirm") is True and reply.get("choice")=="window"
+            and item.get("allow_tools") is True and item["kind"]=="task" and not item["alias"]
+            and isinstance(scope,dict) and scope.get("action")=="open" and scope.get("id")==item["job"]
+            and item["id"]==task_key(item["job"]) and config and "window" in config,"STALE")
+    tools=reply["tools"]
+    allowed={b["alias"] for b in config["desktop"]["bindings"]}
+    require(isinstance(tools,list) and tools and all(isinstance(a,str) and a in allowed for a in tools)
+            and len(tools)==len(set(tools)))
+    return dict(tools=tools,confirm=True)
+
+
+def _bound(item,choice,selection):
+    # Preserve the signature of older replies. Dropping, adding or changing
+    # a selection in a signed response must invalidate the entire approval.
+    return plans.digest([item,choice,selection] if selection else [item,choice])
+
+
+def _response(root,item,config=None):
     folder=home(root)
     answer=folder/("reply-"+item['id']+".json")
     try:
         result=read(answer)
     except FileNotFoundError:
-        return None
-    require(isinstance(result,dict) and result.get("nonce")==item["nonce"]
-            and result.get("bound")==plans.digest([item,result.get("choice")]),"STALE")
+        return None,[]
+    require(isinstance(result,dict) and result.get("nonce")==item["nonce"],"STALE")
+    selection=_selection(item,result,config)
+    require(set(result)=={"choice","nonce","bound"}|set(selection)
+            and result.get("bound")==_bound(item,result.get("choice"),selection),"STALE")
     require(result.get("choice") in item["choices"])
-    return result["choice"]
+    return result["choice"],selection.get("tools",[])
+
+
+def consume(root,item):
+    return _response(root,item)[0]
 
 
 def clear(root,key):
@@ -211,17 +274,20 @@ def pending_all(root):
                     and path.name=="pending-"+item["id"]+".json" and KEY.fullmatch(item["grant"])
                     and all(isinstance(item[k],str) for k in ("nonce","target","title","body","kind","expires","alias"))
                     and isinstance(item["choices"],list) and len(item["choices"])>=2
-                    and all(x in ("deny","once","session","task","project") for x in item["choices"])):
+                    and all(x in ("deny","once","session","task","window","project") for x in item["choices"])):
                 yield item
         except (OSError,ValueError,TypeError,KeyError,RecursionError):
             continue
 
 
-def alive(root,uid,kind):
+def alive(root,uid,kind,item):
     dbpath=root/"private/mail-v2.sqlite"
     with contextlib.closing(sqlite3.connect(dbpath.as_uri()+"?mode=ro",uri=True)) as db:
         row=db.execute("""SELECT j.state,j.code FROM jobs j LEFT JOIN cancel c ON j.id=c.job
                        WHERE j.id=? AND c.job IS NULL""",(uid,)).fetchone()
+        if "window" in item or "window" in item["choices"]:
+            scope=window_scope(db,uid,item["target"],item["grant"],stamp())
+            require(scope and item.get("window")==scope,"STALE")
         return row and ((kind=="task" and row==("accepted","AWAITING_APPROVAL")) or
                         (kind!="task" and row[0] in ("running","dispatching")))
 
@@ -237,9 +303,13 @@ def answer(root, request, route):
         item=read(path)
         choice=request["choice"]
         require(item["id"]==key and item["nonce"]==request.get("nonce") and item["expires"]>stamp(),"STALE")
-        require(choice in item["choices"] and alive(root,item["job"],item["kind"]),"STALE")
+        require(choice in item["choices"] and alive(root,item["job"],item["kind"],item),"STALE")
         active=grants.active(root,route).get(item["target"])
         require(active and plans.digest(active)==item["grant"],"STALE")
+        selection=_selection(item,request,active["config"])
+        if selection:
+            require(set(request)=={"action","id","choice","nonce","tools","confirm"}
+                    and request["action"]=="answer")
         if item['kind']=='token' and choice!='deny':
             token=request["token"]
             require(isinstance(token,str) and token.isprintable() and token.strip() and len(token.encode())<=8192)
@@ -253,7 +323,7 @@ def answer(root, request, route):
                 require(os.write(fd,payload)==len(payload))
             finally:
                 os.close(fd)
-        put(answer,dict(choice=choice,nonce=item["nonce"],bound=plans.digest([item,choice])))
+        put(answer,dict(choice=choice,nonce=item["nonce"],bound=_bound(item,choice,selection),**selection))
     return {}
 
 
@@ -275,12 +345,22 @@ def ready(router,row):
 
 def preflight(router,req,token,config,data,meta):
     """Pin human approval to this delivery, grant generation and source revision."""
+    # Do not let a previously submitted reply recreate a permission after
+    # forget(). Only the short read/consume operation holds this lock.
+    with plans.locked(router.root):
+        return _preflight(router,req,token,config,data,meta)
+
+
+def _preflight(router,req,token,config,data,meta):
     uid=req["id"]
     folder=home(router.root)
     key=task_key(uid)
     target=req['target']
     path=folder/("pending-"+key+".json")
     body="\n\n".join([data["task"],*data["context"]])
+    scope=window_scope(router.db,uid,target,token,router.clock()) if "window" in config else None
+    choices=["deny","task","window","project"] if scope else ["deny","task","project"]
+    expires=expiry(scope,req["expires_at"])
     if "questions" in data:
         body+="\n\nHost 提问\n"+"\n".join(data["questions"])
     labels={"prior_reply":"此前的 DSH 补充","cell_reply":"本次 DSH 补充",
@@ -289,43 +369,96 @@ def preflight(router,req,token,config,data,meta):
         if name in data:
             body+="\n\n"+title+"\n"+data[name]
     description=("Git "+meta["revision"]+"\n"+config["ref"]+" · "+data["intent"]+"\n\n"+body)
-    binding=plans.digest(dict(request=req,grant=token,data=data,meta=meta))
+    binding=dict(request=req,grant=token,data=data,meta=meta)
+    can_select=scope and scope["action"]=="open" and not router.db.execute(
+        "SELECT launched FROM window_turns WHERE job=?",(uid,)).fetchone()[0]
     if path.exists():
         item=read(path)
-        require(item.get("binding")==binding and item["body"]==description and item["grant"]==token and item["job"]==uid
-                and item["expires"]==req["expires_at"] and item["id"]==key and not item["alias"]
-                and item["choices"]==["deny","task","project"] and item["title"]=="审阅本次委托"
+        if "allow_tools" in item:
+            require(item["allow_tools"] is True and can_select,"STALE")
+            binding["allow_tools"]=True
+        require(item.get("binding")==plans.digest(binding) and item["body"]==description and item["grant"]==token and item["job"]==uid
+                and item["expires"]==expires and item["id"]==key and not item["alias"]
+                and item["choices"]==choices and item.get("window")==scope and item["title"]=="审阅本次委托"
                 and item["target"]==target and item["kind"]=="task" and item["expires"]>router.clock(),"STALE")
-        choice=consume(router.root,item)
+        choice,tools=_response(router.root,item,config)
         if not choice:
             return None
-        if choice=="project":
-            remember(router.root,token,"task",True)
-        audit(router.root,uid,"TASK_"+choice.upper(),grant=token,revision=meta["revision"])
+        if tools:
+            require(plans.digest(grants.active(router.root,router.route).get(target))==token
+                    and alive(router.root,uid,"task",item) and item["expires"]>router.clock(),"STALE")
+            _permit(router.root,token,scope,uid,meta["revision"],True,tools,"TASK_WINDOW_TOOLS")
+        else:
+            if choice=="project":
+                remember(router.root,token,"task",True)
+            if choice=="window":
+                remember(router.root,window_key(token,scope),"task",True)
+            audit(router.root,uid,"TASK_"+choice.upper(),grant=token,revision=meta["revision"])
         clear(router.root,key)
-        return choice in ("task","project")
+        return choice in ("task","window","project")
+    if scope and remember(router.root,window_key(token,scope),"task"):
+        audit(router.root,uid,"TASK_WINDOW_ALLOWED",grant=token,revision=meta["revision"])
+        return True
     if remember(router.root,token,"task"):
         audit(router.root,uid,"TASK_PROJECT_ALLOWED",grant=token,revision=meta["revision"])
         return True
-    require(req["expires_at"]>router.clock(),"STALE")
-    item=packet(uid,token,target,"task","审阅本次委托",description,req["expires_at"],["deny","task","project"])
-    item["binding"]=binding
+    require(expires>router.clock(),"STALE")
+    item=packet(uid,token,target,"task","审阅本次委托",description,expires,choices)
+    if scope:
+        item["window"]=scope
+    if can_select:
+        item["allow_tools"]=binding["allow_tools"]=True
+    item["binding"]=plans.digest(binding)
     put(path,item)
     return None
+
+
+class _CleanupBroker(vault.Broker):
+    """Keep retired names off the credential broker and shadow PATH fallbacks."""
+    def __init__(self,*args,disabled,**kwargs):
+        super().__init__(*args,**kwargs)
+        self.disabled=disabled
+
+    @property
+    def instructions(self):
+        return (super().instructions+" The following aliases changed or are unavailable: "
+                +", ".join(self.disabled)+". Never invoke or replace them. Use only remaining approved tools "
+                "for cleanup. Return blocked unless you can independently verify complete restoration.")
+
+    def install_commands(self,folder):
+        super().install_commands(folder)
+        for alias in self.disabled:
+            path=folder/alias
+            with path.open("x",encoding="utf-8") as f:
+                f.write("#!/bin/sh\necho 'Host CLI: CLI_CHANGED' >&2\nexit 125\n")
+            path.chmod(0o500)
 
 
 class Session:
     def __init__(self, router, uid, token, config, stop):
         self.uid, self.root, self.token = uid, router.root, token
         self.config = config
+        self.router = router
+        self.scope = (window_scope(router.db,uid,config["target"],token,router.clock())
+                      if "window" in config else None)
         self.stop = stop
         self.settings = config["desktop"]
         self.mode = self.settings["review"]
         self.mcp = self.settings["mcp"]
         self.granted = set()
+        self.declined = set()
         self.deadline = 0
         self.failures = set()
         self.tool_request = None
+
+    def current(self):
+        if not self.scope:
+            return True
+        try:
+            return self.scope==window_scope(self.router.db,self.uid,self.config["target"],
+                                            self.token,self.router.clock())
+        except Error:
+            return False
 
     def reconcile(self,result):
         """A later verification marker cannot cancel an observed refusal or lost CLI result."""
@@ -341,7 +474,7 @@ class Session:
 
     def request(self,kind,title,body,choices,alias=""):
         if (len(body.encode())>65536 or INVALID.search(body) or SENSITIVE.search(body)
-                or self.stop()):
+                or not self.current() or self.stop()):
             audit(self.root,self.uid,"UNSAFE_OR_CANCELLED_REQUEST")
             return "deny",None
         now = time.monotonic()
@@ -351,7 +484,9 @@ class Session:
         expires = now + codex_settings.options()["approval"] * 60
         iso=datetime.fromtimestamp(time.time()+expires-time.monotonic(),timezone.utc).isoformat(
             timespec="seconds").replace("+00:00","Z")
-        item=packet(self.uid,self.token,self.config['target'],kind,title,body,iso,choices,alias=alias)
+        item=packet(self.uid,self.token,self.config['target'],kind,title,body,expiry(self.scope,iso),choices,alias=alias)
+        if self.scope:
+            item["window"]=self.scope
         folder=home(self.root)
         key=item['id']
         fd=None
@@ -372,8 +507,18 @@ class Session:
             clear(self.root,key)
 
     def _wait(self,item,expires,fd,kind):
-        while time.monotonic()<expires and not self.stop():
-            result=consume(self.root,item)
+        while time.monotonic()<expires and self.current() and not self.stop():
+            if kind=="tool":
+                with plans.locked(self.root):
+                    if not (home(self.root)/("pending-"+item["id"]+".json")).exists():
+                        audit(self.root,self.uid,"TOOL_REVOKED")
+                        return "deny",None
+                    result=consume(self.root,item)
+                    if result in ("project","window"):
+                        key=self.token if result=="project" else window_key(self.token,self.scope)
+                        remember(self.root,key,"cli-"+item["alias"],True)
+            else:
+                result=consume(self.root,item)
             if result:
                 secret=None
                 if fd is not None and result!="deny":
@@ -450,6 +595,8 @@ class Session:
     def authorize(self,binding,args):
         self.tool_request=None
         alias=binding["alias"]
+        if alias in self.declined or not self.current():
+            return False
         details=dict(tool=alias,executable=binding['executable'],credential=binding["source"],
                      cwd=binding["cwd"],args=args)
         body=json.dumps(details,ensure_ascii=False,indent=2)
@@ -457,12 +604,17 @@ class Session:
             return False
         self.tool_request=(alias,body)
         key="cli-"+alias
-        if alias in self.granted or remember(self.root,self.token,key):
-            audit(self.root,self.uid,"TOOL_ALLOWED "+alias,digest=plans.digest(details))
-            return True
-        choice,_=self.request("tool","授权工具 · "+alias,body,["deny","once","task","project"],alias)
-        if choice=="project":
-            remember(self.root,self.token,key,True)
+        with plans.locked(self.root):
+            if alias in self.granted or remember(self.root,self.token,key):
+                audit(self.root,self.uid,"TOOL_ALLOWED "+alias,digest=plans.digest(details))
+                return True
+            choices=["deny","once","task","project"]
+            if self.scope:
+                if remember(self.root,window_key(self.token,self.scope),key):
+                    audit(self.root,self.uid,"TOOL_WINDOW_ALLOWED "+alias,digest=plans.digest(details))
+                    return True
+                choices.insert(-1,"window")
+        choice,_=self.request("tool","授权工具 · "+alias,body,choices,alias)
         if choice=="task":
             self.granted.add(alias)
         return choice!="deny"
@@ -478,6 +630,23 @@ class Session:
             self.failures.add("DENIED")
         return value
 
+    def recover(self,alias,reason):
+        # The local App resolves the item name from its pinned project settings.
+        # Never put a field reference, CLI diagnostic or token in the request.
+        if (reason not in OP_REMEDY or not self.tool_request or self.tool_request[0]!=alias
+                or not any(b["alias"]==alias and b["source"]=="op" for b in self.settings["bindings"])):
+            return False
+        note=("工具已运行一次。继续后，Codex 会收到原退出结果，Host 不会自动重放该命令。"
+              if reason=="OP_REJECTED" else "工具尚未运行。继续后将重新读取同一字段，再执行已批准的命令。")
+        audit(self.root,self.uid,reason,alias=alias)
+        choice,_=self.request("credential","请检查 1Password · "+alias,
+                              OP_REMEDY[reason]+"\n"+note,["deny","once"],alias)
+        if choice!="once":
+            self.declined.add(alias)
+            self.failures.add("DENIED")
+            return False
+        return True
+
     def record(self,event):
         if event["result"] not in ("OK","CLI_FAILED"):
             self.failures.add(event["result"])
@@ -488,11 +657,41 @@ class Session:
 
     def broker(self,work):
         selected=[]
+        disabled=[]
+        closing=self.scope and self.scope["action"]=="close"
         for item in self.settings["bindings"]:
-            if item["identity"]!=identity(item["executable"]):
-                raise Uncertain()
+            try:
+                valid=item["identity"]==identity(item["executable"])
+                if valid and closing:
+                    valid=vault.validate(unpin(item))==unpin(item)
+            except (OSError,vault.Unavailable):
+                valid=False
+            if not valid:
+                if not closing:
+                    raise Uncertain()
+                disabled.append(item["alias"])
+                self.declined.add(item["alias"])
+                audit(self.root,self.uid,"CLI_CHANGED "+item["alias"])
+                continue
             selected.append(unpin(item))
-        return vault.Broker(work,selected,self.authorize,self.record,once=self.once)
+        deadline=None
+        if self.scope and self.scope["action"]!="close" and self.scope["expires_at"]:
+            deadline=datetime.fromisoformat(self.scope["expires_at"]).timestamp()
+        options=dict(once=self.once,recover=self.recover,expires=deadline)
+        if disabled:
+            if not selected:
+                raise Uncertain()
+            broker=_CleanupBroker(work,selected,self.authorize,self.record,disabled=disabled,**options)
+        else:
+            broker=vault.Broker(work,selected,self.authorize,self.record,**options)
+        if closing:
+            # A package update can race the checks above. Reconcile the broker's
+            # final resolved paths with the original grant after it pins them.
+            for item in self.settings["bindings"]:
+                approved=broker.bindings.get(item["alias"])
+                if approved and (approved!=unpin(item) or identity(approved["executable"])!=item["identity"]):
+                    raise Uncertain()
+        return broker
 
 
 def queue_delete(root,key):
@@ -514,6 +713,17 @@ def cleanup_keys(root,route):
         path.unlink()
 
 
+def set_window(record,request):
+    if "window" not in request:
+        return
+    require(request.get("confirm") is True)
+    if request["window"] is None:
+        record.pop("window",None)
+    else:
+        # grants.validate checks remote scope, permitted durations and driver.
+        record["window"]=request["window"]
+
+
 def register(root,request,route):
     """Create a project capability from a local UI action. No task or login is recorded."""
     require(request.get("confirm") is True)
@@ -531,6 +741,7 @@ def register(root,request,route):
         record["staging"]=True
     if level=="remote":
         record["preview_domain"]=request["domain"]
+    set_window(record,request)
     grants.validate(record,route)
     with plans.locked(root):
         active=grants.records(root,route)
@@ -545,8 +756,66 @@ def register(root,request,route):
     return {}
 
 
+def _permit(root,token,scope,uid,revision,task,tools,code):
+    """Under the Host approval lock grant only the reviewed resources, task last."""
+    key=window_key(token,scope)
+    selected=["cli-"+a for a in tools]+(["task"] if task else [])
+    added=[r for r in selected if not remember(root,key,r)]
+    require(added,"STALE")
+    try:
+        for resource in added:
+            remember(root,key,resource,True)
+        audit(root,uid,code,grant=token,window=scope["id"],revision=revision,resources=added)
+    except BaseException:
+        for resource in added:
+            remember(root,key,resource,False)
+        raise
+
+
+def window_permit(root,request,route):
+    """Local, explicit add-only permission. Never answer a pending approval."""
+    import windows
+    from history import open_database
+    from router import UUID
+    require(set(request)=={"action","target","grant","id","latest","revision","confirm","task","tools"}
+            and request["action"]=="window_permit" and request["confirm"] is True)
+    target,token,uid=request["target"],request["grant"],request["latest"]
+    task,tools=request["task"],request["tools"]
+    require(isinstance(target,str) and re.fullmatch(TARGET,target)
+            and isinstance(token,str) and KEY.fullmatch(token)
+            and all(isinstance(k,str) and JOB.fullmatch(k) for k in (uid,request["id"]))
+            and isinstance(request["revision"],str) and re.fullmatch(r"[a-f0-9]{40}",request["revision"])
+            and type(task) is bool and isinstance(tools,list) and (task or tools)
+            and all(isinstance(a,str) and vault.ALIAS.fullmatch(a) for a in tools)
+            and len(tools)==len(set(tools)))
+    with plans.locked(root):
+        record=grants.records(root,route).get(target)
+        require(record and plans.digest(record)==token and "window" in record["config"],"STALE")
+        allowed={b["alias"] for b in record["config"]["desktop"]["bindings"]}
+        require(set(tools)<=allowed)
+        db=open_database(root,UUID,readonly=True)
+        require(db is not None,"STALE")
+        with contextlib.closing(db):
+            db.execute("BEGIN")
+            w=windows.lookup(db,uid)
+            require(w and all(w[k]==request[k] for k in ("target","grant","id","latest","revision")),"STALE")
+            job=db.execute("""SELECT j.state FROM jobs j LEFT JOIN cancel c ON j.id=c.job
+                              WHERE j.id=? AND c.job IS NULL""",(uid,)).fetchone()
+            running=w["state"] in ("preparing","working") and job and job[0] in ("dispatching","running")
+            require(running or (w["state"]=="ready" and job==("completed",)),"STALE")
+            require((w["expires_at"] is None and w["state"]=="preparing")
+                    or (w["expires_at"] and w["expires_at"]>stamp()),"STALE")
+            require(not any(item["job"]==uid and (item["alias"] in tools or item["kind"]=="task")
+                            for item in pending_all(root)),"BUSY")
+            _permit(root,token,w,uid,w["revision"],task,tools,"WINDOW_PERMIT")
+    return {}
+
+
 def command(root,request,route):
     action=request["action"]
+    require("tools" not in request or action in ("answer","window_permit"))
+    if action=="window_permit":
+        return window_permit(root,request,route)
     if action=="answer":
         return answer(root,request,route)
     if action=="register":
@@ -567,16 +836,36 @@ def command(root,request,route):
         require(record["runtime"]=="host-cli")
         folder=root/"private/grants"
         settings=record.get('desktop',dict(review="ask",mcp=False,bindings=[]))
-        if action=="forget":
-            for resource in ["task"]+["cli-"+b["alias"] for b in settings["bindings"]]:
-                remember(root,request["grant"],resource,False)
-            return {}
         dbpath=root/"private/mail-v2.sqlite"
+        keys=[request["grant"]]
         if dbpath.exists():
             with contextlib.closing(sqlite3.connect(dbpath.as_uri()+"?mode=ro",uri=True)) as db:
-                busy=db.execute("""SELECT request FROM jobs WHERE state IN
-                                ('accepted','dispatching','running','needs_decision') OR code='CELL_INPUT_REQUIRED'""")
-                require(not any(json.loads(r[0])["target"]==target for r in busy),"BUSY")
+                if "window" in record:
+                    import windows
+                    for w in windows.outstanding(db):
+                        if w["target"]==target:
+                            require(action=="forget","WINDOW_ACTIVE")
+                            keys.append(window_key(request["grant"],w))
+                if action!="forget":
+                    busy=db.execute("""SELECT request FROM jobs WHERE state IN
+                                    ('accepted','dispatching','running','needs_decision') OR code='CELL_INPUT_REQUIRED'""")
+                    require(not any(json.loads(r[0])["target"]==target for r in busy),"BUSY")
+        if action=="forget":
+            # A reply is durable before the worker consumes it. Retire the
+            # nonce too: task review will be reissued; a tool must stop.
+            for item in list(pending_all(root)):
+                if item["grant"]!=request["grant"] or item["kind"] not in ("task","tool"):
+                    continue
+                try:
+                    reply=read(home(root)/("reply-"+item["id"]+".json"))
+                except FileNotFoundError:
+                    continue
+                if isinstance(reply,dict) and reply.get("choice") in ("project","window"):
+                    clear(root,item["id"])
+            for key in keys:
+                for resource in ["task"]+["cli-"+b["alias"] for b in settings["bindings"]]:
+                    remember(root,key,resource,False)
+            return {}
         old_key=new_key=None
         if action=="retire":
             require("desktop" in record)
@@ -589,18 +878,24 @@ def command(root,request,route):
             if request["review"]=="legacy":
                 require(not settings["bindings"])
                 record.pop("desktop",None)
+                record.pop("window",None)
             else:
                 settings.update(review=request["review"],mcp=request.get("mcp",False))
                 record["desktop"]=settings
+                if "brief" in request:
+                    require(request.get("confirm") is True)
+                    record["brief"]=request["brief"]
+                set_window(record,request)
         elif action=="create":
             new=request["name"]
             require(re.fullmatch(TARGET,new) and new not in active and len(active)<grants.LIMIT)
             require(not (root/"private/plans"/(new+".json")).exists())
             require(not (folder/(new+".json")).exists())
-            for key in ("preview_driver","preview_recovery","preview_domain","staging","tools"):
+            for key in ("preview_driver","preview_recovery","preview_domain","staging","tools","window"):
                 record.pop(key,None)
             record.update(target=new,brief=request["brief"],staging=True,preview_domain=request["domain"],
                           desktop=dict(review=request["review"],mcp=False,bindings=[]))
+            set_window(record,request)
             target=new
         elif action=="attach":
             require("desktop" in record and request.get("confirm") is True)

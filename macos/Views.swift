@@ -99,7 +99,10 @@ struct ShellView: View {
         .alert("暂停收件服务？",isPresented:$stop){
             Button("Cancel",role:.cancel){}
             Button("Stop",role:.destructive){model.invoke(["action":"stop"])}
-        } message:{Text("这不会关闭窗口。新委托会在后台重新启动后接收。")}
+        } message:{
+            Text(s.windows.isEmpty ? "新委托会在后台重新启动后接收。":
+                 "还有临时环境尚未确认回收。停止后台会延迟到期回收，重新启动后才能继续。")
+        }
         .alert("Agent Mail",isPresented:Binding(get:{!model.problem.isEmpty},set:{if !$0 {model.problem=""}})) {
             Button("OK"){model.problem=""}
         } message: {Text(verbatim:model.problem)}
@@ -198,7 +201,7 @@ struct JobView:View {
                             }
                         } message:{Text("这不会撤回已执行的操作。若云端资源已创建，请核对回收记录。")}
                 }
-                if j.paused || model.snapshot.pending.contains(where:{$0.job==j.id}) {
+                if j.paused || model.snapshot.pending.contains(where:{$0.job==j.id}) || model.snapshot.warnings.contains(where:{$0.latest==j.id}) {
                     Button("查看请求"){model.page = .approvals}.buttonStyle(.borderedProminent)
                 }
             }
@@ -232,6 +235,21 @@ struct JobView:View {
         }.padding([.top,.leading],22).padding(.trailing,17).padding(.bottom,12).frame(maxWidth:.infinity,alignment:.leading)
     }
     @ViewBuilder var overview:some View {
+        if let w=model.snapshot.windows.first(where:{$0.latest==j.id || $0.id==j.id}) {
+            VStack(alignment:.leading,spacing:6) {
+                HStack {
+                    Label("临时窗口 · "+String(w.id.prefix(8)),systemImage:"clock").font(.headline)
+                    Spacer()
+                    Badge(title:w.expired && w.state=="ready" ? "到期，待回收" : w.title,
+                          color:w.state=="ready" && !w.expired ? .sea:.amber)
+                }
+                if let end=w.expires_at {
+                    Text("到期时间　"+clockText(end,full:true)).font(.callout)
+                }
+                Text("请直接回复 DSH 反馈结果、申请延期或要求回收。到期由 Mac 尝试回收，离线会延迟。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }.panel()
+        }
         VStack(alignment:.leading,spacing:10) {
             Label("DSH 委托",systemImage:"tray.and.arrow.down").font(.headline)
             Text(verbatim:j.goal).textSelection(.enabled).lineSpacing(3).lineLimit(expanded ? nil : 4)

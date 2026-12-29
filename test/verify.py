@@ -24,6 +24,7 @@ def main():
         cli.error("Pass a local image name")
     run("node", "--test", *sorted(str(path.relative_to(ROOT)) for path in (ROOT / "test").glob("*.test.mjs")))
     python("-m", "unittest", "discover", "-s", "test")
+    python("test/window_interop.py")
     python("test/recovery.py")
     python("test/recovery.py", "--rounds", "12", "--limit", "4")
     python("test/endurance.py")

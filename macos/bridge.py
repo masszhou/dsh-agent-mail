@@ -17,7 +17,7 @@ from check import decode, read_file
 from diagnostics import lock_state
 from history import open_database
 import codex_settings
-import delegation, grants, mail, plans, workflow
+import consent, delegation, grants, mail, plans, windows, workflow
 from router import UUID
 
 def require(test):
@@ -75,12 +75,12 @@ def snapshot(root):
         item=grants.public(r)
         item.update(brief=plain(c.get('brief')),managed="preview_driver" in c,
                     repository=c.get("repository",""),tracking=c.get("tracking",""),
-                    domain=c.get("preview_domain",""),review="legacy",remember=False,bindings=[])
+                    domain=c.get("preview_domain",""),window=c.get("window"),review="legacy",remember=False,bindings=[])
         if "desktop" in c:
-            import consent
             item.update(consent.public(root,target,item['id']))
         items.append(item)
     jobs=[]
+    active=[]
     projects={(r["target"],r["id"]):r["project"] for r in items}
     db=open_database(root,UUID,readonly=True)
     if db:
@@ -88,6 +88,14 @@ def snapshot(root):
             db.row_factory=sqlite3.Row
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
+            for w in windows.outstanding(db):
+                active.append({k:w[k] for k in ("id","target","state","latest","expires_at","hard_end","grant","revision")})
+                for item in items:
+                    if item["id"]==w["grant"] and item["window"] is not None:
+                        key=consent.window_key(item["id"],w)
+                        item["window_task"]=consent.remember(root,key,"task")
+                        for binding in item["bindings"]:
+                            binding["window_tool"]=consent.remember(root,key,"cli-"+binding["alias"])
             tables={row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             revision="(SELECT revision FROM source_pins WHERE job=j.id)" if "source_pins" in tables else "NULL"
             checks="(SELECT COUNT(*) FROM agent_checks WHERE job=j.id{})"
@@ -103,13 +111,15 @@ def snapshot(root):
                 jobs.append(job_summary(row,projects))
     waiting=[]
     if (root/"private/desktop").is_dir():
-        import consent
         waiting=consent.pending(root)
+        if not getattr(consent,'OPEN_TOOL_SELECTION',False):
+            for item in waiting:
+                item.pop('allow_tools',None)
     version=root/"bin/.version"
     settings=codex_settings.load(root)
     settings["local"]=codex_settings.local()
     settings["defaults"]=dict(codex_settings.DEFAULT,hourly=route['hourly_limit'])
-    return dict(codex=settings,online=lock_state(root)=="held",jobs=jobs,grants=items,pending=waiting,
+    return dict(codex=settings,online=lock_state(root)=="held",jobs=jobs,grants=items,pending=waiting,windows=active,
                 cleanup=len(list((root/"private/desktop").glob("delete-*.json"))),
                 version=version.read_text().strip() if version.is_file() else "local",
                 integrated=(root/"bin/consent.py").is_file() or root!=mail.DEFAULT)
@@ -160,8 +170,10 @@ def detail(root, uid):
             for key in ('remote','status','tls_verified','removed','withdrawn_status','post_delete_statuses','ports_closed'):
                 if key in dep:
                     deployment.append(key+" = "+json.dumps(dep[key]))
+            if isinstance(dep.get("window"),dict):
+                for key in ("id","action","expires_at"):
+                    deployment.append("window."+key+" = "+json.dumps(dep["window"].get(key)))
         if (root/"private/desktop").is_dir():
-            import consent
             for entry in consent.history(root,uid):
                 position=len(events)
                 if entry["code"].startswith("TASK_"):
@@ -179,6 +191,8 @@ def detail(root, uid):
 
 def dispatch(root, request):
     cmd=request["action"]
+    if cmd=="answer" and "tools" in request:
+        require(getattr(consent,"OPEN_TOOL_SELECTION",False))
     if cmd=="snapshot":
         return snapshot(root)
     if cmd=="detail":
@@ -190,7 +204,7 @@ def dispatch(root, request):
         require(root!=mail.DEFAULT or (root/"bin/codex_settings.py").is_file())
         return codex_settings.save(root,mail.route_for(root),request)
     if cmd=="locate":
-        import consent, vault
+        import vault
         name=request["name"]
         require(vault.ALIAS.fullmatch(name))
         path=shutil.which(name,path=vault.PATH)
@@ -198,7 +212,7 @@ def dispatch(root, request):
             raise consent.Error("CLI_NOT_FOUND")
         return dict(path=path)
     if cmd=="check_op":
-        import consent, vault
+        import vault
         require(request.get("confirm") is True)
         if not vault.check_op(request["reference"],request.get("expected")):
             raise consent.Error("OP_FAILED")
@@ -241,7 +255,6 @@ def dispatch(root, request):
                 require(isinstance(request.get("choice"),str) and request["choice"].strip())
             workflow.resolve(db,request['id'],request['seq'],request.get('choice') or None)
         return {}
-    import consent
     require(root!=mail.DEFAULT or (root/"bin/consent.py").is_file())
     return consent.command(root,request,mail.route_for(root))
 

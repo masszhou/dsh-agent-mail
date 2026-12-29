@@ -383,6 +383,19 @@ def _checkout(target, commit, body, trees, blobs, files):
         raise
 
 
+def detached(view,revision,checkout,ref):
+    """Repeat the verified object traversal on a Host-private window snapshot."""
+    _require(OID.fullmatch(revision) and BRANCH.fullmatch(ref))
+    try:
+        tree, body = _commit_tree(view, revision)
+        files, size, modes, trees, blobs = _tree(view, tree)
+        _checkout(checkout, revision, body, trees, blobs, files)
+        return files, dict(revision=revision, tree=tree, ref=ref, files=len(files), bytes=size,
+                           executable=modes)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        raise ValueError("Pinned window source unavailable") from None
+
+
 def acquire(config, revision=None, *, checkout=None):
     """Read the selected branch tip or an exact commit reachable from that tip."""
     validate(config)

@@ -101,6 +101,57 @@ class DesktopBridge(unittest.TestCase):
         self.assertEqual((snap["pending"], snap["grants"], snap["jobs"]), ([], [], []))
         self.assertFalse(list((root / "private").iterdir()))
 
+    def test_remote_window_configuration_and_scope_do_not_expose_private_state(self):
+        grants.revoke(self.root,"worker",self.host.key)
+        self.host.issue(preview_domain="preview.invalid")
+        window=dict(minutes=60,max_minutes=120)
+        args=dict(action="configure",target="worker",grant=self.host.key,review="ask",
+                  brief="Temporary remote resources only",window=window,confirm=True)
+        self.assertEqual(self.wire(dict(args,confirm=False),fails=True)["failure"],"INVALID")
+        for invalid in [dict(minutes=1,max_minutes=0),dict(minutes=3,max_minutes=2),
+                        dict(minutes=True,max_minutes=60),dict(minutes=1,max_minutes=1441)]:
+            self.wire(dict(args,window=invalid),fails=True)
+        self.wire(args)
+        item,=self.app("snapshot")["grants"]
+        self.assertEqual((item["brief"],item["window"]),(args["brief"],window))
+        self.host.key=item["id"]
+        tag=f"delegate:{self.host.key}:inspect:{fixture.FIRST}:open"
+        row=self.host.send("Keep available",task=tag)
+        snap=self.wire(dict(action="snapshot"))
+        prompt,=snap["pending"]
+        current,=snap["windows"]
+        self.assertEqual(current["id"],row["job"])
+        self.assertEqual(current["state"],"preparing")
+        self.assertEqual(current["grant"],item["id"])
+        self.assertRegex(current["revision"],r"^[a-f0-9]{40}$")
+        self.assertEqual(prompt["window"]["id"],current["id"])
+        self.assertIn("window",prompt["choices"])
+        self.assertIs(prompt["allow_tools"],True)
+        self.assertNotIn("origin",current)
+        self.assertNotIn("proof",current)
+        self.assertEqual(self.wire(dict(args,grant=item["id"],window=None),fails=True)["failure"],"WINDOW_ACTIVE")
+        self.wire(dict(action="answer",id=prompt["id"],nonce=prompt["nonce"],choice="deny"))
+        self.assertTrue(self.host.worker.work())
+        self.assertEqual(self.app("snapshot")["windows"],[])
+        self.wire(dict(args,grant=item["id"],window=None))
+        self.assertIsNone(self.app("snapshot")["grants"][0]["window"])
+
+    def test_local_credential_hint_survives_revoking_permits(self):
+        self.enable()
+        script=self.root.parent/"fake-app"
+        script.write_text("#!/bin/sh\nexit 0\n")
+        script.chmod(0o700)
+        item=dict(alias="tool",source="op",reference="op://Examples/Synthetic/access",
+                  variable="ACCESS",executable=str(script))
+        self.app("attach",target="worker",grant=self.host.key,confirm=True,binding=item)
+        grant,=self.app("snapshot")["grants"]
+        consent.remember(self.root,grant["id"],"cli-tool",True)
+        self.app("forget",target="worker",grant=grant["id"])
+        binding,=self.wire(dict(action="snapshot"))["grants"][0]["bindings"]
+        self.assertFalse(binding["trusted"])
+        self.assertEqual(binding["reference"],item["reference"])
+        self.assertNotIn(item["reference"],repr(self.host.probe((2,5))))
+
     def test_completed_job_has_real_step_fields_context_hashes_and_deployment(self):
         row = self.host.send(intent="deliver", context=["独立验收", "Check the final result"])
         self.assertEqual(row["code"], "AGENT_DELIVERED")

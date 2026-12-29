@@ -56,6 +56,33 @@ class Unavailable(ValueError):
     """Stable error code, never the secret, process output or local paths."""
 
 
+class CredentialIssue(Unavailable):
+    """Local-only hint about a failed field read. The CLI has not started."""
+    def __init__(self, hint):
+        super().__init__("AUTH_REQUIRED")
+        self.hint = hint
+
+
+def _op_hint(diagnostic):
+    # Never use the diagnostic itself as a prompt. It can contain private names.
+    message = diagnostic.decode("utf-8", "replace").casefold()
+    if "keychain" in message or re.search(r"service[ _-]?account", message):
+        return "OP_ACCOUNT"
+    if re.search(r"\blocked\b|sign ?in|not signed in|unlock|authorization (?:cancelled|denied)", message):
+        return "OP_UNLOCK"
+    if re.search(r"not (?:a |an )?(?:valid )?(?:item|field|vault)|not found|does not exist|"
+                 r"could(?:n't| not) find|no such (?:item|field|vault)|isn't (?:a |an )?(?:item|field|vault)", message):
+        return "OP_FIELD"
+    return "OP_UNAVAILABLE"
+
+
+# A denied HTTP request can be the *expected* outcome of a test. Require
+# an explicit credential diagnostic from a failing, op-bound CLI instead.
+AUTH_REJECTION = re.compile(
+    r"(?i)\b(?:password authentication failed|invalid (?:login credentials|password|"
+    r"access token|api key)|(?:access token|password|api key) (?:has |is )?expired)\b")
+
+
 def _require(ok, reason="INVALID_BINDING"):
     if not ok:
         raise Unavailable(reason)
@@ -89,6 +116,60 @@ def _op_field(ref):
              and all(v.strip() == v and v not in ("", ".", "..") for v in components))
 
 
+def _owner_file(path, modes):
+    """Validate a private regular file and reject replaceable directory entries."""
+    info = path.lstat()
+    _require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+             and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) in modes
+             and path.resolve(strict=True) == path, "OP_CLI")
+    for parent in path.parents:
+        p = parent.lstat()
+        sticky = p.st_uid == 0 and p.st_mode & stat.S_ISVTX
+        _require(stat.S_ISDIR(p.st_mode) and p.st_uid in (0, os.getuid())
+                 and (not p.st_mode & 0o022 or sticky), "OP_CLI")
+    return info
+
+
+def _configured_op():
+    """None means no override. A present but invalid file never selects PATH."""
+    config = Path.home()/".config/dsh-agent-mail/op.json"
+    try:
+        try:
+            config.lstat()
+        except FileNotFoundError:
+            return None
+        info = _owner_file(config, (0o400, 0o600))
+        fd = os.open(config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            _require(os.path.samestat(info, os.fstat(fd)) and 0 < info.st_size <= 8192, "OP_CLI")
+            raw = os.read(fd, 8193)
+            _require(len(raw) == info.st_size, "OP_CLI")
+        finally:
+            os.close(fd)
+        # Reject duplicate keys too. Arguments, shell fragments and environment
+        # settings do not belong in this file.
+        data = json.loads(raw.decode(), object_pairs_hook=lambda pairs: dict(pairs) if len(pairs)==1 else None)
+        _require(isinstance(data, dict) and set(data) == {"executable"}, "OP_CLI")
+        executable = data["executable"]
+        _require(isinstance(executable, str) and executable.isprintable()
+                 and Path(executable).is_absolute() and ".." not in Path(executable).parts, "OP_CLI")
+        return executable
+    except (OSError, ValueError, RuntimeError):
+        raise Unavailable("OP_CLI") from None
+
+
+def _op_program():
+    try:
+        custom = _configured_op()
+        if custom is None:
+            return _program(shutil.which("op", path=PATH))
+        _owner_file(Path(custom), (0o500, 0o700))
+        _require(os.access(custom, os.X_OK), "OP_CLI")
+        return custom
+    except (OSError, ValueError, RuntimeError):
+        raise CredentialIssue("OP_CLI") from None
+
+
 def validate(binding):
     """Return canonical data suitable for a private Host binding, not a Cell."""
     _require(isinstance(binding, dict) and
@@ -99,14 +180,18 @@ def validate(binding):
              isinstance(ref, str) and isinstance(var, str) and
              source in ("op", "keychain", "once", "login"))
     executable = _program(binding.get("executable"))
+    # No credential source permits arbitrary arguments to a vault reader.
+    # Match the underlying file even for an alias, symlink or hard link.
+    readers = [shutil.which("op", path=PATH), "/usr/bin/security", _configured_op()]
+    readers.extend(Path(folder)/"op" for folder in PATH.split(":"))
+    for path in readers:
+        if path and os.path.isfile(path):
+            try:
+                _require(not os.path.samefile(executable, path), "CREDENTIAL_MANAGER")
+            except OSError:
+                raise Unavailable("CLI_UNAVAILABLE") from None
     if source == "login":
         _require(not var)
-        # A credential manager with arbitrary arguments would turn a login
-        # grant into a general "read any entry" tool. Compare actual file IDs,
-        # not aliases or the names of unrelated applications.
-        for path in (shutil.which("op", path=PATH), "/usr/bin/security"):
-            if path and os.path.isfile(path):
-                _require(not os.path.samefile(executable, path), "CREDENTIAL_MANAGER")
     else:
         _require(re.fullmatch(r"[A-Z][A-Z_0-9]{0,95}", var) and not UNSAFE_ENV.match(var))
     if source == "op":
@@ -239,17 +324,26 @@ def _run(argv, env, limit, timeout, stop, *, stdin=None, inherited=()):
 
 def _read_op(reference, stop):
     """Only Host-authored field references; errors and stderr stay private."""
+    binary = _op_program()
     try:
-        binary = _program(shutil.which("op", path=PATH))
         env = dict(PATH=PATH, HOME=str(Path.home()), LC_ALL="en_US.UTF-8")
-        code, raw, _ = _run([binary, "read", "--no-newline", reference],
-                             env, 32768, OP_TIMEOUT, stop)
-        if code == 0:
-            return _token(raw.decode())
-    except (OSError, UnicodeError, Unavailable):
-        pass
+        code, raw, err = _run([binary, "read", "--no-newline", reference],
+                              env, 32768, OP_TIMEOUT, stop)
+    except OSError:
+        _require(not stop.is_set(), "CANCELLED")
+        raise CredentialIssue("OP_CLI") from None
+    except Unavailable:
+        _require(not stop.is_set(), "CANCELLED")
+        raise CredentialIssue("OP_UNAVAILABLE") from None
     _require(not stop.is_set(), "CANCELLED")
-    raise Unavailable("AUTH_REQUIRED")
+    if code:
+        if code in (126, 127):
+            raise CredentialIssue("OP_CLI")
+        raise CredentialIssue(_op_hint(err))
+    try:
+        return _token(raw.decode())
+    except (UnicodeError, Unavailable):
+        raise CredentialIssue("OP_FIELD") from None
 
 
 def check_op(reference, expected=None):
@@ -311,11 +405,17 @@ def _connected(reply, stop):
         raise Unavailable("CANCELLED") from None
 
 
-def _command(binding, args, folder, token, stop, pin, reply):
+def _command(binding, args, folder, token, stop, pin, reply, expires):
     try:
         _connected(reply, stop)
+        _require(expires is None or time.time()<expires,"WINDOW_EXPIRED")
         if binding["source"] == "op":
-            token = _read_op(binding["reference"], stop)
+            try:
+                token = _read_op(binding["reference"], stop)
+            except CredentialIssue as e:
+                # This distinct result is the only one that may be retried.
+                # Discard the exception and its private traceback here.
+                return e.hint
         elif binding["source"] == "keychain":
             token = _token(_keychain_request("read", binding["reference"]))
         elif binding["source"] == "once":
@@ -332,6 +432,7 @@ def _command(binding, args, folder, token, stop, pin, reply):
             argv = [sys.executable, "-ISB", "-c", _LAUNCH, str(folder),
                     binding["variable"], *cmd]
             _connected(reply, stop)
+            _require(expires is None or time.time()<expires,"WINDOW_EXPIRED")
             code, out, err = _run(argv, env, LIMIT, CLI_TIMEOUT, stop,
                                   stdin=token.encode() if token else None,
                                   inherited=(folder,))
@@ -436,7 +537,7 @@ class Broker:
     obtains a pasted token through Host-private memory or IPC. audit(event)
     receives only an alias, outcome, exit, duration and non-secret digests.
     """
-    def __init__(self, work, bindings, authorize, audit, once=None):
+    def __init__(self, work, bindings, authorize, audit, once=None, recover=None, expires=None):
         self.work = Path(work).resolve(strict=True)
         self.bindings, self.pins = {}, {}
         for item in bindings:
@@ -446,6 +547,8 @@ class Broker:
             self.bindings[b["alias"]] = b
             self.pins[b["alias"]] = _identity(b["executable"])
         self.authorize, self.audit, self.once = authorize, audit, once
+        self.recover = recover
+        self.expires = expires
         self.stop = threading.Event()
         self.pending = None
         self.reviewing = False
@@ -566,10 +669,56 @@ class Broker:
             raise
         self._send(reply, status, code, out, err)
 
+    def _submit(self, reply, event, folder, args, token=None):
+        alias = event["alias"]
+        # Keep the original open directory across a failed field read. Reopening
+        # by path after an interactive wait would allow a directory swap.
+        fd = os.dup(folder)
+        try:
+            future = self.pool.submit(_command, self.bindings[alias], args, fd,
+                                      token, self.stop, self.pins[alias], reply, self.expires)
+        except BaseException:
+            os.close(fd)
+            raise
+        self.pending = (reply, event, folder, args, future)
+
     def _finish(self):
-        reply, event, future = self.pending
+        reply, event, folder, args, future = self.pending
         self.pending = None
-        self._record(reply, event, future.result())
+        self.reviewing = True
+        try:
+            result = future.result()
+            alias = event["alias"]
+            if isinstance(result, str):
+                _connected(reply, self.stop)
+                if self.recover is None:
+                    raise Unavailable("AUTH_REQUIRED")
+                if self.recover(alias, result) is not True:
+                    raise Unavailable("DENIED")
+                _connected(reply, self.stop)
+                _require(_identity(self.bindings[alias]["executable"]) == self.pins[alias], "CLI_CHANGED")
+                self._submit(reply, event, folder, args)
+                folder = None
+                return
+            status, code, out, err = result
+            if (self.recover and not self.stop.is_set() and self.bindings[alias]["source"] == "op"
+                    and status == "CLI_FAILED" and AUTH_REJECTION.search(err)):
+                # The command already ran. Preserve its failure and let the
+                # agent check effects before deciding whether to try again.
+                fixed = self.recover(alias, "OP_REJECTED")
+                message = ("Owner reviewed credentials. Verify effects before any retry."
+                           if fixed else "Owner declined credential review. Do not retry.")
+                result = status, code, out, err + "\nHost CLI: " + message + "\n"
+        except Unavailable as e:
+            result = str(e), None, "", ""
+        except BaseException:
+            os.close(reply)
+            raise
+        finally:
+            if folder is not None:
+                os.close(folder)
+            self.reviewing = False
+        self._record(reply, event, result)
 
     def poll(self):
         if not self.bindings or self.stop.is_set() or self.reviewing:
@@ -621,15 +770,14 @@ class Broker:
                 if binding["source"] == "once":
                     _connected(reply, self.stop)
                     token = _token(self.once(alias) if self.once else None)
-                future = self.pool.submit(_command, binding, args, folder, token, self.stop, pin, reply)
+                self._submit(reply, event, folder, args, token)
             except Unavailable as e:
                 self._record(reply, event, (str(e), None, "", ""))
                 return
             except BaseException:
                 os.close(reply)
                 raise
-            folder = None  # Ownership transferred to the worker.
-            self.pending = (reply, event, future)
+            folder = None  # Ownership transferred to _finish.
         finally:
             if folder is not None:
                 os.close(folder)

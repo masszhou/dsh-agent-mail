@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+import windows
 
 import gate
 import grants
@@ -13,7 +14,7 @@ import plans
 from check import Uncertain
 from policy import SENSITIVE, valid_text
 
-DELEGATE = re.compile(r"delegate:([a-f0-9]{64}):(inspect|deliver)(?::([a-f0-9]{64}|[a-f0-9]{40}))?")
+DELEGATE = re.compile(r"delegate:([a-f0-9]{64}):(inspect|deliver)(?::([a-f0-9]{64}|[a-f0-9]{40}))?(?::(open|continue|extend|close)(?::([a-f0-9-]{36}))?)?")
 RESPOND = re.compile(r"respond:([a-f0-9]{64}):([a-f0-9-]{36})")
 MAX_REPLIES = 2
 
@@ -40,6 +41,10 @@ def same_snapshot(router, req, last):
     # interrupted jobs fenced, and never retry a response or mutate an old ID.
     if not DELEGATE.fullmatch(req["task"]):
         return True
+    if DELEGATE.fullmatch(req["task"])[4]=="open":
+        old = windows.lookup(router.db,last["id"])
+        if old is not None and old["state"]=="closed":
+            return False
     for _ in range(MAX_REPLIES):
         if last["code"] != "CELL_RESPONDED":
             break
@@ -278,6 +283,16 @@ def _handle(router, req, quota_full, preparation):
     row = bind(router, req, token, config)
     if not row:
         return change("rejected", "DELEGATION_DENIED", "dsh")
+    initial = DELEGATE.fullmatch(req["task"])
+    window = None
+    if initial and initial[4]:
+        with plans.locked(router.root),router.db:
+            if grants.active(router.root,router.route).get(target)==record:
+                window = windows.claim(router,req,config,initial)
+        if not window:
+            return change("rejected","DELEGATION_DENIED","dsh")
+    elif "window" in config and any(w["target"]==target for w in windows.outstanding(router.db)):
+        return change("rejected","DELEGATION_DENIED","dsh")
     if quota_full:
         if router.db.execute("SELECT code FROM jobs WHERE id=?", (uid,)).fetchone()[0] != "WAITING_CAPACITY":
             return change("accepted", "WAITING_CAPACITY")
@@ -285,6 +300,8 @@ def _handle(router, req, quota_full, preparation):
 
     def stop():
         return (router.check_worker(uid)
+                or (window and window["action"]!="close" and window["expires_at"]
+                    and window["expires_at"]<=router.clock())
                 or grants.active(router.root, router.route).get(target) != record)
 
     def interrupted():
@@ -309,7 +326,14 @@ def _handle(router, req, quota_full, preparation):
                     return change("blocked","PROJECT_CHANGED")
                 requested = pinned
             opts = {"checkout":preparation/"checkout"} if direct else {}
-            files, meta = git_source.monitored(config,requested,stop,**opts)
+            if window and (window["action"]!="open" or row["snapshot"] is not None):
+                # Approval may take a long time. Re-verify the cached commit the
+                # operator reviewed, even if the remote has since disappeared.
+                files, meta = windows.source(router,window,opts["checkout"],config["ref"])
+            else:
+                files, meta = git_source.monitored(config,requested,stop,**opts)
+                if window:
+                    windows.cache(router,window,opts["checkout"])
             if (not isinstance(meta,dict) or not all(plans.match(r"[a-f0-9]{40}",meta.get(k))
                                                        for k in ("revision","tree"))
                     or meta.get("ref") != config["ref"] or meta.get("files") != len(files)
@@ -348,6 +372,8 @@ def _handle(router, req, quota_full, preparation):
             return change("blocked","APPROVAL_DENIED")
         if stop():
             return interrupted()
+    if window and window["action"]!="close" and window["expires_at"] and window["expires_at"]<=router.clock():
+        return change("expired","EXPIRED","host")
     with router.db:
         router.transition(uid, "dispatching", "DISPATCHING", "host")
     router.publish(uid)
@@ -397,6 +423,8 @@ def _handle(router, req, quota_full, preparation):
                 remote = {"preview_domain":config["preview_domain"]} if "preview_domain" in config else {}
                 if "desktop" in config:
                     remote["session"] = consent.Session(router,uid,token,config,stop)
+                if window:
+                    remote["turn"] = windows.session(router,window)
                 if "preview_driver" in config:
                     remote.update(driver=config["preview_driver"],public_files=files)
                 verdict = native.run(router.route["binary"],work,data,started,stop,
@@ -448,6 +476,8 @@ def _handle(router, req, quota_full, preparation):
             with router.db:
                 router.db.execute("UPDATE agent_runs SET calls=?,trace=? WHERE job=?",
                                   (verdict["commands"],evidence["trace"],uid))
+            if window and status=="needs_cell":
+                status="blocked"
             if status in ("needs_auth","needs_decision"):
                 return change("needs_decision","HOST_AUTH_REQUIRED" if status=="needs_auth" else
                               "ROADMAP_REQUIRED","host",summary)
@@ -461,6 +491,12 @@ def _handle(router, req, quota_full, preparation):
                     status = "blocked"
                     summary = "Requested files did not pass delivery validation. Only the execution report is available."
                     evidence["summary"] = summary
+            if window and (status!="done" or window["action"]!="close"):
+                evidence["cleanup"]="workspace_removed"
+                if status!="done":
+                    # No lifecycle handoff on a failed turn, including a failure
+                    # after a successful HTTPS check but rejected output files.
+                    deployment.clear()
             if status == "blocked":
                 if report and verdict["commands"] and not stop():
                     # Observations never become a promotable delivery.
@@ -531,7 +567,10 @@ def _handle(router, req, quota_full, preparation):
                         and deployment.get("tls_verified") is True and deployment.get("containers_removed") == 3
                         and deployment.get("client_requests",0) > 0):
                     raise Uncertain()
-                if direct and config.get("staging") and deployment.get("removed") is not True:
+                if window:
+                    with router.db:
+                        windows.stage(router.db,uid,deployment)
+                elif direct and config.get("staging") and deployment.get("removed") is not True:
                     raise Uncertain()
                 try:
                     document = report.build(evidence, deployment or None)
