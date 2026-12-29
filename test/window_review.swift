@@ -1,0 +1,163 @@
+// From the repository root on macOS, compile with
+// scratch=$(mktemp -d)
+// xcrun swiftc -parse-as-library macos/{Model,Views,Review,Grants,Codex}.swift test/window_review.swift -o "$scratch/window-review"
+// Run "$scratch/window-review". The optional --synthetic-snapshot approve|deny
+// mode reads one fixture snapshot from stdin and writes one reply to stdout.
+// Nothing is sent to the Host and the actual App is never opened.
+import AppKit
+import SwiftUI
+
+// Exercise the real SwiftUI Button callbacks in a detached hosting view.
+// Intercept the style, never a user's window or accessibility session.
+private final class Buttons {
+    var approve:(()->Void)?
+    var deny:(()->Void)?
+    func record(_ button:PrimitiveButtonStyleConfiguration) {
+        if button.role == .destructive {deny=button.trigger}
+        else {approve=button.trigger}
+    }
+}
+private struct ProbeStyle:PrimitiveButtonStyle {
+    let buttons:Buttons
+    func makeBody(configuration:Configuration)->some View {
+        buttons.record(configuration)
+        return configuration.label.padding(1)
+    }
+}
+
+@main
+private struct WindowReviewTests {
+    typealias Object=[String:Any]
+
+    static func decode<T:Decodable>(_ json:Object) throws -> T {
+        try JSONDecoder().decode(T.self,from:JSONSerialization.data(withJSONObject:json))
+    }
+
+    @MainActor static func press(_ r:Request,_ g:Grant?,approvalAvailable:Bool,deny:Bool=false,
+                                 snapshot:Snapshot?=nil) throws -> Object {
+        let model=Model()
+        model.snapshot=snapshot ?? Snapshot(online:true,integrated:true,cleanup:nil,codex:nil,version:"test",
+                                            jobs:[],grants:g.map {[$0]} ?? [],pending:[r],windows:[])
+        let review=ReviewCard(model:model,r:r).review
+        if case .ordinary=review {fatalError("Window approval fell through to ordinary actions")}
+        let buttons=Buttons()
+        var replies=[Object]()
+        let card=WindowConsent(r:r,review:review){replies.append($0)}.buttonStyle(ProbeStyle(buttons:buttons))
+        let view=NSHostingView(rootView:card.frame(width:710))
+        view.frame=NSRect(origin:.zero,size:view.fittingSize)
+        view.layoutSubtreeIfNeeded()
+        precondition(view.window==nil && replies.isEmpty)
+        precondition(buttons.deny != nil && (buttons.approve != nil)==approvalAvailable)
+        let action=deny ? buttons.deny:buttons.approve
+        action?()
+        precondition(replies.count==1)
+        let data=try JSONSerialization.data(withJSONObject:replies[0])
+        return try JSONSerialization.jsonObject(with:data) as! Object
+    }
+
+    @MainActor static func syntheticSnapshot() {
+        do {
+            let args=CommandLine.arguments
+            guard args.count==3,args[1]=="--synthetic-snapshot",["approve","deny"].contains(args[2]) else {
+                throw CocoaError(.fileReadUnsupportedScheme)
+            }
+            let data=FileHandle.standardInput.readDataToEndOfFile()
+            let snapshot=try JSONDecoder().decode(Snapshot.self,from:data)
+            guard snapshot.pending.count==1,let r=snapshot.pending.first,
+                  let g=snapshot.grants.first(where:{$0.target==r.target && $0.id==r.grant}),
+                  case .required=WindowReview(r,grant:g) else {throw CocoaError(.fileReadCorruptFile)}
+            let result=try press(r,g,approvalAvailable:true,deny:args[2]=="deny",snapshot:snapshot)
+            FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject:result,options:.sortedKeys))
+        } catch {
+            FileHandle.standardError.write(Data("Expected one synthetic window review and approve|deny.\n".utf8))
+            exit(2)
+        }
+    }
+
+    @MainActor static func main() throws {
+        _=NSApplication.shared
+        if CommandLine.arguments.count>1 {syntheticSnapshot();return}
+        let tools=["deploy","data"]
+        let bindings=tools.map {["alias":$0,"source":"login","reference":"","variable":"","executable":"/sample/"+$0]}
+        let grant:Object=["project":"sample","target":"sample-test","id":"grant","runtime":"host-cli",
+                          "brief":"Read only","scope":"deliver","domain":"sample.invalid","review":"ask",
+                          "managed":false,"remember":false,"window":["minutes":60,"max_minutes":120],
+                          "bindings":bindings,"window_brief":"Prepare, verify and reclaim the temporary environment.",
+                          "window_only":["data"],"window_tools":["data","deploy"]]
+        let initial:Object=["action":"open","id":"job","minutes":60,"max_minutes":120]
+        let request:Object=["id":"review","nonce":"nonce","job":"job","target":"sample-test","grant":"grant",
+                            "kind":"task","title":"Review","body":"Synthetic request","alias":"",
+                            "expires":"2099-01-01T00:00:00Z","choices":["deny","window"],"allow_tools":true,
+                            "scope_review":"open","required_tools":tools,"window":initial]
+        func changed(_ object:Object,_ overrides:Object)->Object {object.merging(overrides){_,new in new}}
+        let g:Grant=try decode(grant)
+        let r:Request=try decode(request)
+        let expected:Object=["id":"review","nonce":"nonce","action":"answer","choice":"window",
+                             "activate_window":true,"confirm":true,"tools":tools]
+        let rejected:Object=["id":"review","nonce":"nonce","action":"answer","choice":"deny"]
+        let approved=try press(r,g,approvalAvailable:true)
+        let denied=try press(r,g,approvalAvailable:true,deny:true)
+        precondition(NSDictionary(dictionary:approved).isEqual(to:expected))
+        precondition(NSDictionary(dictionary:denied).isEqual(to:rejected))
+        let close=changed(initial,["id":"previous","action":"close"])
+        let recovery=changed(request,["scope_review":"recovery","window":close])
+        let cleanup:Request=try decode(recovery)
+        let cleanupApproval=try press(cleanup,g,approvalAvailable:true)
+        precondition(NSDictionary(dictionary:cleanupApproval).isEqual(to:expected))
+
+        let inherited:Grant=try decode(grant.filter{$0.key != "window_tools"})
+        let automaticallySelected=try press(decode(changed(request,["required_tools":["data"]])),inherited,approvalAvailable:true)
+        precondition(automaticallySelected["tools"] as? [String]==["data"])
+        let empty:Grant=try decode(changed(grant,["window_tools":[]]))
+        let noTools=try press(decode(changed(request,["required_tools":[]])),empty,approvalAvailable:true)
+        precondition(NSDictionary(dictionary:noTools).isEqual(to:expected.filter{$0.key != "tools"}))
+
+        for packet in [request,recovery] {
+            for change:Object in [["scope_review":NSNull()],["allow_tools":NSNull()],["required_tools":NSNull()],
+                                  ["scope_review":"other"],["allow_tools":false],["required_tools":["data"]],
+                                  ["required_tools":["deploy","deploy"]],["required_tools":["data","unknown"]],
+                                  ["choices":["deny","task","window"]],["window":NSNull()]] {
+                let invalid:Request=try decode(changed(packet,change))
+                let result=try press(invalid,g,approvalAvailable:false,deny:true)
+                precondition(NSDictionary(dictionary:result).isEqual(to:rejected))
+            }
+        }
+        let legacy=changed(request.filter{!["required_tools","scope_review"].contains($0.key)},
+                           ["choices":["deny","task","window"]])
+        _=try press(decode(legacy),g,approvalAvailable:false,deny:true)
+        _=try press(r,nil,approvalAvailable:false,deny:true)
+        _=try press(r,decode(changed(grant,["bindings":[]])),approvalAvailable:false,deny:true)
+        _=try press(decode(changed(request,["window":close])),g,approvalAvailable:false,deny:true)
+        _=try press(decode(changed(recovery,["window":changed(close,["id":"job"])])),g,approvalAvailable:false,deny:true)
+        let ordinary:Grant=try decode(grant.filter{!["window_brief","window_tools","window_only"].contains($0.key)})
+        let legacyTask:Request=try decode(legacy)
+        let projectWindow=try press(legacyTask,ordinary,approvalAvailable:true)
+        precondition(NSDictionary(dictionary:projectWindow).isEqual(to:changed(rejected,["choice":"window"])))
+        let normal=legacy.filter{$0.key != "allow_tools"}
+        let regular:Request=try decode(normal.filter{$0.key != "window"})
+        let followup:Request=try decode(changed(normal,["window":close]))
+        let tool:Request=try decode(changed(normal,["kind":"tool","alias":"data","choices":["deny","once","window"]]))
+        guard case .ordinary=WindowReview(regular,grant:g),
+              case .ordinary=WindowReview(followup,grant:g),
+              case .ordinary=WindowReview(tool,grant:g) else {fatalError("Unexpected scope prompt")}
+
+        var settings=WindowAuthorityDraft(brief:inherited.window_brief!,only:["data"])
+        var payload=Object()
+        settings.writeChanges(to:&payload,for:inherited)
+        precondition(payload.isEmpty && settings.bundled==["data"])
+        settings.tools=[]
+        settings.writeChanges(to:&payload,for:inherited)
+        precondition(payload["window_tools"] as? [String]==[])
+        settings.tools=nil
+        settings.writeChanges(to:&payload,for:g)
+        precondition(payload["window_tools"] is NSNull)
+        let evidence:Grant=try decode(changed(grant,["window_checks":["data"],"window_witnesses":["deploy"]]))
+        precondition(settings.problem(for:evidence,enabled:true) != nil)
+        settings.tools=Set(tools)
+        precondition(settings.problem(for:evidence,enabled:true)==nil)
+        _=try press(r,evidence,approvalAvailable:true)
+        _=try press(r,decode(changed(grant,["window_checks":["missing"]])),approvalAvailable:false,deny:true)
+        _=try press(r,decode(changed(grant,["window_witnesses":["missing"]])),approvalAvailable:false,deny:true)
+        print("Window review passed: scoped and ordinary opening, recovery, denial, missing fields, follow-ups and presets.")
+    }
+}

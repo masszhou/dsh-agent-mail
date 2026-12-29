@@ -39,6 +39,8 @@ struct Entry: Decodable {
          "TASK_DENY":"已拒绝委托","TOOL_DENY":"已拒绝工具","TOKEN_DENY":"已拒绝令牌",
          "TASK_WINDOW_TOOLS":"已允许本窗口委托和所选工具","WINDOW_PERMIT":"已补充本窗口许可","TASK_WINDOW":"已允许此窗口的后续委托","TASK_WINDOW_ALLOWED":"沿用窗口许可","TOOL_WINDOW":"已允许此窗口调用工具",
          "WINDOW_SCOPE_ENABLED":"已启用窗口专用授权","WINDOW_SCOPE_DEFAULT":"本窗口使用项目默认授权",
+         "WINDOW_REVIEW_OFFERED":"待确认窗口操作范围与工具","WINDOW_RECOVERY_APPROVED":"已批准本次核验与回收",
+         "WINDOW_EVIDENCE_MISSING":"缺少工具核验记录，回收待确认","WINDOW_CLI_EVIDENCE":"已取得回收所需的工具核验记录",
          "CREDENTIAL_REVIEW":"请检查 1Password","CREDENTIAL_ONCE":"已确认凭证处理","CREDENTIAL_DENY":"未继续处理凭证",
          "OP_ACCOUNT":"请检查服务账号或钥匙串","OP_UNLOCK":"1Password 需要解锁或授权","OP_FIELD":"1Password 字段不可用","OP_CLI":"op CLI 不可用",
          "OP_REJECTED":"工具报告凭证被拒绝","OP_UNAVAILABLE":"1Password 暂时不可用",
@@ -75,15 +77,10 @@ struct Request: Decodable, Identifiable {
     let choices: [String]
     let window: Scope?
     let allow_tools:Bool?
-    var opening:Bool {kind=="task" && allow_tools==true && window?.action=="open"}
-    func answer(_ choice:String,tools:[String]=[],activateWindow:Bool=false)->[String:Any] {
-        var request:[String:Any]=["action":"answer","id":id,"nonce":nonce,"choice":choice]
-        if opening && choice=="window" {
-            if activateWindow {request["activate_window"]=true}
-            if !tools.isEmpty {request["tools"]=tools}
-            if activateWindow || !tools.isEmpty {request["confirm"]=true}
-        }
-        return request
+    let required_tools:[String]?
+    let scope_review:String?
+    func answer(_ choice:String)->[String:Any] {
+        ["action":"answer","id":id,"nonce":nonce,"choice":choice]
     }
     struct Scope: Decodable {
         let id, action:String
@@ -121,6 +118,18 @@ struct Grant: Decodable, Identifiable {
     let window_task:Bool?
     let window_brief:String?
     let window_only:[String]?
+    let window_tools:[String]?
+    let window_checks:[String]?
+    let window_witnesses:[String]?
+    var windowTools:[String] {window_tools ?? window_only ?? []}
+    var cleanupTools:Set<String> {Set(window_checks ?? []).union(window_witnesses ?? [])}
+    func cleanupLabel(_ alias:String)->String? {
+        let report=window_checks?.contains(alias)==true
+        let witness=window_witnesses?.contains(alias)==true
+        if report && witness {return "回收时须成功调用并提供核验结果"}
+        if report {return "回收时须提供核验结果"}
+        return witness ? "回收时须成功调用核验":nil
+    }
     var hasWindowBrief:Bool {!(window_brief ?? "").trimmingCharacters(in:.whitespacesAndNewlines).isEmpty}
     func windowOnly(_ alias:String)->Bool {window_only?.contains(alias)==true}
     func authority(elevated:Bool)->String {
@@ -134,6 +143,64 @@ struct Grant: Decodable, Identifiable {
         if managed { return "受管静态预览" }
         if remote==true { return "独立远程预览" }
         return staging==true ? "本机 HTTPS" : "检查与构建"
+    }
+}
+// A scoped window is an indivisible decision. Never reinterpret an incomplete
+// packet as an ordinary task or as a window with fewer permissions.
+enum WindowReview {
+    case ordinary, unavailable, required(Authorization)
+    struct Authorization {
+        let scope:Request.Scope
+        let recovery:Bool
+        let grant:Grant
+        let tools:[ToolBinding]
+        fileprivate let request:Request
+        var title:String {
+            if recovery {return "仅批准本次核验与回收"}
+            return grant.hasWindowBrief ? "批准本窗口操作与回收" : "按项目范围开窗并回收"
+        }
+        var payload:[String:Any] {
+            var answer=request.answer("window")
+            guard grant.hasWindowBrief else {return answer}
+            answer["activate_window"]=true
+            answer["confirm"]=true
+            if !tools.isEmpty {answer["tools"]=tools.map(\.alias)}
+            return answer
+        }
+    }
+
+    init(_ r:Request,grant g:Grant?) {
+        let openTask=r.kind=="task" && r.window?.action=="open"
+        guard openTask || r.allow_tools==true || r.scope_review != nil || r.required_tools != nil
+                || r.choices==["deny","window"] else {
+            self = .ordinary
+            return
+        }
+        guard let g, g.id==r.grant, g.target==r.target, g.window != nil,
+              r.kind=="task", r.alias.isEmpty, r.allow_tools==true, let w=r.window else {
+            self = .unavailable
+            return
+        }
+        if g.window_brief==nil && openTask && w.id==r.job && r.scope_review==nil && r.required_tools==nil
+                && g.windowTools.isEmpty && g.cleanupTools.isEmpty && (g.window_only ?? []).isEmpty
+                && r.choices.contains("deny") && r.choices.contains("window") && r.choices.contains("task") {
+            self = .required(Authorization(scope:w,recovery:false,grant:g,tools:[],request:r))
+            return
+        }
+        guard g.hasWindowBrief,r.choices==["deny","window"],let mode=r.scope_review,
+              (mode=="open" && w.action=="open" && w.id==r.job)
+              || (mode=="recovery" && w.action=="close" && w.id != r.job),
+              let names=r.required_tools, Set(names).count==names.count,
+              names.count==g.windowTools.count, Set(names)==Set(g.windowTools) else {
+            self = .unavailable
+            return
+        }
+        let tools=names.compactMap {name in g.bindings.first{$0.alias==name}}
+        let checks=Set(g.window_checks ?? [])
+        guard tools.count==names.count,g.cleanupTools.isSubset(of:names),
+              checks.isSubset(of:tools.filter{$0.source=="login"}.map(\.alias))
+        else {self = .unavailable;return}
+        self = .required(Authorization(scope:w,recovery:mode=="recovery",grant:g,tools:tools,request:r))
     }
 }
 struct TestWindow:Decodable,Identifiable {

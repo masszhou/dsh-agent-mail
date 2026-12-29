@@ -51,6 +51,7 @@ async function serve(req,res) {
     const prompt = JSON.stringify(body.instructions ?? (responses ? body.input : body.messages)
       .filter(m => ['system','developer'].includes(m.role)))
     for (const phrase of ['autonomously delegate the missing part','inspect handoff_history',
+      'one opening request','keep watching that job','cleanup-only review',
       'Do not start a self-continuing goal','reply here in DSH','wait for actual feedback','Verify cleanup separately']) assert(prompt.includes(phrase))
   }
   const tools = body.tools.map(t => responses ? t : t.function).filter(t => t.name.startsWith('handoff_'))

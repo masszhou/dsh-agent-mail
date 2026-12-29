@@ -75,6 +75,8 @@ def snapshot(root):
         item=grants.public(r)
         item.update(brief=plain(c.get('brief')),managed="preview_driver" in c,
                     window_brief=c.get("window_brief"),window_only=c.get("window_only",[]),
+                    window_tools=c.get("window_tools"),window_checks=c.get("window_checks",[]),
+                    window_witnesses=c.get("window_witnesses",[]),
                     repository=c.get("repository",""),tracking=c.get("tracking",""),
                     domain=c.get("preview_domain",""),window=c.get("window"),review="legacy",remember=False,bindings=[])
         if "desktop" in c:
@@ -91,7 +93,7 @@ def snapshot(root):
             db.execute("BEGIN")
             for w in windows.outstanding(db):
                 active.append({k:w[k] for k in ("id","target","state","latest","expires_at","hard_end","grant","revision")})
-                active[-1]["elevated"]=windows.scope_choice(db,w)
+                active[-1]["elevated"]=windows.scope_choice(db,w,w["latest"] if w["state"]=="closing" else None)
                 for item in items:
                     if item["id"]==w["grant"] and item["window"] is not None:
                         key=consent.window_key(item["id"],w)
@@ -194,13 +196,15 @@ def detail(root, uid):
             if usage:
                 facts=json.loads(usage[0])
         w=windows.lookup(db,uid)
-        elevated=windows.scope_choice(db,w) if w and w["grant"]==grant_id else None
+        elevated=windows.scope_choice(db,w,uid) if w and w["grant"]==grant_id else None
         return dict(codex=facts,attachment=attachment,id=uid,grant_id=grant_id,window_elevated=elevated,events=events,steps=steps,
                     context=[plain(s) for s in context],deployment=deployment)
 
 
 def dispatch(root, request):
     cmd=request["action"]
+    if {"window_tools","window_checks","window_witnesses"}.intersection(request):
+        require(getattr(consent,"SCOPE_REVIEW",False))
     if {"activate_window","window_brief","window_only"}.intersection(request):
         require(getattr(consent,"WINDOW_AUTHORITY",False))
     if cmd=="answer" and "tools" in request:

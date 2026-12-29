@@ -78,7 +78,18 @@ struct WindowEditor:View {
 struct WindowAuthorityDraft {
     var brief=""
     var only=Set<String>()
+    var tools:Set<String>?
+    var bundled:Set<String> {tools ?? only}
     var hasBrief:Bool {!brief.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty}
+    func writeChanges(to req:inout [String:Any],for g:Grant) {
+        if brief != (g.window_brief ?? "") {req["window_brief"]=brief}
+        if only != Set(g.window_only ?? []) {req["window_only"]=only.sorted()}
+        let preset=hasBrief ? tools:nil
+        if preset != g.window_tools.map({Set($0)}) {
+            if let preset {req["window_tools"]=preset.sorted()}
+            else {req["window_tools"]=NSNull()}
+        }
+    }
     func problem(for g:Grant,enabled:Bool)->String? {
         if !enabled || !hasBrief {
             if !(g.window_only ?? []).isEmpty {
@@ -89,6 +100,10 @@ struct WindowAuthorityDraft {
         }
         if !brief.isEmpty && !hasBrief {return "请填写专用授权范围或清空此栏。"}
         if brief.utf8.count>2048 {return "窗口专用授权超过 2048 字节。"}
+        let missing=g.cleanupTools.subtracting(bundled)
+        if hasBrief && !missing.isEmpty {
+            return "回收需要一并批准以下工具，请改用自定义组合或勾选仅限窗口。"+missing.sorted().joined(separator:"、")
+        }
         return nil
     }
 }
@@ -104,23 +119,12 @@ struct WindowAuthorityEditor:View {
                 Spacer()
                 Text("\(draft.brief.utf8.count) / 2048 字节").font(.caption).foregroundStyle(.secondary)
             }
-            Text("每次开窗需在 App 勾选，启用后用这里的完整范围替代项目默认授权。关闭后恢复默认。")
+            Text("每次开窗时一起确认操作范围和工具，关窗后恢复项目默认授权。")
                 .font(.callout).foregroundStyle(.secondary)
             TextField("写明本窗口允许的资源、操作和限制。请勿填写密钥。",text:$draft.brief,axis:.vertical)
                 .lineLimit(2...5)
             if !g.bindings.isEmpty && (draft.hasBrief || !draft.only.isEmpty || !(g.window_only ?? []).isEmpty) {
-                HStack {
-                    Text("仅在启用专用授权后可用的工具").fontWeight(.medium)
-                    Spacer()
-                    Button("全选"){draft.only=Set(g.bindings.map(\.alias))}
-                        .disabled(!canRestrict).buttonStyle(.link)
-                }
-                ForEach(g.bindings){b in
-                    Toggle(b.alias,isOn:Binding(get:{draft.only.contains(b.alias)},set:{yes in
-                        if yes {draft.only.insert(b.alias)} else {draft.only.remove(b.alias)}
-                    })).toggleStyle(.checkbox).disabled(!canRestrict && !draft.only.contains(b.alias))
-                }
-                Text("仅限制工具的可用范围。使用工具仍需许可。").font(.callout).foregroundStyle(.secondary)
+                toolPreset
                 let released=Set(g.window_only ?? []).subtracting(draft.only)
                 if !released.isEmpty {
                     Caution(text:"取消限制后，以下工具在项目默认范围内也可申请调用。"+released.sorted().joined(separator:"、"))
@@ -128,7 +132,45 @@ struct WindowAuthorityEditor:View {
             }
             if let message=draft.problem(for:g,enabled:enabled) {
                 Text(verbatim:message).font(.callout).foregroundStyle(Color.amber)
+            } else if !draft.hasBrief && !g.cleanupTools.isEmpty {
+                Caution(text:"清空窗口专用授权会同时解除该窗口的回收核验要求。")
             }
+        }
+    }
+    private var toolPreset:some View {
+        VStack(alignment:.leading,spacing:9) {
+            Picker("开窗时一并批准",selection:Binding(get:{draft.tools != nil},set:{custom in
+                draft.tools=custom ? draft.only.union(g.cleanupTools):nil
+            })) {
+                Text("跟随仅限窗口的工具").tag(false)
+                Text("自定义").tag(true)
+            }.pickerStyle(.segmented).disabled(!canRestrict)
+            Grid(alignment:.leading,horizontalSpacing:17,verticalSpacing:6) {
+                GridRow {
+                    Button("全部限于窗口"){draft.only=Set(g.bindings.map(\.alias))}
+                        .disabled(!canRestrict).buttonStyle(.link)
+                    Text("仅限窗口")
+                    Text("一并批准")
+                }
+                ForEach(g.bindings){b in
+                    GridRow {
+                        VStack(alignment:.leading,spacing:2) {
+                            Text(verbatim:b.alias)
+                            if let label=g.cleanupLabel(b.alias) {
+                                Text(verbatim:label).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }.frame(maxWidth:.infinity,alignment:.leading)
+                        Toggle(b.alias+" 仅限窗口",isOn:Binding(get:{draft.only.contains(b.alias)},set:{yes in
+                            if yes {draft.only.insert(b.alias)} else {draft.only.remove(b.alias)}
+                        })).disabled(!canRestrict && !draft.only.contains(b.alias))
+                        Toggle(b.alias+" 一并批准",isOn:Binding(get:{draft.bundled.contains(b.alias)},set:{yes in
+                            if yes {draft.tools?.insert(b.alias)} else {draft.tools?.remove(b.alias)}
+                        })).disabled(!canRestrict || draft.tools==nil || g.cleanupTools.contains(b.alias))
+                    }.toggleStyle(.checkbox).labelsHidden()
+                }
+            }
+            Text("仅限窗口的工具在项目默认范围内不可用。一并批准的工具可在本窗口内重复调用，其余工具沿用已有许可或按需询问。")
+                .font(.callout).foregroundStyle(.secondary)
         }
     }
 }
@@ -139,7 +181,9 @@ struct GrantCard:View {
     @State private var remove=""
     @State private var retiring=false
     var interactive:Bool {g.review != "legacy"}
-    var elevated:Bool {model.snapshot.windows.contains{$0.matches(g) && $0.elevated==true}}
+    var elevated:Bool {
+        model.snapshot.windows.contains{$0.matches(g) && $0.elevated==true && !["failed","unknown"].contains($0.state)}
+    }
     func change(_ action:String,_ data:[String:Any]=[:]){
         model.invoke(["action":action,"target":g.target,"grant":g.id].merging(data){a,_ in a})
     }
@@ -173,6 +217,8 @@ struct GrantCard:View {
             if let brief=g.window_brief,g.hasWindowBrief {
                 DisclosureGroup {
                     Text(verbatim:brief).font(.callout).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+                    Text(g.windowTools.isEmpty ? "开窗时不预先批准工具" : "开窗时一并批准　"+g.windowTools.joined(separator:"、"))
+                        .font(.callout).textSelection(.enabled)
                 } label: {
                     Text(elevated ? "窗口专用授权 · 本窗口已启用，关闭后恢复默认":"窗口专用授权 · 开窗时单独确认")
                         .font(.callout.weight(.medium))
@@ -187,6 +233,9 @@ struct GrantCard:View {
                             HStack{Text(verbatim:b.alias).bold();Text(sourceName(b.source));Text(verbatim:b.variable)}
                             Text(verbatim:b.executable).font(.caption.monospaced()).textSelection(.enabled)
                             if b.source=="op" {Text(verbatim:b.itemPath).font(.caption).textSelection(.enabled)}
+                            if let label=g.cleanupLabel(b.alias) {
+                                Text(verbatim:label).font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                         Spacer()
                         if g.windowOnly(b.alias) && !elevated {
@@ -195,6 +244,7 @@ struct GrantCard:View {
                             Badge(title:b.permission,color:b.trusted==true || b.window_tool==true ? .sea:.secondary)
                         }
                         Button("移除"){remove=b.alias}
+                            .disabled(g.cleanupTools.contains(b.alias))
                     }
                 }
             }
@@ -275,8 +325,7 @@ struct GrantEditor:View {
             req["brief"]=brief
             if mode != "legacy" && (kind == .create || (g.remote==true && !g.managed)) {req["window"]=window.payload}
             if mode != "legacy" && canConfigureWindow {
-                if authority.brief != (g.window_brief ?? "") {req["window_brief"]=authority.brief}
-                if authority.only != Set(g.window_only ?? []) {req["window_only"]=authority.only.sorted()}
+                authority.writeChanges(to:&req,for:g)
             }
             if kind == .create {req["name"]=name;req["domain"]=domain}
             else {req["mcp"]=mcp}
@@ -307,7 +356,8 @@ struct GrantEditor:View {
                 mode=g.review=="legacy" ? "ask":g.review
                 mcp=g.mcp ?? false
                 brief=g.brief
-                authority=WindowAuthorityDraft(brief:g.window_brief ?? "",only:Set(g.window_only ?? []))
+                authority=WindowAuthorityDraft(brief:g.window_brief ?? "",only:Set(g.window_only ?? []),
+                                               tools:g.window_tools.map{Set($0)})
                 if let w=g.window {window=WindowDraft(enabled:true,minutes:String(w.minutes),limit:String(w.max_minutes))}
             }
             if !vault.isEmpty {reference="op://"+vault+"/"}

@@ -558,7 +558,7 @@ class Broker:
     obtains a pasted token through Host-private memory or IPC. audit(event)
     receives only an alias, outcome, exit, duration and non-secret digests.
     """
-    def __init__(self, work, bindings, authorize, audit, once=None, recover=None, expires=None):
+    def __init__(self, work, bindings, authorize, audit, once=None, recover=None, expires=None, checks=()):
         self.work = Path(work).resolve(strict=True)
         self.bindings, self.pins = {}, {}
         for item in bindings:
@@ -569,6 +569,7 @@ class Broker:
             self.pins[b["alias"]] = _identity(b["executable"])
         self.authorize, self.audit, self.once = authorize, audit, once
         self.recover = recover
+        self.checks = frozenset(checks)
         self.expires = expires
         self.stop = threading.Event()
         self.pending = None
@@ -725,11 +726,27 @@ class Broker:
                 folder = None
                 return
             status, code, out, err = result
-            if (self.recover and not self.stop.is_set() and self.bindings[alias]["source"] == "op"
-                    and status == "CLI_FAILED" and AUTH_REJECTION.search(err)):
+            issue = None
+            if alias in self.checks:
+                # Only a Host-pinned executable can provide a status receipt.
+                # Never consume a model's summary or a file from its checkout.
+                try:
+                    row = json.loads(out)
+                except (ValueError, RecursionError):
+                    row = None
+                if not isinstance(row, dict):
+                    row = {}
+                event["status_check"] = args == ["status"]
+                event["verified"] = (event["status_check"] and status == "OK" and code == 0
+                                     and row.get("verified") is True)
+                if row.get("credential_issue") in ("OP_ACCOUNT","OP_CLI","OP_UNLOCK","OP_UNAVAILABLE"):
+                    issue = row["credential_issue"]
+            if self.bindings[alias]["source"]=="op" and AUTH_REJECTION.search(err):
+                issue = "OP_REJECTED"
+            if self.recover and not self.stop.is_set() and status=="CLI_FAILED" and issue:
                 # The command already ran. Preserve its failure and let the
                 # agent check effects before deciding whether to try again.
-                fixed = self.recover(alias, "OP_REJECTED")
+                fixed = self.recover(alias, issue)
                 message = ("Owner reviewed credentials. Verify effects before any retry."
                            if fixed else "Owner declined credential review. Do not retry.")
                 result = status, code, out, err + "\nHost CLI: " + message + "\n"

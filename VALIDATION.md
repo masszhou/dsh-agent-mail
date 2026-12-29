@@ -1,4 +1,4 @@
-# 0.13.0 验证
+# 0.14.0 验证
 
 ## 限时环境与真人反馈
 
@@ -7,7 +7,9 @@
 3. 验证就绪时的 Git 树、文件清单、报告摘要、外部 HTTPS 观测和截止时间相符。人类实际访问并直接回复原 DSH 会话，复核新委托与原窗口、最新回执的关联。已过期或失去证明的地址不可继续使用。
 4. 比对资源清单、供应商查询、入口撤销、数据和权限恢复。检查 DSH 自动收件后的复核。单凭入口 404 或工作区清理，无法确认托管资源已回收。
 5. 在离线夹具单独验证延时、到期、重启、授权暂不可用、回收失败与补救。模拟结果不能替代公网环境或真人反馈。
-6. 同一授权连续开两次窗口。第一轮明确选择专用授权，核对接续和回收沿用该选择。第二轮检查默认未勾选，专用工具不能通过命令别名或补充许可启用。对比任务概览、工具调用记录和探测中的 `window_review`。确认项目级许可、旧回执和 Cell 文字无法替人选择。
+6. 连续请求两次。首次仅确认一份完整授权。检查缺权时在原任务暂停、补充后继续，以及拒绝和超时的回执。再次开窗必须重新批准。拒绝或旧版回复不全时不能启动执行器，也不能触发无效回收。
+7. 对旧版失败窗口验证单次回收、重启和授权失效。对照客户端、Host、App 的记录。验证证据缺失、工具失败、HTTP 404 加模型声称成功均无法代替必需的核验。
+8. macOS 上按 `test/window_review.swift` 文件头的命令编译并运行离屏按钮测试。只用合成数据，不能代替本人批准。
 
 ## 设置与中途通知
 
@@ -139,7 +141,7 @@ python3 -B test/two_cells.py localhost/example-dsh:latest
 python3 -EsB test/flow.py localhost/example-dsh:latest
 python3 -EsB test/flow.py localhost/example-dsh:latest --live
 npm pack --ignore-scripts
-python3 -EsB test/flow.py localhost/example-dsh:latest --live --package dsh-agent-mail-0.13.0.tgz
+python3 -EsB test/flow.py localhost/example-dsh:latest --live --package dsh-agent-mail-0.14.0.tgz
 ```
 
 第一条使用脚本决策和替代执行器，仍实际运行 DSH 原生工具、任务通知和临时文件发布。加 `--live` 后会通过本机登录的 Codex CLI 调用模型，可能计费。断网 Cell 使用 DSH 原生模型接口和本地适配器选择工具，另一独立的 CLI 进程在 Mac 运行检查。演练不接入生产模型路由。包测试先对照源码逐项核对归档内容，检查 Linux 和 Mac 两侧证据以及切换后的原始字节。测试结束清理临时目录。

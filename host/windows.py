@@ -26,6 +26,8 @@ def setup(db):
       CREATE UNIQUE INDEX IF NOT EXISTS one_window ON test_windows(target) WHERE state!='closed';
       CREATE TABLE IF NOT EXISTS window_access(
         root TEXT PRIMARY KEY, grant_id TEXT NOT NULL, elevated INTEGER NOT NULL CHECK(elevated IN (0,1)));
+      CREATE TABLE IF NOT EXISTS window_recovery_access(
+        job TEXT PRIMARY KEY, root TEXT NOT NULL, grant_id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS window_turns(
         job TEXT PRIMARY KEY, root TEXT NOT NULL, action TEXT NOT NULL, parent TEXT,
         old_state TEXT, launched INTEGER DEFAULT 0, proposed TEXT, evidence TEXT);
@@ -51,10 +53,21 @@ def outstanding(db):
     return _rows(db,"w.latest=t.job AND w.state!='closed'")
 
 
-def scope_choice(db,w):
+def recovery_choice(db,w,uid):
+    """A one-turn recovery grant never rewrites the opening decision."""
+    if not uid or not w or w["action"]!="close" or not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='window_recovery_access'").fetchone():
+        return False
+    return bool(db.execute("""SELECT 1 FROM window_recovery_access
+                            WHERE job=? AND root=? AND grant_id=?""",(uid,w["id"],w["grant"])).fetchone())
+
+
+def scope_choice(db,w,uid=None):
     """Historical decision for the App, including closed windows. Older hosts had no choice."""
     if not w or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='window_access'").fetchone():
         return None
+    if recovery_choice(db,w,uid):
+        return True
     row=db.execute("SELECT elevated FROM window_access WHERE root=? AND grant_id=?",
                    (w["id"],w["grant"])).fetchone()
     return bool(row[0]) if row else None
@@ -64,7 +77,7 @@ def activated(db,uid,grant):
     """Require the current turn of the same open window. A historical decision is never a grant."""
     w=lookup(db,uid)
     return bool(w and w["latest"]==uid and w["grant"]==grant and
-                w["state"] in ("preparing","working","closing") and scope_choice(db,w))
+                w["state"] in ("preparing","working","closing") and scope_choice(db,w,uid))
 
 
 def require_idle(root,target):
@@ -101,7 +114,7 @@ def offers(db, scopes, now, *, reviews=None):
             # Keep the older v5 windows schema intact. No instructions or binding names on the wire.
             state="required"
             if "current" in row:
-                choice=scope_choice(db,w)
+                choice=scope_choice(db,w,w["latest"] if w["state"]=="closing" else None)
                 state="pending" if choice is None else "enabled" if choice else "default"
             reviews.append(dict(target=target,grant=row["grant"],state=state))
         result.append(row)
@@ -196,9 +209,12 @@ class Turn:
 
     def instructions(self):
         w = self.row
-        return dict(id=w["id"], action=w["action"], minutes=w["minutes"], max_minutes=w["max_minutes"],
+        result=dict(id=w["id"], action=w["action"], minutes=w["minutes"], max_minutes=w["max_minutes"],
                     current_deadline=w["expires_at"], maximum_deadline=w["hard_end"],
                     recovery_directory=str(self.path), resumed=bool(w["launched"]))
+        if self.closing and scope_choice(self.router.db,w) is False:
+            result["opened_with_base_scope"]=True
+        return result
 
     def observe(self,witness):
         if not witness.result or self.closing:
@@ -379,4 +395,31 @@ def tick(router):
                 router.db.execute("UPDATE jobs SET source='host' WHERE id=?",(uid,))
             with contextlib.suppress(OSError,ValueError):
                 write(router.root/"out"/(uid+".json"),request)
+
+
+def dormant_for_upgrade(db, scopes, expected):
+    """Read-only check for stranded failed windows. Never treat them as closed."""
+    rows = outstanding(db)
+    if not expected or len(rows) != expected:
+        return False  # Includes an orphaned ledger row or a change since the snapshot.
+    for w in rows:
+        record = scopes.get(w["target"])
+        if (w["state"] != "failed" or w["cleanup_due"] != 0
+                or not record or plans.digest(record) != w["grant"] or "window" not in record["config"]):
+            return False
+        # A failed label alone cannot vouch for the latest turn. Check the
+        # opening revision and the recovery parent against the Host's journal.
+        if not db.execute("""
+                SELECT 1 FROM window_turns t
+                JOIN window_turns opening ON opening.job=t.root AND opening.root=t.root AND opening.action='open'
+                JOIN source_pins s ON s.job=t.root
+                JOIN agent_runs a ON a.job=t.job
+                JOIN agent_runs original ON original.job=t.root AND original.grant_id=a.grant_id
+                JOIN jobs j ON j.id=t.job
+                WHERE t.root=? AND t.job=? AND s.revision=? AND a.grant_id=?
+                  AND (j.state IN ('blocked','expired','cancelled','rejected')
+                       OR (j.state='completed' AND t.action!='close'))
+                """, (w["id"], w["latest"], w["revision"], w["grant"])).fetchone():
+            return False
+    return True
 

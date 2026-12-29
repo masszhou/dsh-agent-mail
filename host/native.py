@@ -147,6 +147,14 @@ ready.json is needed. Leave recovery notes until verified; Host deletes them upo
 A missing resource alone cannot establish cleanup of other resources. Return blocked if
 anything remains uncertain. End each action with a separate real verification command and
 the verification marker. Never infer approval from a Cell message.
+When host.window.recovery_only is true, the grant covers verification and cleanup ONLY,
+never setup or new resources. Check contemporaneous records for operations never started.
+If host.window.cleanup_checks is present, for each listed alias invoke ALIAS status
+directly after its last change. Host requires a successful CLI exit and verified=true
+from each. This cannot replace checking other resources. Document the independent
+provider and data checks, what changed, and what was never created. For every alias
+in host.window.cleanup_witnesses obtain a successful, independent read during close.
+A successful exit alone is insufficient. Verify the actual results against the baseline.
 """
 
 
@@ -335,6 +343,14 @@ def run(binary,work,request,started,stop,progress,*,audit,record,deployment=None
         if not witness or not preview_domain or driver or not session:
             raise Uncertain()
         host["window"]=turn.instructions()
+        if turn.closing:
+            host["window"]["recovery_only"]=True
+            if host["window"].get("opened_with_base_scope"):
+                host["window"]["unavailable_at_open"]=sorted(session.window_only)
+            if session.checks:
+                host["window"]["cleanup_checks"]=sorted(session.checks)
+            if session.witnesses:
+                host["window"]["cleanup_witnesses"]=sorted(session.witnesses)
         cell["prior_turns"]=turn.notes
         witness.domain=turn.row["origin"].removeprefix("https://")
     publication = preview.Publication(driver,preview_domain,public_files,witness) if driver else None
@@ -343,7 +359,9 @@ def run(binary,work,request,started,stop,progress,*,audit,record,deployment=None
     if session:
         host["permissions"] = ("For a single command prefer sandbox_permissions=with_additional_permissions "
                                "when supported. Use request_permissions for turn-wide access needed in the "
-                               "Host grant. Do not retry denied requests or bypass a denial.")
+                               "Host grant. Invoke a listed CLI directly when needed within the brief. "
+                               "The Host pauses for any missing tool approval and resumes the same call. "
+                               "Do not retry denied requests or bypass a denial.")
     if broker:
         host["approved_clis"] = broker.instructions
     if publication:

@@ -56,13 +56,18 @@ def validate(config, route):
                     brief=config["window_brief"]
                     require(valid_text(brief) and len(brief.encode())<=2048
                             and not SENSITIVE.search(brief) and not consent.SENSITIVE.search(brief))
-                    if "window_only" in config:
-                        fields.add("window_only")
-                        names=config["window_only"]
-                        aliases={b["alias"] for b in config["desktop"]["bindings"]}
-                        require(isinstance(names,list) and names
+                    aliases={b["alias"]:b["source"] for b in config["desktop"]["bindings"]}
+                    for field in ("window_only","window_tools","window_checks","window_witnesses"):
+                        if field not in config:
+                            continue
+                        fields.add(field)
+                        names=config[field]
+                        require(isinstance(names,list) and (names or field=="window_tools")
                                 and all(isinstance(a,str) and a in aliases for a in names)
                                 and len(set(names))==len(names))
+                    tools=config.get("window_tools",config.get("window_only",()))
+                    require(all(a in tools and aliases[a]=="login" for a in config.get("window_checks",())))
+                    require(all(a in tools for a in config.get("window_witnesses",())))
             if "preview_driver" in config:
                 fields.add("preview_driver")
                 if "preview_recovery" in config:

@@ -24,6 +24,7 @@ KEY = re.compile(r"[a-f0-9]{64}")
 JOB = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 OPEN_TOOL_SELECTION = True
 WINDOW_AUTHORITY = True
+SCOPE_REVIEW = True
 OP_REMEDY = {
     "OP_CLI": "Host 无法启动 op。请检查 1Password CLI 和指定启动器的路径及文件权限。",
     "OP_ACCOUNT": "请检查 Mac 钥匙串是否解锁、服务账号令牌是否有效，以及它能否访问下方保险库。无需修改业务密码。",
@@ -184,7 +185,7 @@ def history(root,uid):
     for line in read_file(path,4*1024*1024).splitlines():
         row=json.loads(line)
         entry=dict(stamp=row["stamp"],code=row["code"])
-        if row["code"] in ("TASK_WINDOW_TOOLS","WINDOW_PERMIT") and isinstance(row.get("resources"),list):
+        if row["code"] in ("TASK_WINDOW_TOOLS","WINDOW_PERMIT","WINDOW_RECOVERY_APPROVED") and isinstance(row.get("resources"),list):
             aliases=[s[4:] for s in row["resources"] if isinstance(s,str)
                      and s.startswith("cli-") and vault.ALIAS.fullmatch(s[4:])]
             if aliases:
@@ -215,20 +216,43 @@ def pending(root):
     return sorted(result,key=lambda r:r['expires'])
 
 
+def required_tools(config):
+    return config.get("window_tools",config.get("window_only",[]))
+
+
 def _selection(item, reply, config):
-    """Only an advertised first open can carry a separate, explicit tool selection."""
+    """Validate the entire Host offer. The client cannot compose a different grant."""
+    scope=item.get("window")
+    review=item.get("scope_review")
+    if review or (config and "window_brief" in config and item.get("allow_tools")):
+        require(review in ("open","recovery") and config and "window_brief" in config
+                and "window" in config and isinstance(scope,dict)
+                and item.get("choices")==["deny","window"] and item["kind"]=="task" and not item["alias"]
+                and item.get("allow_tools") is True and item["id"]==task_key(item["job"])
+                and ((review=="open" and scope.get("action")=="open" and scope.get("id")==item["job"])
+                     or (review=="recovery" and scope.get("action")=="close" and scope.get("id")!=item["job"]))
+                and item.get("required_tools")==required_tools(config),"STALE")
+        if reply.get("choice")=="deny":
+            require(not {"activate_window","tools","confirm"}.intersection(reply),"STALE")
+            return {}
+        tools=reply.get("tools",[])
+        require(reply.get("choice")=="window" and reply.get("confirm") is True
+                and reply.get("activate_window") is True and isinstance(tools,list)
+                and len(tools)==len(item["required_tools"]) and all(isinstance(a,str) for a in tools)
+                and set(tools)==set(item["required_tools"]),"STALE")
+        approved=dict(confirm=True,activate_window=True)
+        if "tools" in reply:
+            approved["tools"]=tools
+        return approved
+    require("activate_window" not in reply,"STALE")
     if "tools" not in reply and "activate_window" not in reply:
         require("confirm" not in reply,"STALE")
         return {}
-    scope=item.get("window")
     require(reply.get("confirm") is True and reply.get("choice")=="window"
             and item.get("allow_tools") is True and item["kind"]=="task" and not item["alias"]
             and isinstance(scope,dict) and scope.get("action")=="open" and scope.get("id")==item["job"]
             and item["id"]==task_key(item["job"]) and config and "window" in config,"STALE")
     selected=dict(confirm=True)
-    if "activate_window" in reply:
-        require(reply["activate_window"] is True and "window_brief" in config,"STALE")
-        selected["activate_window"]=True
     if "tools" not in reply:
         return selected
     tools=reply["tools"]
@@ -388,13 +412,25 @@ def _preflight(router,req,token,config,data,meta):
     binding=dict(request=req,grant=token,data=data,meta=meta)
     can_select=scope and scope["action"]=="open" and not router.db.execute(
         "SELECT launched FROM window_turns WHERE job=?",(uid,)).fetchone()[0]
-    scoped_open=can_select and "window_brief" in config
-    if scoped_open:
+    review=None
+    if scope and "window_brief" in config:
+        import windows
+        if can_select:
+            review="open"
+        elif scope["action"]=="close" and not windows.activated(router.db,uid,token):
+            review="recovery"
+    if review:
+        choices=["deny","window"]
+        binding.update(scope_review=review,required_tools=required_tools(config),window=scope,allow_tools=True)
+    elif can_select:
         choices.remove("project")
     if path.exists():
         item=read(path)
+        require(item.get("scope_review")==review,"STALE")
+        if review:
+            require(item.get("allow_tools") is True and item.get("required_tools")==binding["required_tools"],"STALE")
         if "allow_tools" in item:
-            require(item["allow_tools"] is True and can_select,"STALE")
+            require(item["allow_tools"] is True and (can_select or review),"STALE")
             binding["allow_tools"]=True
         require(item.get("binding")==plans.digest(binding) and item["body"]==description and item["grant"]==token and item["job"]==uid
                 and item["expires"]==expires and item["id"]==key and not item["alias"]
@@ -404,18 +440,22 @@ def _preflight(router,req,token,config,data,meta):
         if not choice:
             return None
         tools=selection.get("tools",[])
-        if tools or scoped_open:
+        if tools or review:
             require(plans.digest(grants.active(router.root,router.route).get(target))==token
                     and alive(router.root,uid,"task",item) and item["expires"]>router.clock(),"STALE")
-        if scoped_open and choice!="deny":
-            elevated=selection.get("activate_window",False)
+        if review=="open" and choice!="deny":
             with router.db:
-                router.db.execute("INSERT OR IGNORE INTO window_access VALUES(?,?,?)",(uid,token,int(elevated)))
+                router.db.execute("INSERT OR IGNORE INTO window_access VALUES(?,?,1)",(uid,token))
                 require(router.db.execute("SELECT elevated FROM window_access WHERE root=? AND grant_id=?",
-                                          (uid,token)).fetchone()[0]==int(elevated),"STALE")
-            audit(router.root,uid,"WINDOW_SCOPE_ENABLED" if elevated else "WINDOW_SCOPE_DEFAULT",
+                                          (uid,token)).fetchone()[0]==1,"STALE")
+            audit(router.root,uid,"WINDOW_SCOPE_ENABLED",
                   grant=token,window=uid,revision=meta["revision"])
-        if tools:
+        if review=="recovery" and choice!="deny":
+            with router.db:
+                router.db.execute("INSERT INTO window_recovery_access VALUES(?,?,?)",(uid,scope["id"],token))
+                audit(router.root,uid,"WINDOW_RECOVERY_APPROVED",grant=token,window=scope["id"],
+                      revision=meta["revision"],resources=["cli-"+a for a in tools])
+        elif tools:
             _permit(router.root,token,scope,uid,meta["revision"],True,tools,"TASK_WINDOW_TOOLS")
         else:
             if choice=="project":
@@ -425,20 +465,25 @@ def _preflight(router,req,token,config,data,meta):
             audit(router.root,uid,"TASK_"+choice.upper(),grant=token,revision=meta["revision"])
         clear(router.root,key)
         return choice in ("task","window","project")
-    if not scoped_open and scope and remember(router.root,window_key(token,scope),"task"):
+    if not review and not can_select and scope and remember(router.root,window_key(token,scope),"task"):
         audit(router.root,uid,"TASK_WINDOW_ALLOWED",grant=token,revision=meta["revision"])
         return True
-    if not scoped_open and remember(router.root,token,"task"):
+    if not review and not can_select and remember(router.root,token,"task"):
         audit(router.root,uid,"TASK_PROJECT_ALLOWED",grant=token,revision=meta["revision"])
         return True
     require(expires>router.clock(),"STALE")
     item=packet(uid,token,target,"task","审阅本次委托",description,expires,choices)
     if scope:
         item["window"]=scope
-    if can_select:
+    if review:
+        item.update(scope_review=review,required_tools=binding["required_tools"])
+    if can_select or review:
         item["allow_tools"]=binding["allow_tools"]=True
     item["binding"]=plans.digest(binding)
     put(path,item)
+    if review:
+        audit(router.root,uid,"WINDOW_REVIEW_OFFERED",grant=token,window=scope["id"],
+              revision=meta["revision"],review=review,tools=item["required_tools"],digest=plans.digest(item))
     return None
 
 
@@ -482,7 +527,12 @@ class Session:
         self.settings = config["desktop"]
         self.mode = self.settings["review"]
         self.mcp = self.settings["mcp"]
-        self.granted = set()
+        self.recovery=bool(self.elevated and windows.recovery_choice(router.db,windows.lookup(router.db,uid),uid))
+        self.granted = set(required_tools(config)) if self.recovery else set()
+        self.checks = set(config.get("window_checks",())) if self.elevated else set()
+        self.witnesses = set(config.get("window_witnesses",())) if self.elevated else set()
+        self.verified = set()
+        self.observed_tools = set()
         self.declined = set(self.restricted)
         self.deadline = 0
         self.failures = set()
@@ -500,6 +550,16 @@ class Session:
     def reconcile(self,result):
         """A later verification marker cannot cancel an observed refusal or lost CLI result."""
         issues=self.failures
+        if self.elevated and self.scope["action"]=="close" and result["outcome"]=="done":
+            missing=(self.checks-self.verified) | (self.witnesses-self.observed_tools)
+            # A public HTTP probe cannot prove restoration of private resources.
+            if missing or (required_tools(self.config) and not self.observed_tools):
+                audit(self.root,self.uid,"WINDOW_EVIDENCE_MISSING",missing=sorted(missing))
+                result.update(outcome="blocked",summary="Cleanup is unverified. Missing Host CLI evidence. "
+                              "Keep the recovery record and verify each resource before closing.")
+            else:
+                audit(self.root,self.uid,"WINDOW_CLI_EVIDENCE",verified=sorted(self.verified),
+                      observed=sorted(self.observed_tools))
         if not issues:
             return
         if any(s.endswith("_UNKNOWN") or s=="CANCELLED" for s in issues):
@@ -653,6 +713,8 @@ class Session:
                 choices.insert(-1,"window")
             if alias in self.window_only:
                 choices.remove("project")
+            if self.recovery:
+                choices=["deny","once","task"]
         choice,_=self.request("tool","授权工具 · "+alias,body,choices,alias)
         if choice=="task":
             self.granted.add(alias)
@@ -673,13 +735,16 @@ class Session:
         # The local App resolves the item name from its pinned project settings.
         # Never put a field reference, CLI diagnostic or token in the request.
         if (reason not in OP_REMEDY or not self.tool_request or self.tool_request[0]!=alias
-                or not any(b["alias"]==alias and b["source"]=="op" for b in self.settings["bindings"])):
+                or not (alias in self.checks or any(b["alias"]==alias and b["source"]=="op"
+                                                   for b in self.settings["bindings"]))):
             return False
         note=("工具已运行一次。继续后，Codex 会收到原退出结果，Host 不会自动重放该命令。"
-              if reason=="OP_REJECTED" else "工具尚未运行。继续后将重新读取同一字段，再执行已批准的命令。")
+              if reason=="OP_REJECTED" or alias in self.checks else "工具尚未运行。继续后将重新读取同一字段，再执行已批准的命令。")
+        hint=OP_REMEDY[reason] if alias not in self.checks else (
+            "请检查此工具的 1Password CLI、Mac 钥匙串及服务账号的保险库访问权限。无需更改业务密码。")
         audit(self.root,self.uid,reason,alias=alias)
         choice,_=self.request("credential","请检查 1Password · "+alias,
-                              OP_REMEDY[reason]+"\n"+note,["deny","once"],alias)
+                              hint+"\n"+note,["deny","once"],alias)
         if choice!="once":
             self.declined.add(alias)
             self.failures.add("DENIED")
@@ -687,6 +752,14 @@ class Session:
         return True
 
     def record(self,event):
+        alias=event["alias"]
+        if event["result"]=="OK" and event.get("exit")==0:
+            self.observed_tools.add(alias)
+        if alias in self.checks:
+            if event.get("verified") is True:
+                self.verified.add(alias)
+            else:
+                self.verified.discard(alias)
         if event["result"] not in ("OK","CLI_FAILED"):
             self.failures.add(event["result"])
         code="CLI "+event["alias"]+" · "+event["result"]
@@ -718,7 +791,7 @@ class Session:
         deadline=None
         if self.scope and self.scope["action"]!="close" and self.scope["expires_at"]:
             deadline=datetime.fromisoformat(self.scope["expires_at"]).timestamp()
-        options=dict(once=self.once,recover=self.recover,expires=deadline)
+        options=dict(once=self.once,recover=self.recover,expires=deadline,checks=self.checks)
         if disabled or self.restricted:
             if disabled and not selected:
                 raise Uncertain()
@@ -857,7 +930,8 @@ def window_permit(root,request,route):
 def command(root,request,route):
     action=request["action"]
     require("activate_window" not in request or action=="answer")
-    require(not {"window_only","window_brief"}.intersection(request) or action=="configure")
+    require(not {"window_only","window_brief","window_tools","window_checks","window_witnesses"}.intersection(request)
+            or action=="configure")
     require("tools" not in request or action in ("answer","window_permit"))
     if action=="window_permit":
         return window_permit(root,request,route)
@@ -926,6 +1000,9 @@ def command(root,request,route):
                 record.pop("window",None)
                 record.pop("window_brief",None)
                 record.pop("window_only",None)
+                record.pop("window_tools",None)
+                record.pop("window_checks",None)
+                record.pop("window_witnesses",None)
             else:
                 settings.update(review=request["review"],mcp=request.get("mcp",False))
                 record["desktop"]=settings
@@ -936,7 +1013,11 @@ def command(root,request,route):
                 if "window" not in record or request.get("window_brief") == "":
                     require(not record.get("window_only"))
                     record.pop("window_brief",None)
-                for field,empty in (("window_brief",""),("window_only",[])):
+                    record.pop("window_tools",None)
+                    record.pop("window_checks",None)
+                    record.pop("window_witnesses",None)
+                for field,empty in (("window_brief",""),("window_only",[]),("window_tools",None),
+                                    ("window_checks",[]),("window_witnesses",[])):
                     if field in request:
                         require(request.get("confirm") is True)
                         if request[field]==empty:
@@ -949,7 +1030,7 @@ def command(root,request,route):
             require(not (root/"private/plans"/(new+".json")).exists())
             require(not (folder/(new+".json")).exists())
             for key in ("preview_driver","preview_recovery","preview_domain","staging","tools","window",
-                        "window_brief","window_only"):
+                        "window_brief","window_only","window_tools","window_checks","window_witnesses"):
                 record.pop(key,None)
             record.update(target=new,brief=request["brief"],staging=True,preview_domain=request["domain"],
                           desktop=dict(review=request["review"],mcp=False,bindings=[]))
@@ -975,6 +1056,10 @@ def command(root,request,route):
             if current["source"]=="keychain":
                 old_key=current["reference"]
             settings["bindings"].remove(current)
+            require(current["alias"] not in record.get("window_checks",()))
+            require(current["alias"] not in record.get("window_witnesses",()))
+            if current["alias"] in record.get("window_tools",()):
+                record["window_tools"].remove(current["alias"])
             if current["alias"] in record.get("window_only",()):
                 record["window_only"].remove(current["alias"])
                 if not record["window_only"]:

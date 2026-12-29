@@ -536,9 +536,11 @@ class Consent(unittest.TestCase):
         return dict(action="window_permit",target="worker",grant=h.key,id=uid,latest=uid,
                     revision=fixture.FIRST,confirm=True,task=True,tools=["sample"])
 
-    def open_review(self,legacy=False):
+    def open_review(self,legacy=False,remembered=False):
         req=self.window_request(("second","other"))
         h=self.host
+        if remembered:
+            consent.remember(self.root,h.key,"task",True)
         job=req["id"]
         config=grants.records(self.root,self.route)["worker"]["config"]
         request=json.loads(h.worker.db.execute("SELECT request FROM jobs WHERE id=?",(job,)).fetchone()[0])
@@ -664,6 +666,13 @@ class Consent(unittest.TestCase):
         self.tool.with_name("tool-backup").unlink()
         with self.assertRaises(consent.Uncertain):
             consent.Session(h.worker,uid,h.key,config,lambda:False).broker(work)
+
+    def test_even_an_ordinary_open_needs_fresh_review(self):
+        item,verify,key=self.open_review(remembered=True)
+        self.assertNotIn("project",item["choices"])
+        self.decide(item,"window")
+        self.assertTrue(verify())
+        self.assertTrue(consent.remember(self.root,key,"task"))
 
     def test_open_review_selection_cannot_change_scope_skip_confirmation_or_invent_aliases(self):
         item,verify,key=self.open_review()

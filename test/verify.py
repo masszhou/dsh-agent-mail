@@ -23,7 +23,8 @@ def main():
     if args.image and (args.image.startswith("-") or any(c.isspace() for c in args.image)):
         cli.error("Pass a local image name")
     run("node", "--test", *sorted(str(path.relative_to(ROOT)) for path in (ROOT / "test").glob("*.test.mjs")))
-    python("-m", "unittest", "discover", "-s", "test")
+    # Includes the local mailbox, CLI subprocesses and recovery upgrade matrix.
+    run(sys.executable, "-EsB", "-m", "unittest", "discover", "-s", "test", timeout=240)
     python("test/window_interop.py")
     python("test/recovery.py")
     python("test/recovery.py", "--rounds", "12", "--limit", "4")

@@ -80,7 +80,8 @@ struct ShellView: View {
                         Label(s.online ? "Stop":"Start",systemImage:s.online ? "stop.fill":"play.fill").frame(maxWidth:.infinity)
                     }.disabled(model.busy || (s.online && !s.active.isEmpty) || !model.health.isEmpty || model.updated==nil)
                         .controlSize(.large).help("只允许在空闲时停止后台")
-                    Text("Host  \(s.version)").font(.caption).foregroundStyle(.secondary)
+                    let appVersion=Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "—"
+                    Text("App \(appVersion) · Host \(s.version)").font(.caption).foregroundStyle(.secondary)
                 }.padding(.horizontal,9).padding(.bottom,18)
             }.padding(.horizontal,12).frame(width:181).background(.thinMaterial)
             Divider()
@@ -255,10 +256,12 @@ struct JobView:View {
                 if let end=w.expires_at {
                     Text("到期时间　"+clockText(end,full:true)).font(.callout)
                 }
-                if w.elevated==true {
+                if w.elevated==true && w.latest==j.id && !["failed","unknown"].contains(w.state) {
                     Label("已启用窗口专用授权，关闭后恢复默认",systemImage:"checkmark.shield").font(.callout)
                 }
-                Text("请直接回复 DSH 反馈结果、申请延期或要求回收。到期由 Mac 尝试回收，离线会延迟。")
+                Text(w.state=="failed"
+                     ? "回收未完成。DSH 可关联原窗口再次发起核验与回收，必要时在「待处理」批准。"
+                     : "请直接回复 DSH 反馈结果、申请延期或要求回收。到期由 Mac 尝试回收，离线会延迟。")
                     .font(.callout).foregroundStyle(.secondary)
             }.panel()
         }
@@ -280,14 +283,23 @@ struct JobView:View {
             if !j.revision.isEmpty { Text("Git   "+String(j.revision.prefix(12))).font(.callout.monospaced()).textSelection(.enabled) }
             if let grantID=detail?.grant_id {
                 let matched=model.snapshot.grants.first{$0.target==j.target && $0.id==grantID}
-                let elevated=(window?.grant==grantID ? window?.elevated : nil) ?? detail?.window_elevated
-                let title=matched == nil ? "非当前授权" : elevated==true ? "窗口专用授权" : "项目默认授权"
+                let elevated=detail?.window_elevated ?? (window?.grant==grantID && window?.latest==j.id ? window?.elevated:nil)
+                let recovery=detail?.events.contains{$0.code=="WINDOW_RECOVERY_APPROVED"}==true
+                let unapproved=elevated != true && detail?.events.contains{$0.code=="WINDOW_REVIEW_OFFERED"}==true
+                let inactiveTitle=j.code=="AWAITING_APPROVAL" ? "窗口授权待确认" : "窗口授权未生效"
+                let title=matched == nil ? "非当前授权" : unapproved ? inactiveTitle :
+                    recovery ? "仅核验与回收" : elevated==true ? "窗口专用授权" : "项目默认授权"
                 DisclosureGroup {
                     Text(verbatim:grantID).font(.caption.monospaced()).textSelection(.enabled)
-                    if let grant=matched {
+                    if unapproved {
+                        Text("本次申请尚无生效的窗口授权记录。").font(.callout)
+                    } else if let grant=matched {
+                        if recovery {
+                            Text("本次只批准以下范围中核验与回收的操作，未重新开放窗口。").font(.callout)
+                        }
                         Text(verbatim:grant.authority(elevated:elevated==true)).font(.callout).textSelection(.enabled)
                             .fixedSize(horizontal:false,vertical:true)
-                        if elevated==true {
+                        if elevated==true && !recovery {
                             Text("该范围仅适用于本次窗口，关窗后恢复项目默认授权。").font(.callout).foregroundStyle(.secondary)
                         }
                     } else {
