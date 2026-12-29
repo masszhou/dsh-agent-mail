@@ -451,6 +451,21 @@ def _command(binding, args, folder, token, stop, pin, reply, expires):
 _HELPER = r'''import json, os, select, secrets, sys, time
 from pathlib import Path
 
+def emit(fd, text):
+    # A short-lived consumer may already have closed its pipe. Buffered
+    # writes can fail at interpreter shutdown, replacing the CLI exit with
+    # Python's 120. Finish all writes here, including partial writes.
+    data = memoryview(text.encode("utf-8"))
+    try:
+        while data:
+            written = os.write(fd, data)
+            if not written:
+                return False
+            data = data[written:]
+        return True
+    except OSError:
+        return False
+
 def request():
     root = Path(__file__).resolve().parent
     queue = root / ".mail-cli"
@@ -482,12 +497,18 @@ def request():
             raw.extend(data)
             if raw.endswith(b"\n"):
                 r = json.loads(raw)
-                sys.stdout.write(r["stdout"])
-                sys.stderr.write(r["stderr"])
-                if r["exit"] is None:
-                    sys.stderr.write("Host CLI: " + r["result"] + "\n")
+                out_ok = emit(1, r["stdout"])
+                err_ok = emit(2, r["stderr"])
+                code = r["exit"]
+                if code is None:
+                    emit(2, "Host CLI: " + r["result"] + "\n")
                     return 125
-                return r["exit"] if 0 <= r["exit"] <= 255 else 126
+                if not out_ok or not err_ok:
+                    emit(2, f"Host CLI: OUTPUT_DELIVERY_FAILED, tool exit {code:d}. "
+                            "Verify effects before any retry.\n")
+                    if code == 0:
+                        return 125
+                return code if 0 <= code <= 255 else 126
         raise RuntimeError()
     finally:
         os.close(fd)
@@ -496,7 +517,7 @@ def request():
 try:
     sys.exit(request())
 except Exception:
-    sys.stderr.write("Host CLI result unknown. Do not retry before checking existing state.\n")
+    emit(2, "Host CLI result unknown. Do not retry before checking existing state.\n")
     sys.exit(125)
 '''
 
@@ -579,6 +600,9 @@ class Broker:
             "If PATH is reset, invoke python3 -ISB mail_cli.py ALIAS ARG... from the task root. "
             "Both use the same approval channel and original CLI. They forward argv and exit status, "
             "not stdin. Use relative files for input. Choose ordinary CLI arguments for the authorized goal. "
+            "Capture stdout and stderr separately, read both to completion and check the CLI exit before parsing. "
+            "If using a pipeline, enable pipefail. On OUTPUT_DELIVERY_FAILED or exit 125, "
+            "verify existing effects before retrying. The CLI may already have run. "
             "No passwords, tokens, "
             "secret references or login/export commands. Do not fetch or display secrets. "
             "Avoid project-supplied scripts, plugins and config hooks during credentialed "

@@ -181,7 +181,13 @@ def history(root,uid):
     rows=[]
     for line in read_file(path,4*1024*1024).splitlines():
         row=json.loads(line)
-        rows.append(dict(stamp=row["stamp"],code=row["code"]))
+        entry=dict(stamp=row["stamp"],code=row["code"])
+        if row["code"] in ("TASK_WINDOW_TOOLS","WINDOW_PERMIT") and isinstance(row.get("resources"),list):
+            aliases=[s[4:] for s in row["resources"] if isinstance(s,str)
+                     and s.startswith("cli-") and vault.ALIAS.fullmatch(s[4:])]
+            if aliases:
+                entry["permitted_tools"]=aliases
+        rows.append(entry)
     return rows
 
 

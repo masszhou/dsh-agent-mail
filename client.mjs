@@ -24,7 +24,7 @@ const managedMode = mode => mode === agentMode || planMode(mode)
 const validIntent = value => value === 'inspect' || value === 'deliver'
 const windowActions = new Set(['open','continue','extend','close'])
 const windowStates = new Set(['preparing','ready','unverified','working','closing','failed','unknown'])
-const windowAdvice = 'A retained environment needs a matching windows entry and explicit window action. Never substitute a self-removing deployment. For expiry=host, warn before opening that removal may be delayed while the Host is offline. An elapsed deadline never proves cleanup.'
+const windowAdvice = 'A retained environment needs a matching windows entry and explicit window action. Compare the grant ID with prior receipts. A changed grant or past success does not establish current permission. Tool approval does not expand the Host project scope. Never substitute a self-removing deployment. For expiry=host, warn before opening that removal may be delayed while the Host is offline. An elapsed deadline never proves cleanup.'
 const historicalAdvice = ' This is historical evidence. cleanup refers to the task workspace. Before sharing an address or following up, use a fresh handoff_probe and check windows.current, revision, latest job, readiness and remaining time. Do not rely on an old URL.'
 const runtimes = {
   'host-cli': 'Codex CLI runs directly on the Mac with Host-authorized local tools and network access. No container required.',

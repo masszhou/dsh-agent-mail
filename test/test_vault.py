@@ -30,6 +30,7 @@ case "$1" in
     rejected) echo launched >>calls; echo 'password authentication failed for user' >&2; exit 9 ;;
     anonymous) echo 'HTTP 401 Unauthorized' >&2; exit 9 ;;
     fail) echo "not ready" >&2; exit 23 ;;
+    streams) echo ran >>calls; printf 'sample output'; printf 'diagnostic\n' >&2; exit "$2" ;;
     sleep) sleep 30 ;;
     large) yes abc ;;
     *) echo unknown ;;
@@ -97,7 +98,7 @@ class Vault(unittest.TestCase):
                 self.fail("Timed out waiting for fixture helper")
             time.sleep(.005)
         out, err = proc.communicate()
-        return proc.returncode, out.decode(), err.decode()
+        return proc.returncode, (out or b"").decode(), (err or b"").decode()
 
     def call(self, *args, **kwargs):
         return self.wait(self.client(*args, **kwargs))
@@ -121,6 +122,43 @@ class Vault(unittest.TestCase):
         self.allowed = False
         self.assertEqual(run("present")[0],125)
         self.assertEqual(len(self.calls),2)
+
+    def test_cli_early_reader_exit_does_not_replace_tool_failure_or_replay(self):
+        broker = self.start()
+        folder = self.base / "commands"
+        broker.install_commands(folder)
+        cases = [
+            ("merged", 1, 1), ("merged", 0, 125),
+            ("stdout", 23, 23), ("stdout", 0, 125),
+            ("stderr", 1, 1), ("stderr", 0, 125),
+            ("intact", 0, 0), ("intact", 120, 120),
+        ]
+        reader, writer = os.pipe()
+        os.close(reader)
+        self.addCleanup(os.close, writer)
+        for n, (stream, tool_exit, expected) in enumerate(cases, 1):
+            with self.subTest(stream=stream, exit=tool_exit):
+                # "merged" is the alias side of 'tool 2>&1 | consumer'.
+                out_fd = writer if stream in ("stdout","merged") else subprocess.PIPE
+                err_fd = writer if stream=="stderr" else subprocess.PIPE
+                with subprocess.Popen([folder / "sample", "streams", str(tool_exit)],
+                        cwd=self.work, stdout=out_fd,
+                        stderr=subprocess.STDOUT if stream=="merged" else err_fd) as proc:
+                    code, out, err = self.wait(proc)
+                self.assertEqual(code, expected)
+                self.assertEqual(self.reports[-1]["exit"], tool_exit)
+                self.assertEqual(len(self.reports), n)
+                self.assertEqual((self.work/"calls").read_text().splitlines(), ["ran"]*n)
+                self.assertNotIn(VALUE, out + err + str(self.reports))
+                if stream=="stdout":
+                    self.assertIn("diagnostic\n", err)
+                    self.assertIn("OUTPUT_DELIVERY_FAILED", err)
+                    self.assertIn("tool exit " + str(tool_exit), err)
+                    self.assertNotIn("BrokenPipeError", err)
+                elif stream=="intact":
+                    self.assertEqual((out,err), ("sample output","diagnostic\n"))
+                elif stream=="stderr":
+                    self.assertEqual(out,"sample output")
 
     def test_validate_normalizes_links_and_rejects_mutable_program(self):
         link = self.base / "link"

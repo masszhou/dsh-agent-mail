@@ -222,6 +222,7 @@ class DesktopBridge(unittest.TestCase):
 
     def test_past_delivery_stays_with_its_original_project_when_target_is_reused(self):
         delivered = self.host.send()
+        grant_id = self.host.key
         grants.revoke(self.root, self.host.grant["target"], self.host.key)
         self.host.issue(project="replacement")
         snap = self.app("snapshot")
@@ -229,6 +230,21 @@ class DesktopBridge(unittest.TestCase):
         job, = snap["jobs"]
         self.assertEqual(job["id"], delivered["job"])
         self.assertEqual(job["project"], json.loads(delivered["result"])["project"])
+        detail = self.app("detail", id=job["id"])
+        self.assertEqual(detail["grant_id"], grant_id)
+        self.assertNotEqual(detail["grant_id"],self.host.key)
+
+    def test_selected_tools_are_separate_from_actual_calls_and_private_bindings(self):
+        uid=self.host.send()["job"]
+        consent.audit(self.root,uid,"TASK_WINDOW_TOOLS",resources=["task","cli-a","cli-b"],
+                      grant=self.host.key,reference="not-a-public-field")
+        consent.audit(self.root,uid,"CLI a · OK · exit 0",alias="a",exit=0)
+        detail=self.wire(dict(action="detail",id=uid))
+        self.assertEqual(detail["grant_id"], self.host.key)
+        selected=[e["permitted_tools"] for e in detail["events"] if "permitted_tools" in e]
+        self.assertEqual(selected,[["a","b"]])
+        self.assertNotIn("not-a-public-field",str(detail))
+        self.assertNotIn("permitted_tools",str(self.host.receipt(uid)))
 
     def test_tampered_or_missing_report_is_not_rendered(self):
         row = self.host.send()

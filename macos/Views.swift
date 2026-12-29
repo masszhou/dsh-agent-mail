@@ -225,7 +225,13 @@ struct JobView:View {
                                 HStack(alignment:.firstTextBaseline,spacing:11){
                                     Text(clockText(d.events[i].stamp,full:true)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                                     Circle().fill(Color.sea).frame(width:6,height:6)
-                                    Text(verbatim:d.events[i].title).font(.callout).textSelection(.enabled).help(d.events[i].code)
+                                    VStack(alignment:.leading,spacing:4) {
+                                        Text(verbatim:d.events[i].title).font(.callout).textSelection(.enabled).help(d.events[i].code)
+                                        if let tools=d.events[i].permitted_tools {
+                                            Text(verbatim:"新许可的工具 · "+tools.joined(separator:"、"))
+                                                .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                                        }
+                                    }
                                 }.padding(.vertical,2)
                             }
                         }
@@ -266,6 +272,21 @@ struct JobView:View {
             }
             if let usage=detail?.codex { UsageView(usage:usage) }
             if !j.revision.isEmpty { Text("Git   "+String(j.revision.prefix(12))).font(.callout.monospaced()).textSelection(.enabled) }
+            if let grantID=detail?.grant_id {
+                let matched=model.snapshot.grants.first{$0.target==j.target && $0.id==grantID}
+                DisclosureGroup {
+                    Text(verbatim:grantID).font(.caption.monospaced()).textSelection(.enabled)
+                    if let grant=matched {
+                        Text(verbatim:grant.brief).font(.callout).textSelection(.enabled)
+                    } else {
+                        Text("本次使用的授权已更换或撤销。当前项目说明不能代表这次委托的范围。")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                } label: {
+                    Text(verbatim:"项目授权 · "+String(grantID.prefix(12))+(matched == nil ? " · 非当前授权":""))
+                        .font(.callout)
+                }
+            }
             if !j.summary.isEmpty {Text(verbatim:j.summary).textSelection(.enabled).lineSpacing(3)}
             Text(verbatim:j.code).font(.caption.monospaced()).foregroundStyle(.secondary)
             if let dep=detail?.deployment, !dep.isEmpty {

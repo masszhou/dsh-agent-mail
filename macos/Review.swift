@@ -42,6 +42,25 @@ struct ReviewList:View {
         }
     }
 }
+
+private struct WindowAuthority:View {
+    let g:Grant
+    var body:some View {
+        VStack(alignment:.leading,spacing:6) {
+            HStack(alignment:.firstTextBaseline) {
+                Text("项目授权").font(.headline)
+                // Keep one selectable ID while emphasizing its short form.
+                (Text(verbatim:String(g.id.prefix(12))).bold()
+                 + Text(verbatim:String(g.id.dropFirst(12))).foregroundColor(.secondary))
+                    .font(.caption.monospaced()).textSelection(.enabled)
+                    .help("选中可复制完整授权编号")
+            }
+            Text(verbatim:g.brief).font(.callout).textSelection(.enabled)
+                .fixedSize(horizontal:false,vertical:true)
+        }
+    }
+}
+
 struct WindowPermissions:View {
     @ObservedObject var model:Model
     let w:TestWindow
@@ -93,7 +112,7 @@ struct WindowPermissions:View {
                 Text(w.title).foregroundStyle(.secondary)
             }
             Text(verbatim:sourceLabel).textSelection(.enabled)
-            DisclosureGroup("查看授权边界") {Text(verbatim:g.brief).textSelection(.enabled)}
+            WindowAuthority(g:g)
             if accepted {
                 Label("后续委托与回收已允许",systemImage:"checkmark.circle.fill").foregroundStyle(Color.sea)
             } else {
@@ -119,7 +138,7 @@ struct WindowPermissions:View {
             }
     }
     @ViewBuilder var controlRow:some View {
-            Text("仅对本窗口生效。已授权工具可以接受不同参数。未选的工具仍按次询问，窗口关闭后本次许可失效。")
+            Text("允许工具只免去本窗口内的逐次询问，Host 仍须遵守项目授权范围。工具可以接受不同参数，窗口关闭后本次许可失效。")
                 .font(.callout).foregroundStyle(.secondary)
             if !accepted || !available.isEmpty {
                 Button("允许所选项…"){confirm=true}.buttonStyle(.borderedProminent).tint(.sea)
@@ -140,11 +159,13 @@ struct OpeningReview:View {
             Text(verbatim:g.project+" · "+g.target+" · "+String(scope.id.prefix(8)))
             Text("含本次委托、后续排查、延期及到期回收。就绪后 \(scope.minutes) 分钟，含延期最多 \(scope.max_minutes) 分钟。")
             Divider()
-            Text("一并允许的工具").font(.headline)
-            Text("未选工具在首次调用时单独询问。所选工具可用不同参数调用，并使用绑定账号的实际权限。")
-                .font(.callout).foregroundStyle(.secondary)
             ScrollView {
                 VStack(alignment:.leading,spacing:10) {
+                    WindowAuthority(g:g)
+                    Divider()
+                    Text("一并允许的工具").font(.headline)
+                    Text("未选工具在首次调用时单独询问。所选工具可用不同参数调用，并使用绑定账号的实际权限。")
+                        .font(.callout).foregroundStyle(.secondary)
                     if g.bindings.isEmpty {Text("此目标未绑定工具。")}
                     ForEach(g.bindings){b in
                         if b.trusted==true {
@@ -161,9 +182,9 @@ struct OpeningReview:View {
                         }
                     }
                 }.frame(maxWidth:.infinity,alignment:.leading)
-            }.frame(maxHeight:210)
+            }.frame(maxHeight:300)
             Divider()
-            Text("本窗口许可在关闭后失效，可在项目授权撤销。").font(.callout)
+            Text("允许工具只免去本窗口内的逐次询问，Host 仍须遵守项目授权范围。窗口关闭后本次许可失效，可在项目授权撤销。").font(.callout)
             HStack {
                 Button("取消"){dismiss()}.keyboardShortcut(.cancelAction)
                 Spacer()

@@ -33,6 +33,7 @@ struct Step: Decodable {
 }
 struct Entry: Decodable {
     let stamp, code: String
+    let permitted_tools:[String]?
     var title:String {
         ["TASK_TASK":"已批准本次任务","TASK_PROJECT":"已记住项目许可","TASK_PROJECT_ALLOWED":"沿用项目许可",
          "TASK_DENY":"已拒绝委托","TOOL_DENY":"已拒绝工具","TOKEN_DENY":"已拒绝令牌",
@@ -54,6 +55,7 @@ struct Entry: Decodable {
 }
 struct Detail: Decodable {
     let id: String
+    let grant_id: String?
     let steps: [Step]
     let events: [Entry]
     let deployment, context: [String]

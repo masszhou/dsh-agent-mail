@@ -135,6 +135,11 @@ def detail(root, uid):
             "SELECT stamp,code FROM events WHERE job=? ORDER BY seq",(uid,))]
         req=json.loads(row[0])
         context=req.get('context',[])
+        grant_id=None
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_runs'").fetchone():
+            run=db.execute("SELECT grant_id FROM agent_runs WHERE job=?",(uid,)).fetchone()
+            if run and re.fullmatch(r"[a-f0-9]{64}",run[0]):
+                grant_id=run[0]
         if req['task'].startswith(('delegate:','respond:')):
             context=context[1:]
         steps=[]
@@ -186,7 +191,8 @@ def detail(root, uid):
             usage=db.execute("SELECT facts FROM codex_usage WHERE job=?",(uid,)).fetchone()
             if usage:
                 facts=json.loads(usage[0])
-        return dict(codex=facts,attachment=attachment,id=uid,events=events,steps=steps,context=[plain(s) for s in context],deployment=deployment)
+        return dict(codex=facts,attachment=attachment,id=uid,grant_id=grant_id,events=events,steps=steps,
+                    context=[plain(s) for s in context],deployment=deployment)
 
 
 def dispatch(root, request):

@@ -1454,6 +1454,8 @@ test('discovery advertises the window policy only for a matching remote grant, v
   const info = await probe([active])
   assert.deepEqual(info.windows,[active])
   assert.match(info.window_instructions,/offline/)
+  assert.match(info.window_instructions,/grant ID/)
+  assert.match(info.window_instructions,/Tool approval does not expand/)
   for (const bad of [false,null,{},[active,active],[null]]) await assert.rejects(probe(bad),/INVALID_HANDOFF/)
   for (const change of [{target:'other'}, {grant:hash('wrong')}, {expiry:'unverified'}, {minutes:0},
     {max_minutes:1}, {minutes:0.1}, {max_minutes:1441}, {current:null}, {credentials:true}])
