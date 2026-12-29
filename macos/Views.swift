@@ -178,6 +178,9 @@ struct JobView:View {
     @State private var copied=false
     @State private var cancelling=false
     var detail:Detail? { model.detail?.id==j.id ? model.detail : nil }
+    var window:TestWindow? {
+        model.snapshot.windows.first{$0.target==j.target && ($0.latest==j.id || $0.id==j.id)}
+    }
     var body:some View {
         VStack(alignment:.leading,spacing:15) {
             HStack(alignment:.center) {
@@ -241,7 +244,7 @@ struct JobView:View {
         }.padding([.top,.leading],22).padding(.trailing,17).padding(.bottom,12).frame(maxWidth:.infinity,alignment:.leading)
     }
     @ViewBuilder var overview:some View {
-        if let w=model.snapshot.windows.first(where:{$0.latest==j.id || $0.id==j.id}) {
+        if let w=window {
             VStack(alignment:.leading,spacing:6) {
                 HStack {
                     Label("临时窗口 · "+String(w.id.prefix(8)),systemImage:"clock").font(.headline)
@@ -251,6 +254,9 @@ struct JobView:View {
                 }
                 if let end=w.expires_at {
                     Text("到期时间　"+clockText(end,full:true)).font(.callout)
+                }
+                if w.elevated==true {
+                    Label("已启用窗口专用授权，关闭后恢复默认",systemImage:"checkmark.shield").font(.callout)
                 }
                 Text("请直接回复 DSH 反馈结果、申请延期或要求回收。到期由 Mac 尝试回收，离线会延迟。")
                     .font(.callout).foregroundStyle(.secondary)
@@ -274,16 +280,22 @@ struct JobView:View {
             if !j.revision.isEmpty { Text("Git   "+String(j.revision.prefix(12))).font(.callout.monospaced()).textSelection(.enabled) }
             if let grantID=detail?.grant_id {
                 let matched=model.snapshot.grants.first{$0.target==j.target && $0.id==grantID}
+                let elevated=(window?.grant==grantID ? window?.elevated : nil) ?? detail?.window_elevated
+                let title=matched == nil ? "非当前授权" : elevated==true ? "窗口专用授权" : "项目默认授权"
                 DisclosureGroup {
                     Text(verbatim:grantID).font(.caption.monospaced()).textSelection(.enabled)
                     if let grant=matched {
-                        Text(verbatim:grant.brief).font(.callout).textSelection(.enabled)
+                        Text(verbatim:grant.authority(elevated:elevated==true)).font(.callout).textSelection(.enabled)
+                            .fixedSize(horizontal:false,vertical:true)
+                        if elevated==true {
+                            Text("该范围仅适用于本次窗口，关窗后恢复项目默认授权。").font(.callout).foregroundStyle(.secondary)
+                        }
                     } else {
                         Text("本次使用的授权已更换或撤销。当前项目说明不能代表这次委托的范围。")
                             .font(.callout).foregroundStyle(.secondary)
                     }
                 } label: {
-                    Text(verbatim:"项目授权 · "+String(grantID.prefix(12))+(matched == nil ? " · 非当前授权":""))
+                    Text(verbatim:title+" · "+String(grantID.prefix(12)))
                         .font(.callout)
                 }
             }

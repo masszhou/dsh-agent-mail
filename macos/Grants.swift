@@ -75,6 +75,63 @@ struct WindowEditor:View {
         }
     }
 }
+struct WindowAuthorityDraft {
+    var brief=""
+    var only=Set<String>()
+    var hasBrief:Bool {!brief.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty}
+    func problem(for g:Grant,enabled:Bool)->String? {
+        if !enabled || !hasBrief {
+            if !(g.window_only ?? []).isEmpty {
+                return "先单独保存工具限制的变更或解除对应工具绑定，才能清空专用授权或关闭窗口。"
+            }
+            if !only.isEmpty {return "请先取消已勾选的工具限制。"}
+            if !enabled && !brief.isEmpty {return "请开启限时保留环境，或先清空窗口专用授权。"}
+        }
+        if !brief.isEmpty && !hasBrief {return "请填写专用授权范围或清空此栏。"}
+        if brief.utf8.count>2048 {return "窗口专用授权超过 2048 字节。"}
+        return nil
+    }
+}
+struct WindowAuthorityEditor:View {
+    let g:Grant
+    let enabled:Bool
+    @Binding var draft:WindowAuthorityDraft
+    private var canRestrict:Bool {enabled && draft.hasBrief && draft.brief.utf8.count<=2048}
+    var body:some View {
+        VStack(alignment:.leading,spacing:9) {
+            HStack {
+                Text("窗口专用授权 · 可选").font(.headline)
+                Spacer()
+                Text("\(draft.brief.utf8.count) / 2048 字节").font(.caption).foregroundStyle(.secondary)
+            }
+            Text("每次开窗需在 App 勾选，启用后用这里的完整范围替代项目默认授权。关闭后恢复默认。")
+                .font(.callout).foregroundStyle(.secondary)
+            TextField("写明本窗口允许的资源、操作和限制。请勿填写密钥。",text:$draft.brief,axis:.vertical)
+                .lineLimit(2...5)
+            if !g.bindings.isEmpty && (draft.hasBrief || !draft.only.isEmpty || !(g.window_only ?? []).isEmpty) {
+                HStack {
+                    Text("仅在启用专用授权后可用的工具").fontWeight(.medium)
+                    Spacer()
+                    Button("全选"){draft.only=Set(g.bindings.map(\.alias))}
+                        .disabled(!canRestrict).buttonStyle(.link)
+                }
+                ForEach(g.bindings){b in
+                    Toggle(b.alias,isOn:Binding(get:{draft.only.contains(b.alias)},set:{yes in
+                        if yes {draft.only.insert(b.alias)} else {draft.only.remove(b.alias)}
+                    })).toggleStyle(.checkbox).disabled(!canRestrict && !draft.only.contains(b.alias))
+                }
+                Text("仅限制工具的可用范围。使用工具仍需许可。").font(.callout).foregroundStyle(.secondary)
+                let released=Set(g.window_only ?? []).subtracting(draft.only)
+                if !released.isEmpty {
+                    Caution(text:"取消限制后，以下工具在项目默认范围内也可申请调用。"+released.sorted().joined(separator:"、"))
+                }
+            }
+            if let message=draft.problem(for:g,enabled:enabled) {
+                Text(verbatim:message).font(.callout).foregroundStyle(Color.amber)
+            }
+        }
+    }
+}
 struct GrantCard:View {
     @ObservedObject var model:Model
     let g:Grant
@@ -82,6 +139,7 @@ struct GrantCard:View {
     @State private var remove=""
     @State private var retiring=false
     var interactive:Bool {g.review != "legacy"}
+    var elevated:Bool {model.snapshot.windows.contains{$0.matches(g) && $0.elevated==true}}
     func change(_ action:String,_ data:[String:Any]=[:]){
         model.invoke(["action":action,"target":g.target,"grant":g.id].merging(data){a,_ in a})
     }
@@ -108,7 +166,18 @@ struct GrantCard:View {
             if let repo=g.repository,!repo.isEmpty {
                 Text(verbatim:repo+(g.tracking=="origin" ? " · origin":"")).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
             }
+            if g.hasWindowBrief {
+                Text("项目默认授权").font(.headline)
+            }
             Text(verbatim:g.brief).font(.callout).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+            if let brief=g.window_brief,g.hasWindowBrief {
+                DisclosureGroup {
+                    Text(verbatim:brief).font(.callout).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+                } label: {
+                    Text(elevated ? "窗口专用授权 · 本窗口已启用，关闭后恢复默认":"窗口专用授权 · 开窗时单独确认")
+                        .font(.callout.weight(.medium))
+                }
+            }
             if interactive {
                 ForEach(g.bindings){b in
                     Divider()
@@ -120,7 +189,11 @@ struct GrantCard:View {
                             if b.source=="op" {Text(verbatim:b.itemPath).font(.caption).textSelection(.enabled)}
                         }
                         Spacer()
-                        Badge(title:b.permission,color:b.trusted==true || b.window_tool==true ? .sea:.secondary)
+                        if g.windowOnly(b.alias) && !elevated {
+                            Badge(title:"仅限窗口专用授权",color:.secondary)
+                        } else {
+                            Badge(title:b.permission,color:b.trusted==true || b.window_tool==true ? .sea:.secondary)
+                        }
                         Button("移除"){remove=b.alias}
                     }
                 }
@@ -171,15 +244,21 @@ struct GrantEditor:View {
     @State private var domain=""
     @State private var brief=""
     @State private var window=WindowDraft()
+    @State private var authority=WindowAuthorityDraft()
     @State private var agreed=false
     @AppStorage("defaultVault") private var vault=""
     var title:String {kind == .attach ? "添加 CLI" : kind == .create ? "新建云端目标":"审阅设置"}
+    var canConfigureWindow:Bool {kind == .configure && g.remote==true && !g.managed}
     var valid:Bool {
         if kind == .attach {
             return !alias.isEmpty && binary.hasPrefix("/") && (source=="login" || !variable.isEmpty)
             && (source != "op" || reference.hasPrefix("op://")) && (source != "keychain" || !token.isEmpty)
         }
         if kind == .create {return !domain.isEmpty && !name.isEmpty && !brief.isEmpty && window.valid}
+        if canConfigureWindow {
+            if mode=="legacy" && g.hasWindowBrief {return false}
+            if authority.problem(for:g,enabled:mode != "legacy" && window.enabled) != nil {return false}
+        }
         return mode=="legacy" || (!brief.isEmpty && brief.utf8.count<=1024 && window.valid)
     }
     func save(){
@@ -195,6 +274,10 @@ struct GrantEditor:View {
             req["confirm"]=agreed
             req["brief"]=brief
             if mode != "legacy" && (kind == .create || (g.remote==true && !g.managed)) {req["window"]=window.payload}
+            if mode != "legacy" && canConfigureWindow {
+                if authority.brief != (g.window_brief ?? "") {req["window_brief"]=authority.brief}
+                if authority.only != Set(g.window_only ?? []) {req["window_only"]=authority.only.sorted()}
+            }
             if kind == .create {req["name"]=name;req["domain"]=domain}
             else {req["mcp"]=mcp}
         }
@@ -206,29 +289,9 @@ struct GrantEditor:View {
             Divider()
             if kind == .attach {bindingPanel}
             else {
-                if kind == .create {
-                    TextField("新目标名，例如 web-staging",text:$name)
-                    TextField("独立测试域名，不含 https:// 或 *.",text:$domain)
-                    Text("沿用此项目的 Git 来源和交付范围，使用独立的临时 HTTPS 地址。由 Codex 自行选用工具，无静态驱动。保存后可添加 CLI。").font(.callout)
-                }
-                Picker("额外权限",selection:$mode){
-                    Text("Ask me").tag("ask")
-                    Text("Approve for me").tag("auto")
-                    if kind == .configure && g.bindings.isEmpty && g.review != "legacy" {Text("原有后台").tag("legacy")}
-                }.pickerStyle(.segmented)
-                if mode != "legacy" {
-                    TextField("授权说明，写明可用的测试账号、项目和资源边界。勿填密钥。",text:$brief,axis:.vertical).lineLimit(2...4)
-                    if kind == .create || (g.remote==true && !g.managed) {
-                        WindowEditor(draft:$window)
-                    }
-                    Text(mode=="auto" ? "由 Codex 的自动审阅器决定额外权限。新任务和已绑定的 CLI 仍会单独请求许可，除非你选择记住。" :
-                         "首个任务与额外权限交给你决定。工作目录内的命令与联网默认可用。可按任务或项目允许 CLI。")
-                    if kind == .configure {
-                        Toggle("启用本机 Codex 已配置的 MCP 服务",isOn:$mcp)
-                        if g.managed {Caution(text:"此目标保留静态驱动。部署动态应用请新建云端目标。")}
-                    }
-                    Caution(text:"使用本机 Codex 的独立会话和配置。不会继承 Desktop 会话的批准。项目说明约束操作意图，实际权限取决于 CLI、账号和 MCP 的设置。")
-                } else {Text("此目标将恢复到原来的非交互后台。")}
+                ScrollView {
+                    editorBody.frame(maxWidth:.infinity,alignment:.leading).padding(3)
+                }.frame(maxHeight:434)
             }
             Toggle(kind == .attach ? "我了解工具实际可用的权限" : "我已核对目标和授权范围",isOn:$agreed)
             if !model.problem.isEmpty {Text(verbatim:model.problem).foregroundStyle(Color.amber)}
@@ -244,9 +307,46 @@ struct GrantEditor:View {
                 mode=g.review=="legacy" ? "ask":g.review
                 mcp=g.mcp ?? false
                 brief=g.brief
+                authority=WindowAuthorityDraft(brief:g.window_brief ?? "",only:Set(g.window_only ?? []))
                 if let w=g.window {window=WindowDraft(enabled:true,minutes:String(w.minutes),limit:String(w.max_minutes))}
             }
             if !vault.isEmpty {reference="op://"+vault+"/"}
+        }
+    }
+    var editorBody:some View {
+        VStack(alignment:.leading,spacing:13) {
+                if kind == .create {
+                    TextField("新目标名，例如 web-staging",text:$name)
+                    TextField("独立测试域名，不含 https:// 或 *.",text:$domain)
+                    Text("沿用此项目的 Git 来源和交付范围，使用独立的临时 HTTPS 地址。由 Codex 自行选用工具，无静态驱动。保存后可添加 CLI。").font(.callout)
+                }
+                Picker("额外权限",selection:$mode){
+                    Text("Ask me").tag("ask")
+                    Text("Approve for me").tag("auto")
+                    if kind == .configure && g.bindings.isEmpty && g.review != "legacy" {Text("原有后台").tag("legacy")}
+                }.pickerStyle(.segmented)
+                if mode != "legacy" {
+                    if canConfigureWindow {Text("项目默认授权").font(.headline)}
+                    TextField("授权说明，写明可用的测试账号、项目和资源边界。勿填密钥。",text:$brief,axis:.vertical).lineLimit(2...4)
+                    if kind == .create || (g.remote==true && !g.managed) {
+                        WindowEditor(draft:$window)
+                        if canConfigureWindow && (window.enabled || !authority.brief.isEmpty || g.hasWindowBrief || !authority.only.isEmpty) {
+                            WindowAuthorityEditor(g:g,enabled:window.enabled,draft:$authority)
+                        }
+                    }
+                    Text(mode=="auto" ? "由 Codex 的自动审阅器决定额外权限。新任务和已绑定的 CLI 仍会单独请求许可，除非你选择记住。" :
+                         "首个任务与额外权限交给你决定。工作目录内的命令与联网默认可用。可按任务或项目允许 CLI。")
+                    if kind == .configure {
+                        Toggle("启用本机 Codex 已配置的 MCP 服务",isOn:$mcp)
+                        if g.managed {Caution(text:"此目标保留静态驱动。部署动态应用请新建云端目标。")}
+                    }
+                    Caution(text:"使用本机 Codex 的独立会话和配置。不会继承 Desktop 会话的批准。项目说明约束操作意图，实际权限取决于 CLI、账号和 MCP 的设置。")
+                } else {
+                    Text("此目标将恢复到原来的非交互后台。")
+                    if canConfigureWindow && (g.hasWindowBrief || !authority.brief.isEmpty) {
+                        Text("请先在审阅设置中清空窗口专用授权并保存。").foregroundStyle(Color.amber)
+                    }
+                }
         }
     }
     @ViewBuilder var bindingPanel:some View {

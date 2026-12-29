@@ -260,7 +260,7 @@ class Upgrade(unittest.TestCase):
     def test_pre_window_database_upgrades_without_schema_changes(self):
         worker = router.Router(self.root, self.route, notify=None)
         try:
-            worker.db.executescript("DROP TABLE window_turns; DROP TABLE test_windows;")
+            worker.db.executescript("DROP TABLE window_access; DROP TABLE window_turns; DROP TABLE test_windows;")
         finally:
             worker.close()
         path = self.root / "private/mail-v2.sqlite"
@@ -295,7 +295,7 @@ class Upgrade(unittest.TestCase):
 
     def test_pre_checker_backup_cannot_drop_execution_evidence(self):
         self.switch()
-        backup = self.root / "private/before-0.12.1"
+        backup = self.root / "private/before-0.13.0"
         (backup / "isolated.py").unlink()
         # A legacy doctor can be healthy while its worker drops fields.
         (backup / "mail.py").write_text('print(\'{"binary_executable":true}\')')

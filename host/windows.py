@@ -24,6 +24,8 @@ def setup(db):
         state TEXT NOT NULL, latest TEXT NOT NULL, expires_at TEXT, hard_end TEXT, proof TEXT,
         cleanup_due INTEGER DEFAULT 0);
       CREATE UNIQUE INDEX IF NOT EXISTS one_window ON test_windows(target) WHERE state!='closed';
+      CREATE TABLE IF NOT EXISTS window_access(
+        root TEXT PRIMARY KEY, grant_id TEXT NOT NULL, elevated INTEGER NOT NULL CHECK(elevated IN (0,1)));
       CREATE TABLE IF NOT EXISTS window_turns(
         job TEXT PRIMARY KEY, root TEXT NOT NULL, action TEXT NOT NULL, parent TEXT,
         old_state TEXT, launched INTEGER DEFAULT 0, proposed TEXT, evidence TEXT);
@@ -49,6 +51,22 @@ def outstanding(db):
     return _rows(db,"w.latest=t.job AND w.state!='closed'")
 
 
+def scope_choice(db,w):
+    """Historical decision for the App, including closed windows. Older hosts had no choice."""
+    if not w or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='window_access'").fetchone():
+        return None
+    row=db.execute("SELECT elevated FROM window_access WHERE root=? AND grant_id=?",
+                   (w["id"],w["grant"])).fetchone()
+    return bool(row[0]) if row else None
+
+
+def activated(db,uid,grant):
+    """Require the current turn of the same open window. A historical decision is never a grant."""
+    w=lookup(db,uid)
+    return bool(w and w["latest"]==uid and w["grant"]==grant and
+                w["state"] in ("preparing","working","closing") and scope_choice(db,w))
+
+
 def require_idle(root,target):
     from history import open_database
     from router import UUID
@@ -63,7 +81,7 @@ def later(stamp, minutes):
     return (datetime.fromisoformat(stamp)+timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def offers(db, scopes, now):
+def offers(db, scopes, now, *, reviews=None):
     result = []
     active = {w["target"]:w for w in outstanding(db)}
     for target,record in scopes.items():
@@ -79,6 +97,13 @@ def offers(db, scopes, now):
             if w["state"] in ("ready","unverified") and w["expires_at"]<=now:
                 current["state"]="closing"
             row["current"] = current
+        if reviews is not None and "window_brief" in record["config"]:
+            # Keep the older v5 windows schema intact. No instructions or binding names on the wire.
+            state="required"
+            if "current" in row:
+                choice=scope_choice(db,w)
+                state="pending" if choice is None else "enabled" if choice else "default"
+            reviews.append(dict(target=target,grant=row["grant"],state=state))
         result.append(row)
     return result
 

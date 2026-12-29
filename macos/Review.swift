@@ -45,17 +45,18 @@ struct ReviewList:View {
 
 private struct WindowAuthority:View {
     let g:Grant
+    var elevated=false
     var body:some View {
         VStack(alignment:.leading,spacing:6) {
             HStack(alignment:.firstTextBaseline) {
-                Text("项目授权").font(.headline)
+                Text(elevated ? "本窗口授权" : "项目默认授权").font(.headline)
                 // Keep one selectable ID while emphasizing its short form.
                 (Text(verbatim:String(g.id.prefix(12))).bold()
                  + Text(verbatim:String(g.id.dropFirst(12))).foregroundColor(.secondary))
                     .font(.caption.monospaced()).textSelection(.enabled)
                     .help("选中可复制完整授权编号")
             }
-            Text(verbatim:g.brief).font(.callout).textSelection(.enabled)
+            Text(verbatim:g.authority(elevated:elevated)).font(.callout).textSelection(.enabled)
                 .fixedSize(horizontal:false,vertical:true)
         }
     }
@@ -68,10 +69,11 @@ struct WindowPermissions:View {
     @State private var task=false
     @State private var selected=Set<String>()
     @State private var confirm=false
+    var elevated:Bool {w.matches(g) && w.elevated==true}
     var accepted:Bool {g.remember || g.window_task==true}
     var available:[ToolBinding] {
         g.bindings.filter { b in
-            b.trusted != true && b.window_tool != true &&
+            (elevated || !g.windowOnly(b.alias)) && b.trusted != true && b.window_tool != true &&
             !model.snapshot.pending.contains{$0.job==w.latest && $0.alias==b.alias}
         }
     }
@@ -112,7 +114,11 @@ struct WindowPermissions:View {
                 Text(w.title).foregroundStyle(.secondary)
             }
             Text(verbatim:sourceLabel).textSelection(.enabled)
-            WindowAuthority(g:g)
+            WindowAuthority(g:g,elevated:elevated)
+            if g.hasWindowBrief {
+                Text(elevated ? "本窗口关闭后恢复项目默认授权。" : "本次开窗未启用专用授权。补选工具不能扩大操作范围。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             if accepted {
                 Label("后续委托与回收已允许",systemImage:"checkmark.circle.fill").foregroundStyle(Color.sea)
             } else {
@@ -126,7 +132,9 @@ struct WindowPermissions:View {
     }
     var permissionRows:some View {
             ForEach(g.bindings){b in
-                if b.trusted==true || b.window_tool==true {
+                if g.windowOnly(b.alias) && !elevated {
+                    Text(b.alias+" · 未启用窗口专用授权").foregroundStyle(.secondary)
+                } else if b.trusted==true || b.window_tool==true {
                     Label(b.alias+" · "+b.permission,systemImage:"checkmark.circle.fill").foregroundStyle(Color.sea)
                 } else if available.contains(where:{$0.alias==b.alias}) {
                     Toggle(isOn:Binding(get:{selected.contains(b.alias)},set:{yes in
@@ -138,7 +146,7 @@ struct WindowPermissions:View {
             }
     }
     @ViewBuilder var controlRow:some View {
-            Text("允许工具只免去本窗口内的逐次询问，Host 仍须遵守项目授权范围。工具可以接受不同参数，窗口关闭后本次许可失效。")
+            Text("允许工具只免去本窗口内的逐次询问。工具可以接受不同参数，Host 仍须遵守上面的操作范围。")
                 .font(.callout).foregroundStyle(.secondary)
             if !accepted || !available.isEmpty {
                 Button("允许所选项…"){confirm=true}.buttonStyle(.borderedProminent).tint(.sea)
@@ -147,49 +155,86 @@ struct WindowPermissions:View {
     }
 }
 
+struct OpeningSelection {
+    private(set) var activated=false
+    private(set) var tools=Set<String>()
+
+    mutating func activate(_ yes:Bool,for g:Grant) {
+        activated = yes && g.hasWindowBrief
+        if !activated {tools.subtract(g.window_only ?? [])}
+    }
+    mutating func select(_ alias:String,_ yes:Bool,for g:Grant) {
+        if yes && (activated || !g.windowOnly(alias)) {tools.insert(alias)}
+        else {tools.remove(alias)}
+    }
+}
+
 struct OpeningReview:View {
     let g:Grant
     let scope:Request.Scope
-    let accept:([String])->Void
+    let accept:([String],Bool)->Void
     @Environment(\.dismiss) private var dismiss
-    @State private var selected=Set<String>()
+    @State private var selection=OpeningSelection()
+    var buttonTitle:String {
+        let count=selection.tools.count
+        if g.hasWindowBrief {
+            let title=selection.activated ? "按专用授权开窗" : "按默认授权开窗"
+            return count==0 ? title : title+"并允许 \(count) 个工具"
+        }
+        return count==0 ? "仅允许窗口委托与回收" : "允许窗口及 \(count) 个工具"
+    }
     var body:some View {
-        VStack(alignment:.leading,spacing:14) {
+        VStack(alignment:.leading,spacing:11) {
             Text("允许本窗口委托与回收").font(.title2.bold())
             Text(verbatim:g.project+" · "+g.target+" · "+String(scope.id.prefix(8)))
             Text("含本次委托、后续排查、延期及到期回收。就绪后 \(scope.minutes) 分钟，含延期最多 \(scope.max_minutes) 分钟。")
+            if g.hasWindowBrief {
+                Toggle("仅本次启用窗口专用授权",isOn:Binding(get:{selection.activated},set:{selection.activate($0,for:g)}))
+                    .font(.headline).toggleStyle(.checkbox)
+                Text("勾选后，专用范围取代项目默认范围。关窗后恢复默认，下次开窗需重新勾选。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             Divider()
             ScrollView {
                 VStack(alignment:.leading,spacing:10) {
+                    if let brief=g.window_brief,g.hasWindowBrief {
+                        HStack {
+                            Text("窗口专用授权").font(.headline)
+                            Badge(title:selection.activated ? "本次启用":"未启用",color:selection.activated ? .sea:.secondary)
+                        }
+                        Text(verbatim:brief).font(.callout).textSelection(.enabled)
+                            .fixedSize(horizontal:false,vertical:true)
+                    }
                     WindowAuthority(g:g)
                     Divider()
                     Text("一并允许的工具").font(.headline)
-                    Text("未选工具在首次调用时单独询问。所选工具可用不同参数调用，并使用绑定账号的实际权限。")
+                    Text("未勾选的可用工具在首次调用时单独询问。所选工具可用不同参数调用，并使用绑定账号的实际权限。")
                         .font(.callout).foregroundStyle(.secondary)
                     if g.bindings.isEmpty {Text("此目标未绑定工具。")}
                     ForEach(g.bindings){b in
-                        if b.trusted==true {
+                        let locked=g.windowOnly(b.alias) && !selection.activated
+                        if b.trusted==true && !locked {
                             Label(b.alias+" · 项目已允许",systemImage:"checkmark.circle.fill").foregroundStyle(Color.sea)
                         } else {
-                            Toggle(isOn:Binding(get:{selected.contains(b.alias)},set:{yes in
-                                if yes {selected.insert(b.alias)} else {selected.remove(b.alias)}
+                            Toggle(isOn:Binding(get:{selection.tools.contains(b.alias)},set:{yes in
+                                selection.select(b.alias,yes,for:g)
                             })) {
                                 VStack(alignment:.leading,spacing:3) {
-                                    Text(verbatim:b.alias+" · "+b.credentialLabel)
+                                    Text(verbatim:b.alias+" · "+b.credentialLabel+(g.windowOnly(b.alias) ? " · 仅限专用授权" : ""))
                                     Text(verbatim:b.executable).font(.caption.monospaced()).foregroundStyle(.secondary)
                                 }
-                            }.toggleStyle(.checkbox)
+                            }.toggleStyle(.checkbox).disabled(locked)
                         }
                     }
                 }.frame(maxWidth:.infinity,alignment:.leading)
             }.frame(maxHeight:300)
             Divider()
-            Text("允许工具只免去本窗口内的逐次询问，Host 仍须遵守项目授权范围。窗口关闭后本次许可失效，可在项目授权撤销。").font(.callout)
+            Text("请核对上方的授权说明和工具列表。允许工具只免去本窗口内的逐次询问，Host 仍须遵守所选授权范围。窗口关闭后本次许可失效。").font(.callout)
             HStack {
                 Button("取消"){dismiss()}.keyboardShortcut(.cancelAction)
                 Spacer()
-                Button(selected.isEmpty ? "仅允许窗口委托与回收" : "允许窗口及 \(selected.count) 个工具"){
-                    accept(selected.sorted())
+                Button(buttonTitle){
+                    accept(selection.tools.sorted(),selection.activated)
                 }.buttonStyle(.borderedProminent).tint(.sea)
             }
         }.padding(24).frame(width:570)
@@ -203,7 +248,12 @@ struct ReviewCard:View {
     @State private var selectTools=false
     @State private var extended=""
     @State private var expanded=false
-    var g:Grant? {model.snapshot.grants.first{$0.id==r.grant}}
+    var g:Grant? {model.snapshot.grants.first{$0.id==r.grant && $0.target==r.target}}
+    var elevated:Bool {
+        model.snapshot.windows.contains {
+            $0.id==r.window?.id && $0.target==r.target && $0.grant==r.grant && $0.elevated==true
+        }
+    }
     var isTool:Bool {r.kind=="tool"}
     func caption(_ choice:String)->String {
         if r.kind=="credential" && choice=="once" {return "已处理，继续"}
@@ -224,12 +274,8 @@ struct ReviewCard:View {
         default:return "拒绝"
         }
     }
-    func decide(_ choice:String,tools:[String]=[]) {
-        var request:[String:Any]=["action":"answer","id":r.id,"nonce":r.nonce,"choice":choice]
-        if choice=="window" && !tools.isEmpty {
-            request["tools"]=tools
-            request["confirm"]=true
-        }
+    func decide(_ choice:String,tools:[String]=[],activateWindow:Bool=false) {
+        var request=r.answer(choice,tools:tools,activateWindow:activateWindow)
         if r.kind=="token" && choice != "deny" {request["token"]=token}
         token=""
         model.invoke(request)
@@ -261,10 +307,20 @@ struct ReviewCard:View {
                 if let repo=grant.repository,!repo.isEmpty {
                     Text(verbatim:repo+(grant.tracking=="origin" ? " · origin":"")).font(.caption.monospaced()).textSelection(.enabled)
                 }
-                Text(verbatim:grant.brief).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                if grant.hasWindowBrief {
+                    WindowAuthority(g:grant,elevated:elevated)
+                    if r.opening {
+                        Text("如需本窗口专用授权，请点「本窗口内允许…」并勾选启用。直接允许任务只使用项目默认范围。")
+                            .font(.callout).foregroundStyle(Color.sea)
+                    }
+                } else {
+                    Text(verbatim:grant.brief).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                }
                 if !grant.domain.isEmpty {Text(verbatim:"*."+grant.domain).font(.callout.monospaced())}
                 if !grant.bindings.isEmpty {
-                    Text("工具许可 · "+grant.bindings.map{$0.alias+"（"+$0.permission+"）"}.joined(separator:"、"))
+                    Text("工具许可 · "+grant.bindings.map{b in
+                        b.alias+"（"+(grant.windowOnly(b.alias) && !elevated ? "仅限专用授权" : b.permission)+"）"
+                    }.joined(separator:"、"))
                         .font(.callout)
                 }
             }
@@ -300,25 +356,31 @@ struct ReviewCard:View {
             HStack{
                 Button("拒绝",role:.destructive){decide("deny")}
                 Spacer()
-                ForEach(r.choices.filter{$0 != "deny" && $0 != r.choices[1] && !(r.kind=="permissions" && $0=="session")},id:\.self){c in
-                    Button(caption(c)){
-                        if c=="window" && r.kind=="task" && r.allow_tools==true && r.window?.action=="open" {
-                            selectTools=true
-                        } else if ["session","project","window"].contains(c) {
-                            extended=c
-                        } else {decide(c)}
+                if r.opening && g?.hasWindowBrief==true && r.choices.contains("window") {
+                    Button("仅本任务 · 默认授权"){decide("task")}
+                    Button("本窗口内允许…"){selectTools=true}
+                        .buttonStyle(.borderedProminent).tint(.sea)
+                } else {
+                    ForEach(r.choices.filter{$0 != "deny" && $0 != r.choices[1] && !(r.kind=="permissions" && $0=="session")},id:\.self){c in
+                        Button(caption(c)){
+                            if c=="window" && r.opening {
+                                selectTools=true
+                            } else if ["session","project","window"].contains(c) {
+                                extended=c
+                            } else {decide(c)}
+                        }
                     }
+                    Button(caption(r.choices[1])){decide(r.choices[1])}
+                        .buttonStyle(.borderedProminent).tint(.sea)
+                        .disabled(g==nil || (r.kind=="token" && token.isEmpty))
                 }
-                Button(caption(r.choices[1])){decide(r.choices[1])}
-                    .buttonStyle(.borderedProminent).tint(.sea)
-                    .disabled(g==nil || (r.kind=="token" && token.isEmpty))
             }.controlSize(.large).disabled(model.busy || !model.health.isEmpty || !model.snapshot.online)
         }.panel(20)
         .sheet(isPresented:$selectTools) {
             if let grant=g, let scope=r.window {
-                OpeningReview(g:grant,scope:scope){tools in
+                OpeningReview(g:grant,scope:scope){tools,activate in
                     selectTools=false
-                    decide("window",tools:tools)
+                    decide("window",tools:tools,activateWindow:activate)
                 }
             }
         }

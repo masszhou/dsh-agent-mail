@@ -1474,6 +1474,24 @@ test('discovery advertises the window policy only for a matching remote grant, v
   assert.deepEqual(await readdir(dir+'/out'),[])
 })
 
+test('window review stays bound to a single advertised grant and never accepts private scope text', async t => {
+  const [dir,box] = await setup(t)
+  const { peer, policy, current } = windowOffer()
+  const review = {target:policy.target,grant:policy.grant,state:'required'}
+  const probe = (window_review, w=policy) => exchange(dir,{...peer, windows:[w],window_review},box.probe({}))
+  assert.deepEqual((await probe([review])).window_review,[review])
+  const active = { ...policy,current }
+  for (const state of ['enabled','default','pending']) {
+    const r = {...review,state}
+    assert.deepEqual((await probe([r],active)).window_review,[r])
+    await assert.rejects(probe([r]),/INVALID_HANDOFF/)
+  }
+  for (const bad of [false,null,{},[review,review],[null],[{...review,brief:'private'}],
+    [{...review,target:'unknown'}],[{...review,grant:hash('wrong')}],[{...review,state:'unknown'}]])
+    await assert.rejects(probe(bad),/INVALID_HANDOFF/)
+  await assert.rejects(probe([review],active),/INVALID_HANDOFF/)
+})
+
 test('retained requests require a pinned opening and fresh matching latest job, never downgrade or change revision', async t => {
   const [dir,box] = await setup(t)
   const { args, peer, policy, current, open, follow } = windowOffer()

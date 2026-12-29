@@ -51,6 +51,18 @@ def validate(config, route):
                 require("desktop" in config and "preview_driver" not in config and isinstance(w,dict)
                         and set(w)=={"minutes","max_minutes"} and all(type(n) is int for n in w.values())
                         and 1 <= w["minutes"] <= w["max_minutes"] <= 1440)
+                if "window_brief" in config:
+                    fields.add("window_brief")
+                    brief=config["window_brief"]
+                    require(valid_text(brief) and len(brief.encode())<=2048
+                            and not SENSITIVE.search(brief) and not consent.SENSITIVE.search(brief))
+                    if "window_only" in config:
+                        fields.add("window_only")
+                        names=config["window_only"]
+                        aliases={b["alias"] for b in config["desktop"]["bindings"]}
+                        require(isinstance(names,list) and names
+                                and all(isinstance(a,str) and a in aliases for a in names)
+                                and len(set(names))==len(names))
             if "preview_driver" in config:
                 fields.add("preview_driver")
                 if "preview_recovery" in config:

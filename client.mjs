@@ -24,7 +24,7 @@ const managedMode = mode => mode === agentMode || planMode(mode)
 const validIntent = value => value === 'inspect' || value === 'deliver'
 const windowActions = new Set(['open','continue','extend','close'])
 const windowStates = new Set(['preparing','ready','unverified','working','closing','failed','unknown'])
-const windowAdvice = 'A retained environment needs a matching windows entry and explicit window action. Compare the grant ID with prior receipts. A changed grant or past success does not establish current permission. Tool approval does not expand the Host project scope. Never substitute a self-removing deployment. For expiry=host, warn before opening that removal may be delayed while the Host is offline. An elapsed deadline never proves cleanup.'
+const windowAdvice = 'A retained environment needs a matching windows entry and explicit window action. Compare the grant ID with prior receipts. A changed grant or past success does not establish current permission. Tool approval does not expand the Host project scope. If window_review is listed, the owner chooses the scope in the Host App on every open. Required or pending means no choice yet, default means the base scope, enabled applies only to the current window. Never substitute a self-removing deployment. For expiry=host, warn before opening that removal may be delayed while the Host is offline. An elapsed deadline never proves cleanup.'
 const historicalAdvice = ' This is historical evidence. cleanup refers to the task workspace. Before sharing an address or following up, use a fresh handoff_probe and check windows.current, revision, latest job, readiness and remaining time. Do not rely on an old URL.'
 const runtimes = {
   'host-cli': 'Codex CLI runs directly on the Mac with Host-authorized local tools and network access. No container required.',
@@ -467,6 +467,18 @@ function publicWindows(row, grants) {
   })
 }
 
+function publicWindowReview(row, windows) {
+  if (row.window_review === undefined) return []
+  const allowed = new Map(windows.map(w => [w.target,w]))
+  requireValid(Array.isArray(row.window_review) && row.window_review.length <= allowed.size)
+  return row.window_review.map(r => {
+    const w = allowed.get(r?.target)
+    requireValid(w && exact(r,['target','grant','state']) && r.grant === w.grant && allowed.delete(r.target)
+      && (w.current ? ['pending','default','enabled'].includes(r.state) : r.state === 'required'))
+    return r
+  })
+}
+
 async function probe(base, args, { signal, timeout = 3500 } = {}) {
   requireValid(args && Object.keys(args).length === 0)
   const id = randomUUID()
@@ -498,6 +510,7 @@ async function probe(base, args, { signal, timeout = 3500 } = {}) {
       const access = row.targets.map((target, i) => ({ target, mode: modes[i], scope: capabilities[modes[i]] }))
       const grants = publicGrants(row, access)
       const windows = publicWindows(row, grants)
+      const review = publicWindowReview(row, windows)
       for (const grant of grants) {
         const entry = access.find(row => row.target === grant.target)
         entry.scope = runtimes[grant.runtime] + ' ' + entry.scope
@@ -505,6 +518,7 @@ async function probe(base, args, { signal, timeout = 3500 } = {}) {
       return { state: 'reachable', protocol: row.selected, busy: row.busy, targets: row.targets, access,
         plans: publicPlans(row, access), grants,
         ...(windows.length ? { windows, window_instructions:windowAdvice } : {}),
+        ...(review.length ? { window_review:review } : {}),
         ...(grants.some(cellInput) ? { bundle_instructions: bundleInstructions } : {}),
         max_request_bytes: row.max_request_bytes, max_result_bytes: row.max_result_bytes,
         ttl_seconds: row.ttl_seconds }

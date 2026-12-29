@@ -73,13 +73,13 @@ def _require(ok):
         raise Uncertain()
 
 
-def _request(request):
+def _request(request, *, window=False):
     fields = {"project", "scope", "brief", "intent", "task", "context"}
     _require(isinstance(request, dict) and fields <= set(request) <= fields | {"cell_reply","prior_reply","resolved","questions","product_choice"})
     _require(re.fullmatch(TARGET, request["project"]) and request["scope"] in ("inspect", "deliver")
              and request["intent"] in ("inspect", "deliver")
              and (request["intent"] == "inspect" or request["scope"] == "deliver"))
-    _require(valid_text(request["brief"]) and len(request["brief"].encode()) <= 1024
+    _require(valid_text(request["brief"]) and len(request["brief"].encode()) <= (2048 if window else 1024)
              and not SENSITIVE.search(request["brief"]))
     _require(isinstance(request["context"], list) and len(request["context"]) <= 7)
     texts = [request["task"], *request["context"]]

@@ -38,6 +38,7 @@ struct Entry: Decodable {
         ["TASK_TASK":"已批准本次任务","TASK_PROJECT":"已记住项目许可","TASK_PROJECT_ALLOWED":"沿用项目许可",
          "TASK_DENY":"已拒绝委托","TOOL_DENY":"已拒绝工具","TOKEN_DENY":"已拒绝令牌",
          "TASK_WINDOW_TOOLS":"已允许本窗口委托和所选工具","WINDOW_PERMIT":"已补充本窗口许可","TASK_WINDOW":"已允许此窗口的后续委托","TASK_WINDOW_ALLOWED":"沿用窗口许可","TOOL_WINDOW":"已允许此窗口调用工具",
+         "WINDOW_SCOPE_ENABLED":"已启用窗口专用授权","WINDOW_SCOPE_DEFAULT":"本窗口使用项目默认授权",
          "CREDENTIAL_REVIEW":"请检查 1Password","CREDENTIAL_ONCE":"已确认凭证处理","CREDENTIAL_DENY":"未继续处理凭证",
          "OP_ACCOUNT":"请检查服务账号或钥匙串","OP_UNLOCK":"1Password 需要解锁或授权","OP_FIELD":"1Password 字段不可用","OP_CLI":"op CLI 不可用",
          "OP_REJECTED":"工具报告凭证被拒绝","OP_UNAVAILABLE":"1Password 暂时不可用",
@@ -56,6 +57,7 @@ struct Entry: Decodable {
 struct Detail: Decodable {
     let id: String
     let grant_id: String?
+    let window_elevated: Bool?
     let steps: [Step]
     let events: [Entry]
     let deployment, context: [String]
@@ -73,6 +75,16 @@ struct Request: Decodable, Identifiable {
     let choices: [String]
     let window: Scope?
     let allow_tools:Bool?
+    var opening:Bool {kind=="task" && allow_tools==true && window?.action=="open"}
+    func answer(_ choice:String,tools:[String]=[],activateWindow:Bool=false)->[String:Any] {
+        var request:[String:Any]=["action":"answer","id":id,"nonce":nonce,"choice":choice]
+        if opening && choice=="window" {
+            if activateWindow {request["activate_window"]=true}
+            if !tools.isEmpty {request["tools"]=tools}
+            if activateWindow || !tools.isEmpty {request["confirm"]=true}
+        }
+        return request
+    }
     struct Scope: Decodable {
         let id, action:String
         let expires_at, hard_end:String?
@@ -107,6 +119,13 @@ struct Grant: Decodable, Identifiable {
     let bindings: [ToolBinding]
     let window:Policy?
     let window_task:Bool?
+    let window_brief:String?
+    let window_only:[String]?
+    var hasWindowBrief:Bool {!(window_brief ?? "").trimmingCharacters(in:.whitespacesAndNewlines).isEmpty}
+    func windowOnly(_ alias:String)->Bool {window_only?.contains(alias)==true}
+    func authority(elevated:Bool)->String {
+        elevated ? (window_brief ?? "未获取到本窗口的授权说明，请核对 Host 配置。") : brief
+    }
     struct Policy:Decodable {let minutes,max_minutes:Int}
     var hasPermits:Bool {
         remember || window_task==true || bindings.contains{$0.trusted==true || $0.window_tool==true}
@@ -121,6 +140,8 @@ struct TestWindow:Decodable,Identifiable {
     let id, latest, target, state:String
     let grant, revision:String?
     let expires_at, hard_end:String?
+    let elevated:Bool?
+    func matches(_ g:Grant)->Bool {grant==g.id && target==g.target}
     var title:String {
         ["preparing":"准备中","ready":"保留中","unverified":"需重新核验","working":"处理中","closing":"回收中",
          "unknown":"回收待核实","failed":"回收失败"][state] ?? state

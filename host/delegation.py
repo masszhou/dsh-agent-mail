@@ -425,6 +425,8 @@ def _handle(router, req, quota_full, preparation):
                     remote["session"] = consent.Session(router,uid,token,config,stop)
                 if window:
                     remote["turn"] = windows.session(router,window)
+                    if remote["session"].elevated:
+                        data["brief"]=config["window_brief"]
                 if "preview_driver" in config:
                     remote.update(driver=config["preview_driver"],public_files=files)
                 verdict = native.run(router.route["binary"],work,data,started,stop,

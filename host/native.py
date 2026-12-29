@@ -325,7 +325,7 @@ def run(binary,work,request,started,stop,progress,*,audit,record,deployment=None
         timeout = codex_settings.options()["minutes"] * 60
     operator = dict(request)
     source = operator.pop("source")
-    host,cell = autonomous_cli._request(operator)
+    host,cell = autonomous_cli._request(operator,window=turn is not None)
     nonce = secrets.token_hex(16)
     marker = "verified_"+secrets.token_hex(10)
     host.update(verification_marker=marker,source=source,intent=request["intent"],tool_directories=tools)
