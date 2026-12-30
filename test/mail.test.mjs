@@ -1633,8 +1633,10 @@ test('release history is separate from availability and never carries an address
   const r = await probe([row])
   assert.deepEqual(r.window_releases,[row])
   assert.equal(r.windows[0].current,undefined)
+  const singleTurn = { ...row, latest: row.id }
+  assert.deepEqual((await probe([singleTurn])).window_releases,[singleTurn])
   for (const bad of [false,null,{},[row,row],[null],[{...row,origin:current.origin}],[{...row,grant:policy.grant}],
-    [{...row,target:'unknown'}],[{...row,latest:row.id}],[{...row,state:'closed'}]])
+    [{...row,target:'unknown'}],[{...row,state:'closed'}]])
     await assert.rejects(probe(bad),/INVALID_HANDOFF/)
   await assert.rejects(probe([row],{...policy,current}),/INVALID_HANDOFF/)
 })

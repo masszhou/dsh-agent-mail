@@ -103,6 +103,7 @@ struct Entry: Decodable {
          "WINDOW_SCOPE_ENABLED":"已启用窗口专用授权","WINDOW_SCOPE_DEFAULT":"本窗口使用项目默认授权",
          "WINDOW_REVIEW_OFFERED":"待确认窗口操作范围与工具","WINDOW_RECOVERY_APPROVED":"已批准本次核验与回收",
          "WINDOW_EVIDENCE_MISSING":"缺少工具核验记录，回收待确认","WINDOW_CLI_EVIDENCE":"已取得回收所需的工具核验记录",
+         "WINDOW_RELEASED_UNVERIFIED":"已保留未核实记录，解除本机占用",
          "CREDENTIAL_REVIEW":"请检查 1Password","CREDENTIAL_ONCE":"已确认凭证处理","CREDENTIAL_DENY":"未继续处理凭证",
          "OP_ACCOUNT":"请检查服务账号或钥匙串","OP_UNLOCK":"1Password 需要解锁或授权","OP_FIELD":"1Password 字段不可用","OP_CLI":"op CLI 不可用",
          "OP_REJECTED":"工具报告凭证被拒绝","OP_UNAVAILABLE":"1Password 暂时不可用",
@@ -308,12 +309,26 @@ struct TestWindow:Decodable,Identifiable,Equatable {
     let grant, revision:String?
     let expires_at, hard_end:String?
     let elevated:Bool?
+    let was_ready:Bool?
     let releasable:String?
+    let release_blocker:String?
     var releaseRequest:[String:Any]? {
-        guard state=="failed",let review=releasable,!review.isEmpty,
+        guard ["failed","unknown"].contains(state),let review=releasable,!review.isEmpty,
               let grant,!grant.isEmpty,let revision,!revision.isEmpty else {return nil}
         return ["action":"release_unverified","id":id,"latest":latest,"grant":grant,
                 "target":target,"revision":revision,"review":review,"confirm":true]
+    }
+    var releaseBlockerText:String? {
+        switch release_blocker {
+        case "CLEANUP_SCHEDULED":
+            return "Host 已安排自动回收，暂不可解除本机占用。请保持后台在线等待处理，或在任务页取消对应任务后再决定。"
+        case "JOB_ACTIVE":
+            return "该窗口仍有委托或审批未结束，暂不可解除本机占用。请先完成或取消当前任务。"
+        case "UNAVAILABLE":
+            return "当前无法核对本窗口的账本记录，暂不可解除本机占用。请刷新并检查后台状态。"
+        default:
+            return nil
+        }
     }
     func matches(_ g:Grant)->Bool {grant==g.id && target==g.target}
     var title:String {

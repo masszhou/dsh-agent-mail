@@ -168,7 +168,7 @@ private struct WindowReviewTests {
                             "scope_review":"open","required_tools":tools,"window":initial]
         func changed(_ object:Object,_ overrides:Object)->Object {object.merging(overrides){_,new in new}}
         let failed:Object=["id":"old","latest":"last","target":"sample-test","grant":"grant",
-                           "revision":"commit","state":"failed","releasable":"review-1"]
+                           "revision":"commit","state":"failed","was_ready":true,"releasable":"review-1"]
         let stalled:TestWindow=try decode(failed)
         let decisions=release(stalled)
         let expectedRelease:Object=["action":"release_unverified","id":"old","latest":"last","target":"sample-test",
@@ -177,8 +177,14 @@ private struct WindowReviewTests {
         precondition(release(stalled,cancel:true).isEmpty)
         let newer:TestWindow=try decode(changed(failed,["releasable":"review-2"]))
         precondition(release(stalled,change:newer).isEmpty)
-        for invalid:Object in [["state":"unknown"],["state":"ready"],["releasable":NSNull()],["releasable":""],
-                               ["grant":NSNull()],["revision":NSNull()]] {
+        let unknownStalled:TestWindow=try decode(changed(failed,["state":"unknown"]))
+        let unknownDecisions=release(unknownStalled)
+        precondition(unknownDecisions.count==1 && NSDictionary(dictionary:unknownDecisions[0]).isEqual(to:expectedRelease))
+        let blockedScheduled:TestWindow=try decode(changed(failed,["state":"unknown","releasable":NSNull(),"release_blocker":"CLEANUP_SCHEDULED"]))
+        precondition(blockedScheduled.releaseRequest==nil && blockedScheduled.releaseBlockerText != nil)
+        for invalid:Object in [["state":"ready"],["state":"preparing"],["state":"working"],["state":"closing"],
+                               ["state":"unverified"],["state":"closed"],["state":"released_unverified"],
+                               ["releasable":NSNull()],["releasable":""],["grant":NSNull()],["revision":NSNull()]] {
             let unavailable:TestWindow=try decode(changed(failed,invalid))
             precondition(unavailable.releaseRequest==nil)
         }

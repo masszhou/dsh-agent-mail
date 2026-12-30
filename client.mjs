@@ -554,7 +554,7 @@ function publicWindowReleases(row, windows) {
   return row.window_releases.map(r => {
     const w = allowed.get(r?.target)
     requireValid(w && exact(r,['target','id','latest','state']) && allowed.delete(r.target)
-      && r.state === 'released_unverified' && valid(r.id,uuid) && valid(r.latest,uuid) && r.id !== r.latest
+      && r.state === 'released_unverified' && valid(r.id,uuid) && valid(r.latest,uuid)
       && ![w.current?.id,w.current?.latest].some(id => id === r.id || id === r.latest))
     return r
   })

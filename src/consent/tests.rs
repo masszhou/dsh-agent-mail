@@ -902,14 +902,14 @@ fn one_time_status_reader_is_pinned_and_denies_writes_and_stale_settings() -> Re
 }
 
 #[test]
-fn explicit_release_requires_latest_independent_evidence_and_preserves_every_failure() -> Result<()>
-{
+fn explicit_release_requires_fresh_review_and_preserves_every_failure() -> Result<()> {
     for activated in [false, true] {
         let mut f = failed_open(activated)?;
         let opening = f.id().to_owned();
+        let wkey = window_key(&f.token, &json!({"id":opening}));
         if activated {
-            let k = window_key(&f.token, &json!({"id":opening}));
-            remember(&f.root, &k, "task", Some(true))?;
+            remember(&f.root, &wkey, "task", Some(true))?;
+            remember(&f.root, &wkey, "cli-witness", Some(true))?;
             f.create("close")?;
             assert_eq!(f.verify()?, Some(true));
         } else {
@@ -929,27 +929,17 @@ fn explicit_release_requires_latest_independent_evidence_and_preserves_every_fai
         let w = lookup(&f.db, id)?.unwrap();
         let record = crate::grants::records(&f.root, &f.route)?["ops"].clone();
         let review = || release_review(&f.root, &f.db, &w, &record);
-        assert!(review().is_none());
+        // Even without passing witness/check evidence, a stopped failed window
+        // can be explicitly released by the owner with a fresh review digest.
+        let initial = review().ok_or_else(|| anyhow!("expected release review"))?;
         session.record(
             json!({"alias":"checker","result":"OK","exit":0,"verified":true,"status_check":true}),
         )?;
-        if activated {
-            assert!(review().is_none());
-            session.record(json!({"alias":"witness","result":"OK","exit":0}))?;
-        }
-        let first = review().ok_or_else(|| anyhow!("expected release review"))?;
-        // A release is a specific human exception for an unopened environment.
-        // It cannot mask a previously live deployment or an unpinned attempt.
-        f.db.execute("UPDATE test_windows SET proof='{}' WHERE id=?", [&opening])?;
-        assert!(review().is_none());
-        f.db.execute("UPDATE test_windows SET proof=NULL WHERE id=?", [&opening])?;
-        f.db.execute("DELETE FROM source_pins WHERE job=?", [&opening])?;
-        assert!(review().is_none());
-        f.db.execute(
-            "INSERT INTO source_pins VALUES(?,?)",
-            params![opening, s(&f.meta["revision"])?],
-        )?;
-        assert_eq!(review().as_ref(), Some(&first));
+        let first = review().ok_or_else(|| anyhow!("expected updated release review"))?;
+        assert_ne!(initial, first);
+
+        // Changing window state or appending audit/report/delivery evidence
+        // must invalidate any previously reviewed confirmation digest.
         let audit_path = home(&f.root)?.join(format!("log-{opening}.jsonl"));
         let original_log = fs::read(&audit_path)?;
         audit(
@@ -958,9 +948,10 @@ fn explicit_release_requires_latest_independent_evidence_and_preserves_every_fai
             "CLI checker · OK · exit 0",
             json!({"alias":"checker","result":"OK","exit":0}),
         )?;
-        assert!(review().is_none());
+        assert_ne!(review().as_ref(), Some(&first));
         crate::put(&audit_path, &original_log)?;
         assert_eq!(review().as_ref(), Some(&first));
+
         let report = f.root.join(format!("in/report-{id}.json"));
         let original = fs::read(&report)?;
         let mut linked = crate::decode(&original)?;
@@ -976,23 +967,16 @@ fn explicit_release_requires_latest_independent_evidence_and_preserves_every_fai
             Ok(())
         };
         set_report(&linked)?;
-        assert!(review().is_none());
-        put(&attachment, &json!({}))?;
-        assert!(review().is_none());
+        let with_report = review().ok_or_else(|| anyhow!("expected review with report"))?;
+        assert_ne!(with_report, first);
         put(&attachment, &file)?;
-        assert!(review().is_some_and(|v| v != first));
+        let with_attachment =
+            review().ok_or_else(|| anyhow!("expected review with attachment"))?;
+        assert_ne!(with_attachment, with_report);
         set_report(&crate::decode(&original)?)?;
-        assert_eq!(review().as_ref(), Some(&first));
-        crate::put(&report, b"{}")?;
-        assert!(review().is_none());
-        crate::put(&report, &original)?;
-        session.record(json!({"alias":"checker","result":"CLI_FAILED","exit":3,"verified":false,"status_check":true}))?;
-        assert!(review().is_none());
-        session.record(
-            json!({"alias":"checker","result":"OK","exit":0,"verified":true,"status_check":true}),
-        )?;
         let next = review().ok_or_else(|| anyhow!("expected fresh review"))?;
         assert_ne!(first, next);
+
         let mut r = json!({"action":"release_unverified","id":opening,"latest":id,"target":"ops","revision":f.meta["revision"],"grant":f.token,"confirm":true,"review":first});
         assert!(f.cmd(&r).is_err());
         r["review"] = json!(next);
@@ -1007,6 +991,9 @@ fn explicit_release_requires_latest_independent_evidence_and_preserves_every_fai
         f.cmd(&r)?;
         assert!(f.cmd(&r).is_err());
         assert_eq!(lookup(&f.db, id)?.unwrap()["state"], "released_unverified");
+        // Window-scoped permits are revoked while history remains untouched.
+        assert!(!remember(&f.root, &wkey, "task", None)?);
+        assert!(!remember(&f.root, &wkey, "cli-witness", None)?);
         assert_eq!(fs::read(&report)?, original);
         assert_eq!(read(&attachment)?, file);
         let mut probe = json!({});
@@ -1028,6 +1015,168 @@ fn explicit_release_requires_latest_independent_evidence_and_preserves_every_fai
         );
         assert!(f.ask("open")?["recovery_review"].is_null());
     }
+    Ok(())
+}
+
+#[test]
+fn unverified_release_covers_incomplete_open_ready_window_and_unknown_close_while_blocking_active_work(
+) -> Result<()> {
+    // 1. Elevated open ending in AGENT_INCOMPLETE + failed close with missing witness evidence
+    // (the exact failure shape that previously had no owner release option).
+    let mut f = Fixture::new(true)?;
+    f.add_tool("checker", "login", "echo '{\"verified\":true}'")?;
+    f.add_tool("witness", "login", "exit 1")?;
+    f.scope(&["checker", "witness"], &["checker"], &["witness"])?;
+    let p = f.ask("open")?;
+    f.cmd(&approve_window(&p))?;
+    assert_eq!(f.verify()?, Some(true));
+    f.run()?;
+    let opening = f.id().to_owned();
+    incomplete(&f, &opening)?;
+    f.db.execute(
+        "UPDATE test_windows SET state='unknown',cleanup_due=1 WHERE id=?",
+        [&opening],
+    )?;
+    // While auto-cleanup is scheduled (cleanup_due=1), release must stay blocked with a clear code.
+    let scheduled = lookup(&f.db, &opening)?.unwrap();
+    assert_eq!(
+        release_status(&f.root, &f.db, &scheduled),
+        Err("CLEANUP_SCHEDULED")
+    );
+    let close = f.create("close")?;
+    assert_eq!(f.verify()?, Some(true));
+    f.run()?;
+    // While close is still running/dispatched, release must be blocked.
+    f.db.execute(
+        "UPDATE test_windows SET state='failed',cleanup_due=0 WHERE id=?",
+        [&opening],
+    )?;
+    let while_running = lookup(&f.db, &close)?.unwrap();
+    assert_eq!(
+        release_status(&f.root, &f.db, &while_running),
+        Err("JOB_ACTIVE")
+    );
+    // Waiting on Cell also counts as active.
+    f.db.execute(
+        "UPDATE jobs SET state='blocked',code='CELL_INPUT_REQUIRED' WHERE id=?",
+        [&close],
+    )?;
+    assert_eq!(
+        release_status(&f.root, &f.db, &while_running),
+        Err("JOB_ACTIVE")
+    );
+    incomplete(&f, &close)?;
+    // A queued follow-up close job referencing this window must also block release.
+    let queued = crate::new_id();
+    let queued_req = json!({
+        "v":2,"id":queued,"target":"ops",
+        "task":format!("delegate:{}:inspect:{}:close:{close}", f.token, s(&f.meta["revision"])?),
+        "context":["Retry close"],"created_at":stamp(),"expires_at":future(10)
+    });
+    f.db.execute(
+        "INSERT INTO jobs(id,source,request,state,code,updated) VALUES(?,'cell',?,'accepted','ACCEPTED',?)",
+        params![queued, queued_req.to_string(), stamp()],
+    )?;
+    let ready_to_check = lookup(&f.db, &close)?.unwrap();
+    assert_eq!(
+        release_status(&f.root, &f.db, &ready_to_check),
+        Err("JOB_ACTIVE")
+    );
+    assert!(f
+        .cmd(&json!({
+            "action":"release_unverified","id":opening,"latest":close,"target":"ops",
+            "revision":f.meta["revision"],"grant":f.token,"confirm":true,"review":random(32)
+        }))
+        .is_err());
+    f.db.execute(
+        "UPDATE jobs SET state='cancelled',code='CANCELLED' WHERE id=?",
+        [&queued],
+    )?;
+    let digest_token = release_status(&f.root, &f.db, &ready_to_check)
+        .map_err(|code| anyhow!("expected releasable review, got {code}"))?;
+    f.cmd(&json!({
+        "action":"release_unverified","id":opening,"latest":close,"target":"ops",
+        "revision":f.meta["revision"],"grant":f.token,"confirm":true,"review":digest_token
+    }))?;
+    assert_eq!(
+        lookup(&f.db, &close)?.unwrap()["state"],
+        "released_unverified"
+    );
+
+    // 2. Previously-ready window (with proof/expires_at/hard_end) whose close ended in `unknown` (cleanup_due=0).
+    let p2 = f.ask("open")?;
+    f.cmd(&approve_window(&p2))?;
+    assert_eq!(f.verify()?, Some(true));
+    f.run()?;
+    let open2 = f.id().to_owned();
+    f.status("ready")?;
+    let proof_json = json!({"path":"/","status":200,"bytes":2,"response_sha256":crate::sha("ok")}).to_string();
+    f.db.execute(
+        "UPDATE test_windows SET proof=? WHERE id=?",
+        params![proof_json, open2],
+    )?;
+    let close2 = f.create("close")?;
+    assert_eq!(f.verify()?, Some(true));
+    f.run()?;
+    f.db.execute(
+        "UPDATE jobs SET state='unknown',code='EXEC_UNCERTAIN',result=NULL WHERE id=?",
+        [&close2],
+    )?;
+    crate::windows::transition(&f.db, &close2, "unknown", "EXEC_UNCERTAIN")?;
+    let unknown_w = lookup(&f.db, &close2)?.unwrap();
+    assert_eq!(unknown_w["state"], "unknown");
+    assert_eq!(unknown_w["cleanup_due"], 0);
+    let digest2 = release_status(&f.root, &f.db, &unknown_w)
+        .map_err(|code| anyhow!("expected releasable unknown review, got {code}"))?;
+    f.cmd(&json!({
+        "action":"release_unverified","id":open2,"latest":close2,"target":"ops",
+        "revision":f.meta["revision"],"grant":f.token,"confirm":true,"review":digest2
+    }))?;
+    let released2 = lookup(&f.db, &close2)?.unwrap();
+    assert_eq!(released2["state"], "released_unverified");
+    assert_eq!(released2["proof"], proof_json);
+    let mut probe = json!({});
+    crate::windows::offers(
+        &f.db,
+        &crate::grants::active(&f.root, &f.route)?,
+        &mut probe,
+    )?;
+    assert_eq!(
+        probe["window_releases"],
+        json!([{"target":"ops","id":open2,"latest":close2,"state":"released_unverified"}])
+    );
+
+    // 3. Single-turn failed window (id == latest, e.g. auto-close cancelled before claim) with result IS NULL.
+    let p3 = f.ask("open")?;
+    f.cmd(&approve_window(&p3))?;
+    assert_eq!(f.verify()?, Some(true));
+    f.run()?;
+    let open3 = f.id().to_owned();
+    f.db.execute(
+        "UPDATE jobs SET state='cancelled',code='RECONCILED',result=NULL WHERE id=?",
+        [&open3],
+    )?;
+    f.db.execute(
+        "UPDATE test_windows SET state='failed',cleanup_due=0 WHERE id=?",
+        [&open3],
+    )?;
+    let single = lookup(&f.db, &open3)?.unwrap();
+    let digest3 = release_status(&f.root, &f.db, &single)
+        .map_err(|code| anyhow!("expected single-turn release, got {code}"))?;
+    f.cmd(&json!({
+        "action":"release_unverified","id":open3,"latest":open3,"target":"ops",
+        "revision":f.meta["revision"],"grant":f.token,"confirm":true,"review":digest3
+    }))?;
+    let mut probe3 = json!({});
+    crate::windows::offers(
+        &f.db,
+        &crate::grants::active(&f.root, &f.route)?,
+        &mut probe3,
+    )?;
+    assert_eq!(
+        probe3["window_releases"],
+        json!([{"target":"ops","id":open3,"latest":open3,"state":"released_unverified"}])
+    );
     Ok(())
 }
 

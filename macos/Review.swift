@@ -20,8 +20,16 @@ struct ReviewList:View {
                             Label(w.target+" · "+(w.expired && !s.online ? "已到期，Host 离线" : w.title),systemImage:"exclamationmark.triangle")
                                 .font(.headline).foregroundStyle(Color.amber)
                             if w.releaseRequest != nil {
-                                Text(w.elevated==true ? "已授权，开窗中断，回收未核实" : "未开成，历史证据不全").font(.headline)
-                                Text("上次核验未能确认资源已全部回收。可让 DSH 继续核验，也可保留失败记录并解除项目占用。")
+                                Text(w.state=="unknown"
+                                    ? "回收结果待核实（已停止自动重试）"
+                                    : w.was_ready==true
+                                        ? "已就绪窗口回收失败，资源状态未核实"
+                                        : w.elevated==true
+                                            ? "已启用专用授权，回收未核实"
+                                            : "回收未核实，项目仍被占用").font(.headline)
+                                Text("没有任务在运行，也不会自动重试。可让 DSH 继续核验回收；若你已核对现状或接受风险，可保留失败记录并解除本机占用，以允许后续委托。")
+                            } else if let reason=w.releaseBlockerText {
+                                Text(verbatim:reason)
                             } else {
                                 Text(w.state=="failed"
                                     ? "回收未完成。DSH 可关联原窗口再次发起核验与回收，必要时在这里批准。"
@@ -35,7 +43,7 @@ struct ReviewList:View {
                             }
                             if w.releaseRequest != nil {
                                 WindowRelease(w:w){model.invoke($0)}
-                                    .disabled(model.busy || !model.health.isEmpty)
+                                    .disabled(model.busy || !model.health.isEmpty || !model.snapshot.integrated)
                             }
                         }.panel()
                     }
@@ -113,12 +121,18 @@ struct WindowRelease:View {
             VStack(alignment:.leading,spacing:10) {
                 if reviewed==w,let request=reviewed.releaseRequest {
                     Text("在本机解除 "+reviewed.target+" 的窗口占用？").font(.headline)
-                    Text(verbatim:"上一笔委托 "+reviewed.latest).font(.caption.monospaced()).textSelection(.enabled)
+                    Text(verbatim:"窗口 "+reviewed.id+" · 最新投递 "+reviewed.latest).font(.caption.monospaced()).textSelection(.enabled)
+                    if reviewed.was_ready==true {
+                        Text("本窗口曾就绪并对外提供过临时环境。").fontWeight(.semibold)
+                    }
                     if reviewed.elevated==true {
-                        Text("本窗口曾获得操作权限。本机执行已停止，但仍无法排除中断前发生过外部变更。")
+                        Text("本窗口曾启用窗口专用授权，不能排除执行期间产生过外部变更。")
                             .fontWeight(.semibold)
                     }
-                    Caution(text:"仍未确认回收，云端资源可能存在。此操作不删除任何记录、恢复文件或云端资源。解除后不再自动重试，也不会授权新窗口。")
+                    if reviewed.state=="unknown" {
+                        Text("最近一次回收结果不明，资源状态仍未核实。").fontWeight(.semibold)
+                    }
+                    Caution(text:"解除占用只释放本机目标名额并移出「待处理」提醒，不会把未核实改成成功，也不会删除任何历史记录、恢复文件或云端资源。已记住的本窗口临时许可将被撤销，解除后不再自动重试，也不会授权新窗口。")
                     HStack {
                         Button("取消",role:.cancel){self.reviewed=nil}
                         Spacer()

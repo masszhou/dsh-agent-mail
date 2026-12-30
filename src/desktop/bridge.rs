@@ -221,7 +221,6 @@ fn job_records(
 fn windows_info(
     root: &Path,
     db: &Connection,
-    records: &Value,
     items: &mut [Value],
     pinned: &mut BTreeSet<String>,
 ) -> Result<Vec<Value>> {
@@ -251,10 +250,20 @@ fn windows_info(
             &w,
             if w["state"] == "closing" { uid } else { "" }
         )?);
-        if w["state"] == "failed" {
-            if let Some(review) = consent::release_review(root, db, &w, &records[target]) {
-                view["releasable"] = json!(review);
-                pinned.insert(uid.to_owned());
+        let was_ready = !w["proof"].is_null()
+            || !w["expires_at"].is_null()
+            || !w["hard_end"].is_null()
+            || crate::db::exists(
+                db,
+                "SELECT 1 FROM window_turns WHERE root=? AND action IN ('open','continue','extend') AND evidence IS NOT NULL",
+                [w["id"].as_str().context("INVALID")?],
+            )?;
+        view["was_ready"] = json!(was_ready);
+        if matches!(w["state"].as_str(), Some("failed" | "unknown")) {
+            pinned.insert(uid.to_owned());
+            match consent::release_status(root, db, &w) {
+                Ok(review) => view["releasable"] = json!(review),
+                Err(blocker) => view["release_blocker"] = json!(blocker),
             }
         }
         if let Some(item) = items
@@ -317,7 +326,7 @@ fn snapshot(root: &Path, route: &Value) -> Result<Value> {
             .iter()
             .filter_map(|w| w["job"].as_str().map(str::to_owned))
             .collect();
-        let active = windows_info(root, &db, &records, &mut items, &mut pinned)?;
+        let active = windows_info(root, &db, &mut items, &mut pinned)?;
         (job_records(&db, &items, pinned)?, active)
     } else {
         (vec![], vec![])
@@ -498,7 +507,20 @@ fn detail(root: &Path, id: &str) -> Result<Value> {
     }
     if table(&db, "test_windows")? {
         if let Some(w) = windows::lookup(&db, id)? {
-            result["released_unverified"] = json!(w["state"] == "released_unverified");
+            let released = w["state"] == "released_unverified";
+            result["released_unverified"] = json!(released);
+            if released && table(&db, "window_releases")? {
+                if let Some(stamp) = crate::db::text(
+                    &db,
+                    "SELECT stamp FROM window_releases WHERE root=?",
+                    [w["id"].as_str().context("INVALID")?],
+                )? {
+                    if let Some(list) = result["events"].as_array_mut() {
+                        list.push(json!({"stamp":stamp,"code":"WINDOW_RELEASED_UNVERIFIED"}));
+                        list.sort_by(|a, b| a["stamp"].as_str().cmp(&b["stamp"].as_str()));
+                    }
+                }
+            }
             if w["grant"] == result["grant_id"] {
                 result["window_elevated"] = json!(windows::scope_choice(&db, &w, id)?);
             }

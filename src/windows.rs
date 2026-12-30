@@ -172,13 +172,35 @@ pub fn offers(db: &Connection, grants: &Value, reply: &mut Value) -> Result<()> 
         if c.get("window_brief").is_some() {
             reviews.push(json!({"target":t,"grant":g,"state":review}));
         }
-        if let Some(row)=db::one(db,"SELECT r.root,r.latest,j.result FROM window_releases r
+        if let Some(row) = db::one(
+            db,
+            "SELECT r.root,r.latest,r.grant_id,j.result FROM window_releases r
     JOIN test_windows w ON w.id=r.root AND w.latest=r.latest AND w.target=r.target
-    JOIN jobs j ON j.id=r.latest WHERE r.target=? AND w.state='released_unverified' ORDER BY r.rowid DESC LIMIT 1",[t])?{
-   if row["result"].as_str().and_then(|s|decode(s.as_bytes()).ok()).is_some_and(|v|v["project"]==c["project"]){
-    releases.push(json!({"target":t,"id":row["root"],"latest":row["latest"],"state":"released_unverified"}));
-   }
-  }
+    JOIN jobs j ON j.id=r.latest WHERE r.target=? AND w.state='released_unverified' ORDER BY r.rowid DESC LIMIT 1",
+            [t],
+        )? {
+            let same_project = row["grant_id"] == g
+                || row["result"]
+                    .as_str()
+                    .and_then(|s| decode(s.as_bytes()).ok())
+                    .is_some_and(|v| v["project"] == c["project"])
+                || db::rows(
+                    db,
+                    "SELECT j.result FROM window_turns t JOIN jobs j ON j.id=t.job
+                     WHERE t.root=? AND j.result IS NOT NULL",
+                    [string(&row, "root")?],
+                )?
+                .iter()
+                .any(|turn| {
+                    turn["result"]
+                        .as_str()
+                        .and_then(|s| decode(s.as_bytes()).ok())
+                        .is_some_and(|v| v["project"] == c["project"])
+                });
+            if same_project {
+                releases.push(json!({"target":t,"id":row["root"],"latest":row["latest"],"state":"released_unverified"}));
+            }
+        }
     }
     for (k, v) in [
         ("windows", windows),

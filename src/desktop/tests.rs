@@ -547,6 +547,45 @@ fn swift_approval_and_denial_round_trip() -> Result<()> {
     assert_eq!(grant["bindings"][0]["executable"], json!(program));
     assert_eq!(grant["window_checks"], json!(["checker"]));
     assert!(grant["candidate"].is_null());
+
+    // Round-trip an unverified release through the real SwiftUI WindowRelease
+    // card for a previously-ready window whose close ended in `unknown`.
+    let mut r = crate::consent::fixture::Fixture::new(true)?;
+    crate::write_json(&r.root.join("route.json"), &r.route)?;
+    r.add_tool("checker", "login", "exit 1")?;
+    r.scope(&["checker"], &["checker"], &[])?;
+    let p = r.ask("open")?;
+    r.cmd(&crate::consent::fixture::approve_window(&p))?;
+    assert_eq!(r.verify()?, Some(true));
+    r.run()?;
+    r.status("ready")?;
+    let open_id = r.id().to_owned();
+    let close_id = r.create("close")?;
+    assert_eq!(r.verify()?, Some(true));
+    r.run()?;
+    r.db.execute(
+        "UPDATE jobs SET state='unknown',code='EXEC_UNCERTAIN',result=NULL WHERE id=?",
+        [&close_id],
+    )?;
+    crate::windows::transition(&r.db, &close_id, "unknown", "EXEC_UNCERTAIN")?;
+    let stalled = bridge::wire(&r.root, br#"{"action":"snapshot"}"#.as_slice())?;
+    assert_eq!(stalled["windows"][0]["state"], "unknown");
+    assert_eq!(stalled["windows"][0]["was_ready"], true);
+    let release_bytes = swift(&r.root, &stalled, "release")?;
+    bridge::wire(&r.root, release_bytes.as_slice())?;
+    let released = bridge::wire(&r.root, br#"{"action":"snapshot"}"#.as_slice())?;
+    assert!(released["windows"].as_array().unwrap().is_empty());
+    let detail = bridge::wire(
+        &r.root,
+        json!({"action":"detail","id":close_id}).to_string().as_bytes(),
+    )?;
+    assert_eq!(detail["released_unverified"], true);
+    assert!(detail["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["code"] == "WINDOW_RELEASED_UNVERIFIED"));
+    let _ = open_id;
     Ok(())
 }
 
@@ -742,5 +781,79 @@ fn rapid_handoffs_expose_epoch_without_recipient_identity() -> Result<()> {
             .count(),
         2
     );
+    Ok(())
+}
+
+#[test]
+fn desktop_snapshot_exposes_release_review_blockers_and_timeline_audit() -> Result<()> {
+    let m = Mail::new()?;
+    let record = m.grant()?;
+    let grant = crate::digest(&record);
+    let rev = "a".repeat(40);
+    let open = crate::new_id();
+    let close = crate::new_id();
+    let db = m.db()?;
+    let open_req = json!({"v":2,"id":open,"target":"worker","task":format!("delegate:{grant}:inspect:{rev}:open"),"context":["Open test"]});
+    let close_req = json!({"v":2,"id":close,"target":"worker","task":format!("delegate:{grant}:inspect:{rev}:close:{open}"),"context":["Close test"]});
+    db.execute(
+        "INSERT INTO jobs(id,source,request,state,code,seq,updated) VALUES(?1,'cell',?2,'completed','AGENT_EXECUTED',2,'2026-12-30T12:00:00Z')",
+        rusqlite::params![open, open_req.to_string()],
+    )?;
+    db.execute(
+        "INSERT INTO jobs(id,source,request,state,code,seq,updated) VALUES(?1,'cell',?2,'blocked','AGENT_INCOMPLETE',2,'2026-12-30T12:10:00Z')",
+        rusqlite::params![close, close_req.to_string()],
+    )?;
+    db.execute(
+        "INSERT INTO test_windows(id,target,grant_id,revision,origin,minutes,max_minutes,state,latest,expires_at,hard_end,proof,cleanup_due)
+         VALUES(?1,'worker',?2,?3,'https://am-0123456789abcdef0123.preview.invalid',60,120,'unknown',?4,'2026-12-30T13:00:00Z','2026-12-30T14:00:00Z','{\"status\":200}',1)",
+        rusqlite::params![open, grant, rev, close],
+    )?;
+    db.execute(
+        "INSERT INTO window_turns(job,root,action,parent,old_state,launched) VALUES(?1,?1,'open',NULL,NULL,1)",
+        [&open],
+    )?;
+    db.execute(
+        "INSERT INTO window_turns(job,root,action,parent,old_state,launched) VALUES(?1,?2,'close',?2,'ready',1)",
+        [&close, &open],
+    )?;
+
+    // cleanup_due=1 -> not releasable, explicit blocker exposed.
+    let snap = m.snapshot()?;
+    assert_eq!(snap["windows"].as_array().unwrap().len(), 1);
+    assert!(snap["windows"][0]["releasable"].is_null());
+    assert_eq!(snap["windows"][0]["release_blocker"], "CLEANUP_SCHEDULED");
+    assert_eq!(snap["windows"][0]["was_ready"], true);
+
+    // cleanup_due=0 -> releasable review digest exposed for unknown/failed window.
+    db.execute("UPDATE test_windows SET cleanup_due=0 WHERE id=?", [&open])?;
+    let snap = m.snapshot()?;
+    let review = snap["windows"][0]["releasable"]
+        .as_str()
+        .context("expected releasable digest")?
+        .to_owned();
+    assert!(snap["windows"][0]["release_blocker"].is_null());
+    assert_eq!(snap["windows"][0]["was_ready"], true);
+
+    // Release through desktop bridge: removes from active warnings and records audit event.
+    m.call(json!({
+        "action":"release_unverified",
+        "id":open,
+        "latest":close,
+        "target":"worker",
+        "revision":rev,
+        "grant":grant,
+        "review":review,
+        "confirm":true
+    }))?;
+    assert!(m.snapshot()?["windows"].as_array().unwrap().is_empty());
+    for job_id in [&open, &close] {
+        let detail = m.call(json!({"action":"detail","id":job_id}))?;
+        assert_eq!(detail["released_unverified"], true);
+        assert!(detail["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["code"] == "WINDOW_RELEASED_UNVERIFIED"));
+    }
     Ok(())
 }

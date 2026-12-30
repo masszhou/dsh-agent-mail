@@ -306,8 +306,10 @@ struct JobView:View {
                 if w.elevated==true && w.latest==j.id && !["failed","unknown"].contains(w.state) {
                     Label("已启用窗口专用授权，关闭后恢复默认",systemImage:"checkmark.shield").font(.callout)
                 }
-                Text(w.state=="failed"
-                     ? "回收未完成。DSH 可关联原窗口再次发起核验与回收，必要时在「待处理」批准。"
+                Text(["failed","unknown"].contains(w.state)
+                     ? (w.releaseRequest != nil
+                        ? "回收未核实，且没有任务在运行。DSH 可关联原窗口继续核验回收；也可在「待处理」保留失败记录并解除本机占用。"
+                        : (w.releaseBlockerText ?? "回收未完成。DSH 可关联原窗口再次发起核验与回收，必要时在「待处理」批准。"))
                      : "请直接回复 DSH 反馈结果、申请延期或要求回收。到期由 Mac 尝试回收，离线会延迟。")
                     .font(.callout).foregroundStyle(.secondary)
             }.panel()

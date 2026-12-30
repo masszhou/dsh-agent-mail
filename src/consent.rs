@@ -27,7 +27,7 @@ mod session;
 pub use command::{cleanup_keys, command, queue_delete};
 use packet::*;
 pub use packet::{discard, pending, preflight, ready};
-pub use recovery::release_review;
+pub use recovery::{release_review, release_status};
 use recovery::*;
 pub use session::Session;
 
