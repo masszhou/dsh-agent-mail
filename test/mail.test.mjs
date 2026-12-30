@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdtemp, mkdir, writeFile, opendir, readdir, readFile, rename, rm, symlink, link } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { mailbox } from '../index.mjs'
+import { apply, mailbox } from '../index.mjs'
 import { isPaused } from '../client.mjs'
 
 const task = { target: 'host-codex', task: 'Summarize', context: ['Data'] }
@@ -423,6 +423,85 @@ test('steps-v1 matches Python source ordering, trace and UTF-8 previews without 
   }
 })
 
+test('trace-v1 is an optional bounded index, including on a fresh session with no original grant', async t => {
+  const [dir, box] = await setup(t)
+  const {args,peer,evidence} = reportOffer({runtime:'host-cli'})
+  const delivery = await exchange(dir,peer,box.delegate(args))
+  const {id} = delivery
+  const doc = tracedDocument(id,evidence)
+  const {snapshot,trace,commands} = doc
+  const signals = [
+    {step:2,op:3,layer:'client',phase:'return',reason:'timeout'},
+    {step:2,op:1,layer:'upstream',phase:'error',status:502,reason:'timeout',line:48},
+    {step:2,op:1,layer:'edge',phase:'return',status:504},
+    {step:2,op:1,layer:'client',phase:'return',status:200,expected:204},
+  ]
+  const events = [
+    {step:1,op:2,layer:'service',phase:'start',expected:404},
+    {step:1,op:2,layer:'service',phase:'return',status:404},
+    {step:1,op:1,layer:'client',phase:'start'},
+    ...signals,
+    ...Array.from({length:249}, (_,i) => ({step:4,op:999999-i,layer:'verify',phase:'error',line:1000000})),
+  ]
+  doc.diagnostics = {format:'trace-v1',limited:true,events}
+  const raw = JSON.stringify(doc)
+  const path = dir+'/in/report-'+id+'.json'
+  await writeFile(path,raw)
+  await respond(dir,delivery,inspected({...evidence,snapshot,trace,commands,report:hash(raw)}))
+  for (const client of [box,mailbox(dir)]) {
+    const row = await client.status({id})
+    assert.equal(row.state,'completed')
+    assert.deepEqual(row.report_summary.diagnostics,{format:'trace-v1',source:'task_reported',limited:true,
+      event_count:256,signals:events.slice(3,9),omitted_signals:247})
+    assert.match(row.reason,/task-reported leads/)
+    assert.doesNotMatch(JSON.stringify(row),/verify && echo|private output|警告/)
+  }
+  events[3].reason = 'reset'
+  await writeFile(path,JSON.stringify(doc))
+  invalidReport(await box.status({id}))
+  assert.deepEqual(await readdir(dir+'/out'),[id+'.json'])
+})
+
+test('trace-v1 rejects malformed, unbound, untyped or excessive diagnostics even with a matching report hash', async t => {
+  const [dir, box] = await setup(t)
+  const {args,peer,evidence} = reportOffer({runtime:'host-cli'})
+  const delivery = await exchange(dir,peer,box.delegate(args))
+  const {id} = delivery
+  const doc = tracedDocument(id,evidence)
+  const {snapshot,trace,commands} = doc
+  const event = {step:2,op:1,layer:'tool',phase:'error',reason:'exit'}
+  const good = {format:'trace-v1',limited:false,events:[event]}
+  let seq = 0
+  async function check(diagnostics, edits={}) {
+    const raw = JSON.stringify({...doc,diagnostics,...edits})
+    await writeFile(dir+'/in/report-'+id+'.json',raw)
+    await respond(dir,delivery,{...inspected({...evidence,snapshot,trace,commands,report:hash(raw)}),seq:++seq})
+    const row = await box.status({id})
+    invalidReport(row)
+    assert.doesNotMatch(JSON.stringify(row),/injected/)
+  }
+  await check(good,{trace_format:undefined})
+  for (const bad of [null, [], {...good,format:'unknown'}, {...good,limited:1}, {...good,events:{}},
+    {...good,extra:'injected'}, {...good,events:Array(257).fill(event)}, {...good,events:[null]},
+    {...good,events:[event,{...event,step:1}]}]) await check(bad)
+  for (const invalid of [{step:0},{step:5},{step:true},{step:'1'},{step:1.2},{op:0},{op:1000000},{op:null},
+    {layer:'injected'},{phase:'__proto__'},{reason:'injected'},{reason:['timeout']},{line:0},{line:1000001},
+    {status:99},{status:600},{status:'502'},{expected:false},{expected:600},{status:201,phase:'start'},
+    {status:201,phase:'skip'},{url:'injected'}])
+    await check({...good,events:[event,{...event,...invalid}]})
+})
+
+test('trace-v1 diagnosis guidance is registered before the first tool call in a new session', () => {
+  const tools = new Map()
+  apply({effect:fn=>fn(), tools:{register:tool=>tools.set(tool.name,tool)}, inject:()=>{}})
+  const guide = tools.get('handoff_probe').guidance.text
+  assert.match(guide,/delivery ID and job ID/)
+  assert.match(guide,/report_summary\.diagnostics/)
+  assert.match(guide,/smallest local check/)
+  assert.match(guide,/Never automatically resubmit, reopen a window or rerun the full test/)
+  assert.match(tools.get('handoff_status').description,/task-reported events/)
+})
+
 test('steps-v1 rejects tampered command order, manifest, original hashes, views and display digests', async t => {
   const [dir, box] = await setup(t)
   const {args,peer,evidence} = reportOffer()
@@ -522,11 +601,15 @@ test('AGENT_INCOMPLETE keeps verified partial results without declaring success 
   const observations = JSON.stringify({'observations.json':'{"measured":true}'})
   const path = dir+'/in/delivery-'+id+'.json'
   doc.partial_returned = hash(observations)
+  doc.diagnostics = {format:'trace-v1',limited:false,events:[
+    {step:1,op:3,layer:'build',phase:'error',reason:'dependency'},
+  ]}
   assert.equal((await save(deployed)).code,'RETURN_UNVERIFIED')
   await writeFile(path,observations)
   const incomplete = await box.status({id})
   assert.equal(incomplete.returned_path,path)
   assert.equal(incomplete.report_summary.partial_returned,hash(observations))
+  assert.deepEqual(incomplete.report_summary.diagnostics.signals,doc.diagnostics.events)
   assert.equal(incomplete.state,'blocked')
   assert.equal(incomplete.evidence,undefined)
   assert.match(incomplete.reason,/incomplete.*Partial observations/)

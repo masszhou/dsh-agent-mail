@@ -24,23 +24,24 @@ import plans
 from router import UUID
 import windows
 
-VERSION = "0.14.3"
+VERSION = "0.15.0"
 BACKUP = "before-" + VERSION
 # The public 0.13.0 installer copied host/*.py without writing a version
 # marker. SHA-256 of the canonical {filename: SHA-256} map at fcc6b5f.
 UNMARKED_013 = "4faa9f29be1ae16743c5eac7f28630ce4f7374e1c699a129209674e9155a9fbb"
-MODULES = ("windows","codex_settings","appserver","consent","vault","native","preview","evidence","git_source","staging","autonomous_cli", "delegation", "grants", "lab", "check", "diagnostics", "discovery", "forum", "history", "isolated",
+MODULES = ("trace_sources","trace_events","trace_log","trace_check",
+           "windows","codex_settings","appserver","consent","vault","native","preview","evidence","git_source","staging","autonomous_cli", "delegation", "grants", "lab", "check", "diagnostics", "discovery", "forum", "history", "isolated",
            "gate", "mail", "operator_cli", "plans", "policy", "promotion", "workflow", "router", "scanner", "service")
 
 
 def recovery_upgrade(root, config, count):
     """Only the forward recovery release may carry an idle, failed window."""
     code = root / "bin"
-    if VERSION != "0.14.3" or code.is_symlink() or not code.is_dir():
+    if VERSION != "0.15.0" or code.is_symlink() or not code.is_dir():
         return False
     version = code / ".version"
     if os.path.lexists(version):
-        if read_file(version, 64).strip() not in (b"0.13.0",b"0.14.0",b"0.14.1",b"0.14.2"):
+        if read_file(version, 64).strip() not in (b"0.13.0",b"0.14.0",b"0.14.1",b"0.14.2",b"0.14.3"):
             return False
     else:
         manifest = {p.name: hashlib.sha256(read_file(p, 1024 * 1024)).hexdigest() for p in code.glob("*.py")}

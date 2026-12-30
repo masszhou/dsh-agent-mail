@@ -19,6 +19,7 @@ import time
 
 from check import decode, Uncertain
 import operator_cli
+import trace_log
 from policy import SENSITIVE, TARGET, valid_text
 
 
@@ -143,6 +144,7 @@ def _arguments(binary, work, schema, deliver):
 
 def _read(events, nonce, marker, started, audit=None, record=None):
     phase = "startup"
+    begins = {}
     active = {}
     seen = set()
     trace = hashlib.sha256()
@@ -182,7 +184,8 @@ def _read(events, nonce, marker, started, audit=None, record=None):
                 if active:
                     # No member of a parallel group may certify another.
                     active = {k: (v[0], False) for k, v in active.items()}
-                active[key] = (command, not active)
+                active[key] = (command, not active and not item.get("overlap"))
+                begins[key] = time.monotonic()
                 seen.add(key)
                 verified = False
             else:
@@ -199,6 +202,8 @@ def _read(events, nonce, marker, started, audit=None, record=None):
                 if record:
                     record("verify" if verified else "run",command,code,stdout,verified)
                 if audit:
+                    observed = int((time.monotonic()-begins.pop(key))*1000)
+                    trace_log.observe(audit,stdout,code,item.get("elapsed_ms",observed),command)
                     audit("verify" if verified else "run", hashlib.sha256(command.encode()).hexdigest(),
                           code, hashlib.sha256(stdout.encode()).hexdigest(), verified)
                 _require(code not in (132, 133, 134, 135, 136, 138, 139))

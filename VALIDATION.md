@@ -1,4 +1,14 @@
-# 0.14.3 验证
+# 0.15.0 验证
+
+## 本机单点诊断
+
+```sh
+python3 -EsB host/mail.py diagnose --self-test --json
+python3 -EsB -m unittest discover -s test -p 'test_trace_*.py'
+node --test --test-name-pattern='trace-v1|steps-v1' test/mail.test.mjs
+```
+
+首项需要本机回环端口。客户端遇到的三次 HTTP 500 应分别对应服务端、上游和未知来源。上游应只收到第二次请求。工作区删除后，仍应能验证异常行号，检查回执不含私有差异。后两项覆盖记录损坏、授权后恢复、输出限额、旧版兼容和客户端校验。该组用例无权访问云服务，也不能代替实际业务验收。
 
 ## 限时环境与真人反馈
 
@@ -143,7 +153,7 @@ python3 -B test/two_cells.py localhost/example-dsh:latest
 python3 -EsB test/flow.py localhost/example-dsh:latest
 python3 -EsB test/flow.py localhost/example-dsh:latest --live
 npm pack --ignore-scripts
-python3 -EsB test/flow.py localhost/example-dsh:latest --live --package dsh-agent-mail-0.14.3.tgz
+python3 -EsB test/flow.py localhost/example-dsh:latest --live --package dsh-agent-mail-0.15.0.tgz
 ```
 
 第一条使用脚本决策和替代执行器，仍实际运行 DSH 原生工具、任务通知和临时文件发布。加 `--live` 后会通过本机登录的 Codex CLI 调用模型，可能计费。断网 Cell 使用 DSH 原生模型接口和本地适配器选择工具，另一独立的 CLI 进程在 Mac 运行检查。演练不接入生产模型路由。包测试先对照源码逐项核对归档内容，检查 Linux 和 Mac 两侧证据以及切换后的原始字节。测试结束清理临时目录。

@@ -260,6 +260,14 @@ def main():
     foreground.add_argument("--no-notifications", action="store_true", help="Suppress desktop alerts in foreground tests")
     for cmd in ("start", "stop", "export", "doctor"):
         sub.add_parser(cmd)
+    trace = sub.add_parser("diagnose", help="Inspect Host evidence without repeating a task")
+    selector = trace.add_mutually_exclusive_group()
+    selector.add_argument("id", nargs="?", help="Job or delivery ID, or unique first eight characters")
+    selector.add_argument("--self-test", action="store_true", help="Test with disposable local probes only")
+    focus = trace.add_mutually_exclusive_group()
+    focus.add_argument("--step",type=int)
+    focus.add_argument("--op",type=int)
+    trace.add_argument("--json",action="store_true")
     report = sub.add_parser("status")
     report.add_argument("id", nargs="?")
     report.add_argument("--watch", action="store_true", help="Print changes until interrupted")
@@ -309,6 +317,23 @@ def main():
             plans.revoke(root, args.target, args.plan)
             print("Plan revoked.")
         return
+    if cmd == "diagnose":
+        import trace_log
+        if args.self_test:
+            if args.step is not None or args.op is not None:
+                raise ValueError("Select an existing job to inspect an operation or step.")
+            import trace_check
+            return trace_check.run(args.json)
+        inspect_dirs(root)
+        db = open_database(root, UUID, readonly=True)
+        if db is None:
+            raise ValueError("No Host history.")
+        try:
+            db.execute("BEGIN")
+            report = trace_log.inspect(db, args.id)
+        finally:
+            db.close()
+        return trace_log.display(report,args.step,args.op,args.json)
     if cmd == "doctor":
         sys.exit(doctor(root, route_for))
     if cmd == "serve":

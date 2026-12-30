@@ -222,7 +222,8 @@ class _Session:
         self.phase = "initialize"
         self.seen = set()
         self.pending = {}
-        self.commands = []
+        self.started_at = {}
+        self.parallel = set()
         self.requests = set()
         self.reviews = set()
         self.tools = {}
@@ -301,14 +302,17 @@ class _Session:
             _require(key not in self.seen and len(self.seen) < 10000 and len(self.pending) < 64
                      and item["status"] == "inProgress")
             self.seen.add(key)
+            if self.pending:
+                self.parallel.update(self.pending)
+                self.parallel.add(key)
             self.pending[key] = command["command"]
-            self.commands.append(dict(type="item.started", item=dict(command, status="in_progress")))
+            self.started_at[key] = time.monotonic()
             return
         _require(key in self.pending and self.pending.pop(key) == item["command"])
+        elapsed = int((time.monotonic()-self.started_at.pop(key))*1000)
         if item["status"] == "declined":
             # No process was launched. Do not invent an exit code for a refusal.
             self.unverified = True
-            self.commands = [c for c in self.commands if c["item"]["id"] != key]
         else:
             # The server emits null for successful commands with no stdout/stderr.
             output = item.get("aggregatedOutput")
@@ -319,13 +323,14 @@ class _Session:
             if type(code) is not int or not 0 <= code <= 255:
                 raise _RuntimeFailure("COMMAND_EXIT_INVALID")
             _require(output is None or isinstance(output, str))
-            self.commands.append(dict(type="item.completed", item=dict(command, status=item["status"],
-                                      exit_code=item["exitCode"], aggregated_output=output or "")))
-            self.unverified = False  # The consumer still requires its exact independent marker.
-        if not self.pending:
-            # Keep concurrent item order so a parallel command cannot certify its peers.
-            yield from self.commands
-            self.commands.clear()
+            # Publish completed peers immediately, including when a later
+            # command never returns. No overlapping command can certify a turn.
+            command["elapsed_ms"] = item["durationMs"] if type(item.get("durationMs")) is int else elapsed
+            command["overlap"] = key in self.parallel
+            self.unverified = False
+            yield dict(type="item.started", item=dict(command, status="in_progress"))
+            yield dict(type="item.completed", item=dict(command, status=item["status"],
+                       exit_code=item["exitCode"], aggregated_output=output or ""))
 
     def read(self, message):
         _require(isinstance(message, dict) and "error" not in message and self.phase != "finished")

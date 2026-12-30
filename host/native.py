@@ -77,6 +77,20 @@ with actual values from the test, not invented facts. Use short ASCII names, num
 or simple labels. Make the command fail on unmet expectations. Use a
 short single-line invocation of a test script so command and output can both be included in the
 report. Keep evidence separate from setup logs, private paths, raw headers and identity data.
+For a fault, start with the narrowest authorized observation. Do not retry a failed operation
+or redeploy to collect evidence. Keep your temporary probes and adapted source in the workspace
+until teardown. Instrument critical boundaries in your own probes before running them. Emit one
+TRACE JSON line per measured boundary to stdout, including on failure before exiting. Use a fresh
+integer op per attempt, shared between its layers. Fields: op 1..999999, layer one of client,
+edge, service, upstream, database, tool, build, verify; phase start, return (observed/forwarded
+result), error (only at the layer that originated a known failure), or skip. Optional status
+and expected are HTTP integers 100..599. Optional line is a source line number. Optional reason
+is timeout, dns, connect, tls, refused, reset, network, unavailable, invalid_input, not_found,
+denied, rate_limit, bad_response, exception, configuration, dependency, validation, mismatch,
+exit, cancelled, internal or unknown. Example shape only:
+TRACE {"op":1,"layer":"client","phase":"return","status":502,"expected":200}
+Use actual observations only. Never infer an upstream error from a client response.
+Do not log identifiers, headers, bodies, private URLs or exception text. Keep OBSERVE checks.
 For hashing use openssl dgst -sha256 or Node's crypto. Never run Perl or shasum on this Mac.
 Do not put absolute paths, credentials, IDs of private systems, raw
 logs or verification markers in it.

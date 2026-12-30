@@ -106,6 +106,20 @@ class Client(unittest.TestCase):
             trace.update(json.dumps(row, separators=(",", ":")).encode()+b"\n")
         self.assertEqual(verdict["trace"], trace.hexdigest())
 
+    def test_partial_parallel_group_reaches_audit_without_certifying_success(self):
+        self.begin()
+        a,done = command("a")
+        b,other = command("b")
+        self.emit(a,b,done)
+        self.assertEqual(self.events[-1]["type"],"item.completed")
+        audit = Mock()
+        with self.assertRaises(Uncertain):
+            autonomous_cli._read(iter(self.events),"nonce",MARKER,lambda: None,audit)
+        self.assertEqual(audit.call_count,1)
+        self.assertFalse(audit.call_args.args[-1])
+        self.emit(other,answer(),end())
+        self.assertEqual(self.result()["outcome"],"blocked")
+
     def test_abort_if_runtime_changes_effective_permissions(self):
         for options in [dict(approvalPolicy="never"), dict(approvalsReviewer="auto_review"),
                         dict(activePermissionProfile=dict(id="different")),

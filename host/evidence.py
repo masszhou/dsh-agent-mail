@@ -4,6 +4,7 @@ import re
 import unicodedata
 
 import plans
+import trace_events
 from check import decode, read_file
 from git_source import MAX_ENTRIES, validate_path
 from policy import SENSITIVE, TARGET
@@ -123,7 +124,7 @@ def _preview(command, output, private, known, native):
         text = MARKER.sub("[verification marker]", output.decode())
     except UnicodeDecodeError:
         return result
-    if not text or safe(text):
+    if "TRACE" not in text and (not text or safe(text)):
         result["output"] = _excerpt(DIGEST.sub(show, text), 4096)
     elif native and "-----BEGIN" not in text.upper():
         # A harmless observation must not pull the rest of a private log into
@@ -286,7 +287,12 @@ class Evidence:
         self._private = {unicodedata.normalize("NFKC", line).casefold()
                          for s in private if s for line in s.splitlines() if line.strip()}
         self._steps = []
+        self._diagnostics = dict(format="trace-v1", limited=False, events=[])
         self._retained = self._oldest = 0
+
+    @property
+    def private_filters(self):
+        return frozenset(self._private)
 
     def record(self, action, program, ret, output, verified):
         _require(action in ("run", "verify", "deploy") and type(ret) is int and 0 <= ret <= 255
@@ -297,7 +303,17 @@ class Evidence:
         stdout = output.encode() if isinstance(output, str) else output
         step = dict(action=action, exit=ret, verified=verified,
                     program_sha256=_sha(raw), output_sha256=_sha(stdout))
-        preview = _preview(raw, stdout, self._private, self._known, self._native)
+        # TRACE records have a narrower contract than command previews. Never
+        # forward an unparsed payload or let a withheld command hide a valid event.
+        diagnostic = self._diagnostics
+        marked = b"TRACE " in stdout
+        if marked:
+            parsed = trace_events.parse(stdout, self._private)
+            space = 256 - len(diagnostic["events"])
+            diagnostic["events"].extend(dict(event,step=len(self._steps)+1) for event in parsed["events"][:space])
+            if parsed["limited"] or parsed["rejected"] or len(parsed["events"]) > space:
+                diagnostic["limited"] = True
+        preview = {} if b"TRACE" in raw else _preview(raw, stdout, self._private, self._known, self._native)
         for field in ("program", "output"):
             _display(step, field, preview.get(field))
         self._steps.append(step)
@@ -332,6 +348,8 @@ class Evidence:
                       commands=commands, trace=details["trace"], steps=steps)
         if details["trace"] == self.trace_digest():
             report["trace_format"] = "steps-v1"
+            if self._diagnostics["events"] or self._diagnostics["limited"]:
+                report["diagnostics"] = dict(self._diagnostics, events=list(self._diagnostics["events"]))
         if partial:
             report["partial"] = True
         deployments = [step for step in steps if step["action"] == "deploy"]

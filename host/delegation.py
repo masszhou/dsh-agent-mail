@@ -7,6 +7,7 @@ import re
 import shutil
 import tempfile
 import windows
+import trace_log
 
 import gate
 import grants
@@ -24,6 +25,7 @@ def reserved(task):
 
 
 def setup(db):
+    trace_log.setup(db)
     db.executescript("""
       CREATE TABLE IF NOT EXISTS agent_runs(
         job TEXT PRIMARY KEY, grant_id TEXT NOT NULL, parent TEXT UNIQUE, depth INTEGER NOT NULL,
@@ -403,6 +405,7 @@ def _handle(router, req, quota_full, preparation):
         with router.db:
             router.db.execute("""INSERT INTO agent_checks SELECT id,seq,?,?,?,?,? FROM jobs WHERE id=?""",
                               (action, script, ret, output, int(verified), uid))
+            audit.journal.commit(router.db, uid, (action, script, ret, output, int(verified)))
 
     try:
         with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
@@ -425,6 +428,8 @@ def _handle(router, req, quota_full, preparation):
                 if config.get("staging"):
                     options["deployment"] = deployment
                     options["connection"] = config.get("connection")
+            audit.journal = trace_log.Journal(
+                work, files, report.private_filters if report else set(), config["runtime"] != "isolated-linux")
             if direct:
                 import native
                 for path in meta["executable"]:

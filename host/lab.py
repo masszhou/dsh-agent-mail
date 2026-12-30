@@ -15,6 +15,7 @@ import tempfile
 import time
 
 import check
+import trace_log
 from grants import SAFE_OUTPUT
 from check import Uncertain
 from policy import SENSITIVE, valid_text
@@ -202,6 +203,7 @@ def operate(binary, request, started, stop, run, output, progress, *, decide=che
             if not valid_text(script) or len(script.encode()) > 32768 or stop():
                 raise Uncertain()
             progress("LAB_VERIFYING" if verb == "verify" else "LAB_WORKING")
+            begin = time.monotonic()
             if stage and verb == "deploy":
                 ret, stdout = stage.deploy(script,run)
             elif stage and verb == "verify":
@@ -224,6 +226,7 @@ def operate(binary, request, started, stop, run, output, progress, *, decide=che
             if record:
                 record(verb,script,ret,stdout,verified)
             if audit:
+                trace_log.observe(audit,stdout,ret,int((time.monotonic()-begin)*1000))
                 audit(verb, hashlib.sha256(script.encode()).hexdigest(), ret, hashlib.sha256(stdout).hexdigest(),
                       verified)
             note = summary[:350] if valid_text(summary) and not SENSITIVE.search(summary) else ""
