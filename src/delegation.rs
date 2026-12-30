@@ -181,6 +181,20 @@ fn bind(host: &Host, r: &Value, q: &Request, c: &Value) -> Result<Value> {
         );
         if q.action.is_none() && !q.respond {
             // A revision after review has to be deliberate. Unknown effects require reconciliation.
+            if db::exists(
+                db,
+                "SELECT 1 FROM jobs WHERE id=? AND code='AGENT_BLOCKED'",
+                [p],
+            )? {
+                let review = workflow::offline_revision(db, &host.root, &host.route, p)?
+                    .context("NOT_CONTINUABLE")?;
+                ensure!(
+                    review["grant"] == q.token
+                        && review["intent"] == q.intent
+                        && review["target"] == dest,
+                    "NOT_CONTINUABLE"
+                );
+            }
             ensure!(
                 workflow::item(db, p)?.is_some_and(|w| matches!(
                     w["status"].as_str(),
@@ -551,12 +565,20 @@ pub fn dispatch(host: &Host, r: &Value) -> Result<()> {
             Some(false) => return host.change(job, "blocked", "APPROVAL_DENIED", "host", None),
             Some(true) => {}
         }
-        if w.as_ref().is_some_and(|w| w["action"] == "open") && c.get("window_brief").is_some() {
-            host.phase("credentials");
-            let mut session = consent::Session::new(root, job, q.token, c)?;
-            if !session.check_open_credentials_with(&mut tick)? {
-                return host.change(job, "blocked", "APPROVAL_DENIED", "host", None);
+        host.phase("credentials");
+        let mut session = consent::Session::new(root, job, q.token, c)?;
+        match session.check_before_dispatch(&mut tick) {
+            Ok(true) => {}
+            Ok(false) => return host.change(job, "blocked", "APPROVAL_DENIED", "host", None),
+            Err(error) if matches!(consent::safe_code(&error), "CLI_CHANGED" | "OP_CLI") => {
+                let code = consent::safe_code(&error);
+                if code == "CLI_CHANGED" {
+                    host.phase("tool_bindings");
+                }
+                host.failed(job, &error)?;
+                return host.change(job, "blocked", code, "host", None);
             }
+            Err(error) => return Err(error),
         }
     }
     let settings = host.settings(job)?;

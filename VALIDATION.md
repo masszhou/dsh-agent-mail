@@ -19,6 +19,7 @@ bash test/verify.sh --mac-native
 | --- | --- |
 | 变化是否影响了收件、合包与通知 | `node --test test/*.test.mjs` |
 | 独立发件、接手和重复回复能否跨重启工作 | `cargo test --locked --offline --test work` |
+| 离线失败能在同一工作内复核、接管并续办吗 | `cargo test --locked --offline --test offline_review` |
 | 已发出但未确认的动作会自动重做吗 | `cargo test --locked --offline --lib recovery::tests` |
 | 预算耗尽、另有任务时能处理到期窗口吗 | `cargo test --locked --offline --lib cleanup_survives_another` |
 | 已有安装、版本切换及失败怎样恢复 | `cargo test --locked --offline --test desktop_lifecycle` |

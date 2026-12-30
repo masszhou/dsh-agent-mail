@@ -12,6 +12,10 @@ use std::path::Path;
 use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
 
+#[path = "output.rs"]
+mod output;
+pub(crate) use output::output_hint;
+
 pub const MAX_REPORT: usize = 8 * 1024 * 1024;
 static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)-----BEGIN|password|passwd|passphrase|secret|token|api[_-]?key|credential|authorization|cookie|session[_-]?id|private[_-]?key|access[_-]?key|database[_-]?url|connection[_-]?string|\bbearer\b|\bbasic\s+|\bdsn\b|(?:^|\b|_)(?:key|pwd|auth|user(?:name)?|db[_-]?(?:name|host|url|user|pass)|pg(?:host|user|database))\b["']?\s*[:=]|\b(?:AKIA|ASIA|xox[baprs]-|github_pat_|gh[pousr]_|sk[-_]|glpat-|eyJ)[a-z0-9_-]{6,}|[a-z0-9]{28}|[a-z0-9][a-z0-9_+-]{38}|\b(?:env|printenv|whoami|hostname|ifconfig)\b|\$\{?(?:home|user|logname|host|tmpdir|shell)\b|/(?:users|home|root|tmp|private|opt|var|etc|library|volumes|applications|system|mnt|media)(?:/|\b)|(?:^|[\s"'=])~[/a-z]|\b[a-z]:[\\/]|\.(?:aws|codex|ssh|gnupg|npmrc|netrc|env)\b|[\w.+-]@\w|\.local\b|\b(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+|://|\b(?:postgres(?:ql)?|mysql|redis|mariadb|mongodb|jdbc|sqlite):|\\(?:[xuU][a-f0-9]|[0-7]{2}|/|\\)|%[a-f0-9]{2}"#).unwrap()
@@ -454,11 +458,19 @@ impl Audit {
         if let Some(index) = self.executor.take() {
             frame["executor"] = json!(index);
         }
+        let hints = output::scan(raw);
         let mut raw = frame.to_string();
         if raw.len() > self.remaining {
-            raw=json!({"events":[],"events_limited":true,"rejected":0,"exhausted":true,"executor":frame["executor"]}).to_string();
+            frame = json!({"events":[],"events_limited":true,"rejected":0,"exhausted":true,"executor":frame["executor"]});
+            raw = frame.to_string();
         }
         self.remaining = self.remaining.saturating_sub(raw.len());
+        // A fixed-size private field, also on exhausted frames. Never displace
+        // original evidence, feed the public report, or affect the verdict.
+        if hints != 0 {
+            frame["output_mask_v1"] = json!(hints);
+            raw = frame.to_string();
+        }
         let tx = crate::db::write(db)?;
         let previous = crate::db::text(
             &tx,
@@ -822,7 +834,8 @@ pub fn inspect(db: &Connection, prefix: Option<&str>) -> Result<Value> {
                 );
                 previous = Some(h);
                 matched += 1;
-                let frame = decode(raw.as_bytes())?;
+                let mut frame = decode(raw.as_bytes())?;
+                output::describe(&mut frame)?;
                 item.as_object_mut()
                     .unwrap()
                     .extend(frame.as_object().context("TRACE_FORMAT")?.clone());

@@ -36,6 +36,7 @@ mod sources;
 mod team;
 mod trace;
 mod witness;
+pub(crate) use evidence::output_hint;
 pub use evidence::{inspect, publish, restore};
 pub use profile::models;
 pub use witness::recover_preview;

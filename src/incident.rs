@@ -23,7 +23,7 @@ pub fn summary(db: &Connection, id: &str) -> Result<Value> {
         [id],
     )?
     .context("MISSING_JOB")?;
-    let latest = db::one(
+    let mut latest = db::one(
         db,
         "SELECT phase,reason FROM phase_faults WHERE job=? ORDER BY seq DESC LIMIT 1",
         [id],
@@ -42,6 +42,13 @@ pub fn summary(db: &Connection, id: &str) -> Result<Value> {
     } else {
         None
     };
+    // An untrusted command may print a plausible error itself. Only report
+    // this as a hint, never a provider attribution or authorization signal.
+    if latest.is_null() && runtime.is_none() {
+        if let Ok(Some(hint)) = runtime::output_hint(db, id) {
+            latest = json!({"phase":"output_hint","reason":hint});
+        }
+    }
     let ledger = runtime::attempt(db, id).unwrap_or_default();
     let phase = match ledger["phase"].as_str() {
         Some("not_sent")

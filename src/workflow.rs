@@ -203,8 +203,57 @@ pub fn metadata(db: &Connection, job: &str) -> Result<Option<Value>> {
         json!({"id":w["id"],"latest":w["latest"],"owner":w["owner"],"epoch":w["epoch"],"status":w["status"],"remaining_seconds":remain,"budget_seconds":w["budget"],"recovery":w["recovery"],"updated_at":w["updated"]}),
     ))
 }
-/// A compare-and-swap inbox operation with an idempotency key. Only notification
-/// routing changes. It cannot change a goal, start an executor, or authorize a tool.
+/// An offline inspection can be settled even though its grant has no report
+/// channel. Never infer this from a model summary, an exit code, or a request.
+/// Only the Host's current grant and an independently rehashed journal qualify.
+pub(crate) fn offline_revision(
+    db: &Connection,
+    root: &Path,
+    route: &Value,
+    id: &str,
+) -> Result<Option<Value>> {
+    let Some(row) = db::one(
+        db,
+        "SELECT j.result,a.grant_id,a.snapshot,a.trace,a.calls,a.intent,w.target,w.id AS work
+        FROM jobs j JOIN agent_runs a ON j.id=a.job JOIN work_items w ON w.latest=j.id
+        WHERE j.id=? AND j.state='blocked' AND j.code='AGENT_BLOCKED' AND a.calls>0
+        AND w.status IN ('blocked','changes_requested') AND w.recovery='none'
+        AND NOT EXISTS(SELECT 1 FROM window_turns WHERE job=j.id)",
+        [id],
+    )?
+    else {
+        return Ok(None);
+    };
+    let grant = grants::active(root, route)?;
+    let t = string(&row, "target")?;
+    let record = &grant[t];
+    let cfg = &record["config"];
+    if cfg["runtime"] != "macos"
+        || cfg.get("window").is_some()
+        || cfg["report"] == true
+        || digest(record) != row["grant_id"]
+    {
+        return Ok(None);
+    }
+    let state = runtime::attempt(db, id)?;
+    let c = &state["checkpoint"];
+    if state["phase"] != "settled"
+        || state["reconciliation_required"] != false
+        || state["work_id"] != row["work"]
+        || c["outcome"] != "blocked"
+        || c["summary"] != row["result"]
+        || c["commands"] != row["calls"]
+        || !["trace", "snapshot"]
+            .iter()
+            .all(|k| row[*k] == c[*k] && row[*k].as_str().is_some_and(|s| hex_id(s, 64)))
+    {
+        return Ok(None);
+    }
+    Ok(Some(
+        json!({"target":t,"grant":row["grant_id"],"intent":row["intent"],
+        "snapshot":row["snapshot"],"trace":row["trace"],"commands":row["calls"]}),
+    ))
+}
 fn partial_reviewable(db: &Connection, id: &str) -> Result<bool> {
     let Some(row)=db::one(db,"SELECT j.result,a.grant_id,a.snapshot,a.trace,a.calls FROM jobs j JOIN agent_runs a ON j.id=a.job
     WHERE j.id=? AND j.state='blocked' AND j.code='AGENT_INCOMPLETE' AND a.calls>0
@@ -225,7 +274,41 @@ fn partial_reviewable(db: &Connection, id: &str) -> Result<bool> {
             .iter()
             .all(|k| row[*k] == receipt[*k] && receipt[*k] == c[*k]))
 }
+/// Anchor a deliberate handover in the letters actually ingested. The Cell's
+/// outbox is mutable. Do not copy private task text or Host-origin notes into
+/// a control acknowledgement. One job can have several equivalent deliveries.
+fn handover(db: &Connection, work: &str, latest: &str) -> Result<Option<Value>> {
+    let mut anchors = json!({});
+    for (name, job) in [("original", work), ("current", latest)] {
+        let Some(raw) = db::text(
+            db,
+            "SELECT request FROM jobs WHERE id=? AND source='cell'",
+            [job],
+        )?
+        else {
+            return Ok(None);
+        };
+        let row = decode(raw.as_bytes())?;
+        if row["id"] != job
+            || !row["task"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("delegate:") || s.starts_with("respond:"))
+        {
+            return Ok(None);
+        }
+        anchors[name] = digest(&json!([job, row["target"], row["task"], row["context"]])).into();
+    }
+    Ok(Some(anchors))
+}
 pub fn control(db: &Connection, r: &Value) -> Result<Value> {
+    control_with(db, r, None)
+}
+/// The worker supplies trusted local policy. Inbox bytes can never select a policy file.
+pub(crate) fn control_with(
+    db: &Connection,
+    r: &Value,
+    host: Option<(&Path, &Value)>,
+) -> Result<Value> {
     let id = string(r, "id")?;
     ensure!(
         uid(id)
@@ -277,7 +360,12 @@ pub fn control(db: &Connection, r: &Value) -> Result<Value> {
         // A negative review may also cover an incomplete, settled, non-window
         // inspection. Never convert it to success, reopen a window, or replace a
         // mandatory reconciliation with a client assertion.
-        let partial = action == "changes" && partial_reviewable(&tx, latest)?;
+        let partial = action == "changes"
+            && (partial_reviewable(&tx, latest)?
+                || match host {
+                    Some((root, route)) => offline_revision(&tx, root, route, latest)?.is_some(),
+                    None => false,
+                });
         let prior = if partial { "blocked" } else { "review" };
         let terminal = if partial { "blocked" } else { "completed" };
         let n=tx.execute("UPDATE work_items SET status=?,updated=? WHERE id=? AND latest=? AND epoch=? AND owner=? AND status=?
@@ -295,7 +383,12 @@ pub fn control(db: &Connection, r: &Value) -> Result<Value> {
     if changed == 1 && action == "claim" {
         log(&tx, w, latest, "OWNER_TRANSFERRED", owner)?;
     }
-    let response = json!({"id":id,"ok":ok,"current":current});
+    let mut response = json!({"id":id,"ok":ok,"current":current});
+    if ok && action == "claim" {
+        if let Ok(Some(anchors)) = handover(&tx, w, latest) {
+            response["anchors"] = anchors;
+        }
+    }
     tx.execute(
         "INSERT INTO work_control VALUES(?,?,?)",
         params![id, hash, response.to_string()],

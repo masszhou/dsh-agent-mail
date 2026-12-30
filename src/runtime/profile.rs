@@ -332,6 +332,12 @@ impl Profile {
             for path in [":root", "/private/var/root", "/opt", "/usr/local"] {
                 filesystem.insert(path.into(), "deny".into());
             }
+            // Some macOS system commands have a Perl shebang. Its loader
+            // reads libperl from disk outside the dyld shared cache. Denial
+            // aborts the process before the tool can report an error.
+            if cfg["runtime"] == "macos" {
+                filesystem.insert("/System/Library/Perl".into(), "read".into());
+            }
             filesystem.insert(cwd.clone(), "read".into());
             let scratch = format!("{cwd}/scratch");
             filesystem.insert(scratch.clone(), "write".into());
@@ -619,6 +625,47 @@ mod tests {
             assert!(p.handshake(&bad).is_err());
         }
     }
+    #[test]
+    fn macos_system_loader_access_is_read_only_and_offline() {
+        let d = temp().unwrap();
+        let wanted = json!({"config":{"runtime":"macos"},"data":{"intent":"inspect"}});
+        let p = Profile::build(&wanted, d.path(), &json!({}), None, &caps(), "ask", false).unwrap();
+        let arg = p
+            .args
+            .iter()
+            .find(|a| a.starts_with("permissions.mail.filesystem="))
+            .unwrap();
+        let table = toml::from_str::<toml::Value>(arg).unwrap();
+        let fs = &table["permissions"]["mail"]["filesystem"];
+        assert_eq!(
+            fs.get("/System/Library/Perl").and_then(toml::Value::as_str),
+            Some("read")
+        );
+        assert_eq!(fs["/Users"].as_str(), Some("deny"));
+        assert_eq!(fs["/Volumes"].as_str(), Some("deny"));
+        assert_eq!(fs[":root"].as_str(), Some("deny"));
+        assert_eq!(fs[p.cwd.as_str()].as_str(), Some("read"));
+        assert!(fs.get("/System/Library/Frameworks").is_none());
+        let writable = fs
+            .as_table()
+            .unwrap()
+            .iter()
+            .filter_map(|(k, v)| (v.as_str() == Some("write")).then_some(k.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(writable, [format!("{}/scratch", p.cwd)]);
+        assert!(p
+            .args
+            .iter()
+            .any(|a| a == "permissions.mail.network.enabled=false"));
+        assert!(p
+            .args
+            .iter()
+            .any(|a| a == "shell_environment_policy.inherit=\"none\""));
+        assert_eq!(p.policy, "never");
+        assert!(!p.mcp);
+        assert!(p.instructions.contains("/usr/bin/openssl dgst -sha256"));
+    }
+
     #[test]
     fn local_reconciliation_excludes_stored_tools() {
         let d = temp().unwrap();

@@ -90,6 +90,8 @@ const guidance = new Map([
   ['PROMOTED', 'Host promoted the approved artifact. Verify any remaining acceptance criteria separately.'],
   ['ALREADY_PROMOTED', 'The Host found this artifact already promoted. No new promotion.'],
   ['GRANT_UNAVAILABLE', 'No matching project grant and scope. Keep the goal open. Never downgrade execution to a text task.'],
+  ['CLI_CHANGED', 'The approved Host executable is unavailable or changed. Ask the owner to check the tool binding in Agent Mail. Do not assume a password failure. Check the dispatch boundary and window before any further action.'],
+  ['OP_CLI', 'The Host could not use the 1Password CLI. Check the local launcher in Agent Mail. Never send secrets or assume the stored password must change.'],
   ['DELEGATION_DENIED', 'Host denied this scope or reply. Check the original delivery. Do not retry.'],
   ['RESPONSE_EXPIRED', 'The Cell response expired. No continuation started.'],
   ['RESPONSE_CANCELLED', 'The Cell response was cancelled before it started.'],
@@ -639,6 +641,61 @@ async function agentOrigin(base, receipt, expected) {
   throw new Error('INVALID_HANDOFF')
 }
 
+// A revision offer cannot certify success, authorize a grant or retry a job.
+// Cross-check the originating letter even after a Cell process restart.
+async function offlineOffer(base, row, signals, expected) {
+  const d = row.rework
+  if (!d || row.state !== 'blocked' || row.code !== 'AGENT_BLOCKED' || row.mode !== agentMode
+    || row.work?.latest !== row.job || row.work?.recovery !== 'none'
+    || !['blocked','changes_requested'].includes(row.work.status) || signals?.boundary !== 'recorded'
+    || !exact(d,['target','grant','intent','trace','commands','snapshot'])
+    || d.commands !== signals.commands || d.commands <= 0 || !validIntent(d.intent)
+    || !valid(d.target,target) || ![d.grant,d.trace,d.snapshot].every(v => valid(v,planId))) return
+  try {
+    const source = await agentOrigin(base, row, expected)
+    if (!source.action && d.target === source.target && d.grant === source.grant && d.intent === source.intent) return d
+  } catch { /* Missing or inconsistent origin leaves an ordinary blocked receipt. */ }
+}
+
+// Only a successful explicit claim asks for the original goal. The Host
+// confirms the bytes of its intake, never the truth or authority of the text.
+async function handover(base, work, anchors) {
+  async function recover(id, fingerprint) {
+    requireValid(valid(fingerprint,planId))
+    const row = await receive(base + '/out/' + id + '.json',4096)
+    requireValid(row.id === id && row.v === 2 && valid(row.target,target)
+      && contextDigest([id,row.target,row.task,row.context]) === fingerprint
+      && Array.isArray(row.context) && row.context.length > 0 && row.context.length <= 8
+      && row.context.every(v=>wireText(v)===v && !sensitive.test(v)))
+    const [verb,grant,intent,input] = row.task.split(':')
+    requireValid(valid(grant,planId))
+    if (verb === 'respond') {
+      requireValid(valid(intent,uuid) && row.context.length === 1)
+      return {id,target:row.target,answer:row.context[0],parent:intent}
+    }
+    requireValid(verb === 'delegate' && validIntent(intent))
+    const [goal,...criteria]=row.context
+    const details={id,target:row.target,goal,criteria,grant,intent}
+    if (valid(input,planId)) {
+      const path=base+'/out/bundle-'+input+'.json'
+      requireValid(await checkedTextMap(path,input))
+      details.bundle=input
+      details.bundle_path=path
+    } else if (valid(input,commit)) details.revision=input
+    else requireValid(input===undefined)
+    return details
+  }
+  try {
+    requireValid(exact(anchors,['original','current']))
+    const original=await recover(work.id,anchors.original)
+    const current=await recover(work.latest,anchors.current)
+    requireValid(current.target===original.target && original.goal)
+    return {state:'matched',trust:'untrusted_data',original,...(work.id===work.latest?{}:{current})}
+  } catch {
+    return {state:'unverified',reason:'The original letters or input could not be matched. Reconcile before continuing. Never infer the goal or replay work.'}
+  }
+}
+
 async function agentData(base, receipt, expected) {
   const { id, job, state, code, next, check_exit, result } = receipt
   const input = code === 'CELL_INPUT_REQUIRED'
@@ -889,9 +946,10 @@ export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
     const inherited = parent && (source.action ?? source.window)
     const work = receipt?.work
     const linked = peer.work && work && work.owner !== 'cell'
-    const review = receipt?.evidence ?? (work?.status === 'changes_requested' && receipt?.incident?.boundary === 'recorded' ? receipt.partial_evidence : undefined)
+    const review = receipt?.evidence ?? (work?.status === 'changes_requested' && receipt?.incident?.boundary === 'recorded' ? receipt.partial_evidence ?? receipt.rework : undefined)
     if (resume && (!linked || !['review','changes_requested'].includes(work.status) || review?.target !== target ||
-        review?.grant !== grant || receipt.window_action)) return {state:'not_sent',sent:false,code:'NOT_CONTINUABLE'}
+        review?.grant !== grant || receipt.window_action ||
+        (receipt.rework && (offered.runtime !== 'macos' || review.intent !== intent)))) return {state:'not_sent',sent:false,code:'NOT_CONTINUABLE'}
     if (linked && (receipt.cached || (work.latest !== receipt.job && window !== 'close') || work.owner !== options?.owner))
       return {state:'not_sent',sent:false,code:'STALE_OWNER',reason:guidance.get('STALE_OWNER')}
     if (inherited && (!peer.work || !current || current.latest !== parent.job || current.revision !== revision))
@@ -1097,6 +1155,7 @@ export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
     const { job, seq, state, code, next, updated_at, result, mode, check_exit } = row
     const detail = await planData(base, row, expected.get(id))
     const signals = incident(row)
+    const rework = await offlineOffer(base, row, signals, expected.get(id))
     // Optional Host extension. Treat unknown or corrupt progress as unavailable,
     // never as a reason to drop a valid completion or relay arbitrary text.
     const p = row.progress
@@ -1117,11 +1176,15 @@ export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
     if (prior?.seq === seq && prior.code === 'AGENT_DELIVERED' &&
         (prior.job !== job || prior.evidence.returned !== detail.evidence?.returned)) return unverifiedReturn(row)
     if (prior?.work && prior.seq <= seq) requireValid(row.work && prior.work.id === row.work.id && prior.work.epoch <= row.work.epoch)
-    if (prior?.seq === seq && row.work) prior.work = row.work
+    if (prior?.seq === seq && row.work) {
+      prior.work = row.work
+      if (rework && prior.code === code && prior.job === job) prior.rework = rework
+      else delete prior.rework
+    }
     if ((latest.get(id)?.seq ?? 0) < seq) {
       if (latest.size >= 1024 && !latest.has(id)) latest.delete(latest.keys().next().value)
       latest.set(id, { id, job, seq, state, code, next, updated_at, ...(row.work ? {work:row.work} : {}),
-        ...(signals ? {incident:signals} : {}),
+        ...(signals ? {incident:signals} : {}), ...(rework ? {rework} : {}),
         ...(mode === undefined ? {} : { mode }),
         ...(check_exit === undefined ? {} : { check_exit }),
         ...(guidance.has(code) ? { reason: guidance.get(code) } : {}),
@@ -1171,7 +1234,8 @@ export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
       if (!row.ok) return {state:'refused',code:'STALE_OR_INVALID_CONTROL',control:id}
       requireValid(validWork(row.current) && row.current.id === work.id && row.current.owner === owner
         && row.current.latest === work.latest)
-      return {state:'recorded',control:id,work:row.current}
+      const restored = action === 'claim' && row.anchors ? await handover(base,row.current,row.anchors) : undefined
+      return {state:'recorded',control:id,work:row.current,...(restored ? {handover:restored} : {})}
     } while (performance.now() < until)
     return uncertain
   }
@@ -1185,8 +1249,9 @@ export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
     const row = await status({id:args.id})
     if (row.cached || !row.work || row.work.latest !== row.job)
       return {state:'refused',code:'REFRESH_WORK'}
-    const partial = args.action === 'changes' && row.state === 'blocked' && row.code === 'AGENT_INCOMPLETE'
-      && row.partial_evidence && row.incident?.boundary === 'recorded' && row.work.status === 'blocked' && !row.window_action
+    const partial = args.action === 'changes' && row.state === 'blocked' &&
+      ((row.code === 'AGENT_INCOMPLETE' && row.partial_evidence) || (row.code === 'AGENT_BLOCKED' && row.rework))
+      && row.incident?.boundary === 'recorded' && row.work.status === 'blocked' && !row.window_action
     if (args.action !== 'claim' && !partial && (row.state !== 'completed' || row.work.status !== 'review'))
       return {state:'refused',code:'NOT_REVIEWABLE'}
     if (args.action !== 'claim' && row.work.owner === 'cell')

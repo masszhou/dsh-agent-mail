@@ -303,6 +303,13 @@ fn installed_cli_command() -> Result<()> {
     two_turns(Mode::Command)
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "Requires AGENT_MAIL_TEST_CODEX and loopback. Hashes synthetic data in the offline Mac profile without invoking Perl."]
+fn installed_cli_macos_digest() -> Result<()> {
+    two_turns(Mode::MacData)
+}
+
 #[test]
 #[ignore = "Requires AGENT_MAIL_TEST_CODEX and loopback. Missing thread reconstruction from verified receipt."]
 fn installed_cli_loss() -> Result<()> {
@@ -349,6 +356,7 @@ fn installed_cli_child_retirement() -> Result<()> {
 enum Mode {
     Resume,
     Command,
+    MacData,
     Loss,
     Heredoc,
     Wrapped,
@@ -404,7 +412,17 @@ fn two_turns(mode: Mode) -> Result<()> {
                 exercise_child(&listener, deadline)?;
             }
             if execute {
-                let script = if operators {
+                let script = if mode == Mode::MacData {
+                    // Verify the actual system loader file is readable without
+                    // ever launching an interpreter or reproducing its crash.
+                    r#"set -eu
+for lib in /System/Library/Perl/*/darwin-thread-multi-2level/CORE/libperl.dylib
+do
+  test -r "$lib" || exit 11
+done
+digest=$(/usr/bin/openssl dgst -sha256 < project/check.txt)
+test "${digest##* }" = 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 && echo fixture-marker"#
+                } else if operators {
                     "set -e\ncat <<'STOP' > tmp/check.txt\nexample\nSTOP\ntest -s tmp/check.txt && echo fixture-marker"
                 } else {
                     "test -f project/check.txt && echo fixture-marker"
@@ -482,14 +500,23 @@ fn two_turns(mode: Mode) -> Result<()> {
     for n in 1..=2 {
         let work = profile::temp()?;
         crate::mkdir(&work.path().join("project"))?;
-        crate::mkdir(&work.path().join("tmp"))?;
+        crate::mkdir(&work.path().join(if mode == Mode::MacData {
+            "scratch"
+        } else {
+            "tmp"
+        }))?;
         std::fs::write(work.path().join("project/check.txt"), "test")?;
         let binary = std::env::var("AGENT_MAIL_TEST_CODEX")?;
         let mut install = Install::new(&binary, work.path())?;
         install.fixture_home(home.path());
         let caps = install.capabilities(false, &mut || Ok(()))?;
+        let config = if mode == Mode::MacData {
+            json!({"runtime":"macos","scope":"inspect","project":"sample","brief":"Offline data check"})
+        } else {
+            json!({"runtime":"host-cli","desktop":{},"scope":"inspect","project":"sample","brief":"Offline test"})
+        };
         let req = json!({"id":crate::new_id(),"target":"sample","work_id":"work","grant":crate::sha("test"),
-            "config":{"runtime":"host-cli","desktop":{},"scope":"inspect","project":"sample","brief":"Offline test"},
+            "config":config,
             "data":{"task":"Ask Cell for one missing detail","context":[],"intent":"inspect"}});
         db.execute(
             "INSERT INTO jobs(id,seq) VALUES(?1,1)",
@@ -673,6 +700,11 @@ fn two_turns(mode: Mode) -> Result<()> {
                 "HOST_CLI_WORKING",
                 "HOST_CLI_VERIFIED"
             ]
+        );
+    } else if mode == Mode::MacData {
+        assert_eq!(
+            stages,
+            ["OPERATOR_STARTED", "OPERATOR_STARTED", "MAC_VERIFIED"]
         );
     } else if command {
         assert_eq!(

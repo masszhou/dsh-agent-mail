@@ -5,6 +5,9 @@ use std::time::{Duration, Instant};
 use vault::Notify;
 use zeroize::Zeroizing;
 
+#[cfg(test)]
+mod binding_tests;
+
 fn remedy(code: &str) -> Option<&'static str> {
     Some(match code{
         "OP_CLI"=>"Host 无法启动 op。请检查 1Password CLI 和指定启动器的路径及文件权限。",
@@ -682,7 +685,7 @@ impl Session {
                 }
                 // A broken op launcher config is also detected while validating
                 // the binding. Route it through the same recoverable App request.
-                let probe = check_binding(binding).and_then(|_| {
+                let probe = self.check_program(binding).and_then(|_| {
                     vault::probe_field(reference, notify, &mut || {
                         self.launch_guard(Some((&k, &resource)))
                     })
@@ -792,24 +795,70 @@ impl Session {
         }
         self.audit(&code, event)
     }
-    pub fn broker(&mut self, work: &Path) -> Result<vault::Broker> {
+    fn check_program(&self, binding: &Value) -> Result<()> {
+        if let Err(error) = check_binding(binding) {
+            let alias = s(&binding["alias"])?;
+            let cause = safe_code(&error);
+            // A broken op configuration belongs to the credential repair
+            // flow. Do not instruct the owner to replace a working CLI.
+            let code = if cause == "OP_CLI" {
+                cause
+            } else {
+                "CLI_CHANGED"
+            };
+            self.audit(
+                &format!("{code} {alias}"),
+                json!({"alias":alias,"cause":cause}),
+            )?;
+            bail!(code);
+        }
+        Ok(())
+    }
+
+    fn enabled_bindings(&self) -> Result<(Vec<Value>, BTreeSet<String>)> {
         let mut selected = vec![];
         let mut disabled = BTreeSet::new();
+        let closing = self.scope["action"] == "close";
         for b in arr(&self.settings["bindings"])? {
             let alias = s(&b["alias"])?;
             if self.restricted.contains(alias) {
                 continue;
             }
-            if check_binding(b).is_err() {
-                ensure!(self.scope["action"] == "close", "CLI_CHANGED");
-                disabled.insert(alias.to_owned());
-                self.declined.insert(alias.to_owned());
-                self.audit(&format!("CLI_CHANGED {alias}"), json!({}))?;
+            if closing {
+                if check_binding(b).is_err() {
+                    disabled.insert(alias.to_owned());
+                    continue;
+                }
             } else {
-                selected.push(b.clone());
+                self.check_program(b)?;
             }
+            selected.push(b.clone());
         }
-        ensure!(disabled.is_empty() || !selected.is_empty(), "CLI_CHANGED");
+        if !disabled.is_empty() && selected.is_empty() {
+            for alias in disabled {
+                self.audit(&format!("CLI_CHANGED {alias}"), json!({"alias":alias}))?;
+            }
+            bail!("CLI_CHANGED");
+        }
+        Ok((selected, disabled))
+    }
+
+    /// Catch stale bindings while the job is still reversible. A recovery
+    /// retains any surviving tools. Do not transfer a preflight result into
+    /// the broker: the files may change after the dispatch fence.
+    pub(crate) fn check_before_dispatch(&mut self, notify: &mut Notify<'_>) -> Result<bool> {
+        if !self.check_open_credentials_with(notify)? {
+            return Ok(false);
+        }
+        self.enabled_bindings()?;
+        Ok(true)
+    }
+    pub fn broker(&mut self, work: &Path) -> Result<vault::Broker> {
+        let (selected, disabled) = self.enabled_bindings()?;
+        for alias in &disabled {
+            self.declined.insert(alias.to_owned());
+            self.audit(&format!("CLI_CHANGED {alias}"), json!({"alias":alias}))?;
+        }
         vault::Broker::new(work, selected, disabled, self.restricted.clone())
     }
 }

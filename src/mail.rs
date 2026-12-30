@@ -549,6 +549,13 @@ impl Host {
                         ))
             {
                 if let Ok(signals) = incident::summary(db, id) {
+                    if row["code"] == "AGENT_BLOCKED" && signals["boundary"] == "recorded" {
+                        if let Ok(Some(offer)) =
+                            workflow::offline_revision(db, &self.root, &self.route, id)
+                        {
+                            r["rework"] = offer;
+                        }
+                    }
                     r["incident"] = signals;
                 }
             }
@@ -718,8 +725,9 @@ impl Host {
                     cache.insert(name.to_owned(), signature);
                     continue;
                 }
-                let result = workflow::control(&self.db, &req)
-                    .unwrap_or_else(|_| json!({"id":job,"ok":false}));
+                let result =
+                    workflow::control_with(&self.db, &req, Some((&self.root, &self.route)))
+                        .unwrap_or_else(|_| json!({"id":job,"ok":false}));
                 if let Some(w) = result["current"]["id"].as_str() {
                     for row in db::rows(&self.db, "SELECT job FROM work_jobs WHERE work_id=?", [w])?
                     {

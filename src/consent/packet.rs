@@ -380,7 +380,7 @@ pub fn preflight(
         vec!["deny", "task", "project"]
     };
     let expires = expiry(&scope, s(&req["expires_at"])?);
-    let body = description(cfg, data, meta)?;
+    let mut body = description(cfg, data, meta)?;
     let mut binding = json!({"request":req,"grant":token,"data":data,"meta":meta});
     let window = lookup(db, uid)?.unwrap_or(Value::Null);
     if !scope.is_null() {
@@ -393,13 +393,24 @@ pub fn preflight(
         if can_select {
             review = Some("open");
         } else if scope["action"] == "close" {
-            if window["launched"] == 0 && window["old_state"] == "failed" {
+            // A status-only replacement belongs to one recovery attempt. If
+            // that attempt was interrupted, a later close must not silently
+            // revert to a broader saved permit. Check the entire window since
+            // an intervening refusal may have become the latest turn.
+            let prior_reader = window["launched"] == 0 && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM window_recovery_pins p
+                 JOIN window_turns t ON t.job=p.job WHERE t.root=? AND t.action='close' AND t.job<>?)",
+                params![s(&scope["id"])?,uid], |r|r.get::<_,bool>(0))?;
+            if window["launched"] == 0 && (window["old_state"] == "failed" || prior_reader) {
                 if let Some(offer) = recovery_offer(root, cfg, token, s(&scope["id"])?)? {
                     extra = recovery_review(&offer);
                     binding["recovery_review"] = extra.clone();
+                } else if prior_reader {
+                    body.insert_str(0,"此前回收使用过仅可查询的替代工具。本次将使用原程序，可能具有写入权限。请核对工具和回收范围后重新决定。\n\n");
                 }
             }
-            if !extra.is_null()
+            if prior_reader
+                || !extra.is_null()
                 || !(elevated(db, &window)? == Some(true) || recovery_choice(db, &window, uid)?)
             {
                 review = Some("recovery");

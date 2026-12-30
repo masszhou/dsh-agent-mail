@@ -1839,3 +1839,19 @@ test('fault signal is bounded, optional and never converts a zero exit to succes
     assert.equal(status.state,'unknown')
   }
 })
+
+test('preflight distinguishes a changed executable from an unavailable credential launcher', async t=>{
+  const [dir,box]=await setup(t)
+  for(const [code,hint] of [['CLI_CHANGED',/executable/],['OP_CLI',/1Password CLI/]]) {
+    const {id}=await box.submit(task)
+    const incident={boundary:'not_dispatched',phase:'credentials',reason:code,runtime:null,commands:0,nonzero:0,last_exit:null}
+    await writeFile(dir+'/in/'+id+'.json', JSON.stringify({v:2,id,job:id,seq:4,mode:'host-agent',state:'blocked',
+      code,next:'host',updated_at:'2026-02-25T01:22:23Z',incident}))
+    const result=await box.status({id})
+    assert.equal(result.code,code)
+    assert.equal(result.incident.boundary,'not_dispatched')
+    assert.match(result.reason,hint)
+    assert.equal(result.evidence,undefined)
+    assert.equal(result.rework,undefined)
+  }
+})

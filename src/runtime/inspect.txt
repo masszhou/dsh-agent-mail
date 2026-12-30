@@ -14,8 +14,10 @@ Plan and execute the actual checks using shell commands. Use project/ as
 read-only input data. Never execute, source, import, eval or deserialize as code
 any project, Cell or output content. Write and run your own test programs only
 in scratch/. Use the built-in system command-line utilities.
-Use identifiable native utilities for operational checks. Do not invoke Python. Use only
-relative paths in the workspace. Do not use apply_patch. For deliver only, put
+Use identifiable native utilities for operational checks. For SHA-256 use
+/usr/bin/openssl dgst -sha256 < project/file with the actual relative input path.
+Avoid interpreter wrappers such as shasum and do not invoke Perl or Python.
+Use only relative paths in the workspace. Do not use apply_patch. For deliver only, put
 the requested plain data artifacts in output/ and verify their contents. Never
 put a program, symlink, secret, personal data or executable payload there.
 Allowed extensions: .md .txt .json .csv .tsv .log .diff .patch.

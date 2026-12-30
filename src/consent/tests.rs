@@ -742,6 +742,110 @@ fn add_reader(f: &Fixture) -> Result<Value> {
     put(&dir.join("ops.json"), &offer)?;
     Ok(offer)
 }
+fn interrupted_close_with_saved_permissions(reader: bool) -> Result<(Fixture, Value, Value)> {
+    let mut f = failed_open(true)?;
+    let k = window_key(&f.token, &json!({"id":f.id()}));
+    for resource in ["task", "cli-checker"] {
+        remember(&f.root, &k, resource, Some(true))?;
+    }
+    let (offer, p) = if reader {
+        let offer = add_reader(&f)?;
+        let p = f.ask("close")?;
+        f.cmd(&approve_window(&p))?;
+        (offer, p)
+    } else {
+        f.create("close")?;
+        (Value::Null, Value::Null)
+    };
+    assert_eq!(f.verify()?, Some(true));
+    f.run()?;
+    assert_eq!(f.session()?.readers.contains("checker"), reader);
+    let old = f.id().to_owned();
+    f.db.execute(
+        "UPDATE jobs SET state='unknown',code='INTERRUPTED' WHERE id=?",
+        [&old],
+    )?;
+    crate::windows::transition(&f.db, &old, "unknown", "INTERRUPTED")?;
+    Ok((f, offer, p))
+}
+
+#[test]
+fn interrupted_pinned_recovery_requires_a_new_reader_review() -> Result<()> {
+    let (mut f, offer, p) = interrupted_close_with_saved_permissions(true)?;
+    let id = f.create("close")?;
+    let w = lookup(&f.db, &id)?.unwrap();
+    assert_eq!(w["old_state"], "unknown");
+    assert_eq!(f.verify()?, None);
+    let next = f.prompt()?;
+    assert_ne!(p["nonce"], next["nonce"]);
+    assert_eq!(next["scope_review"], "recovery");
+    assert_eq!(next["recovery_review"]["digest"], digest(&offer));
+    assert!(f.cmd(&approve_window(&p)).is_err());
+    f.cmd(&approve_window(&next))?;
+    assert_eq!(f.verify()?, Some(true));
+    f.run()?;
+    let mut session = f.session()?;
+    let reader = &offer["bindings"][0];
+    assert!(session.readers.contains("checker"));
+    assert!(!session.authorize(
+        reader,
+        &json!({"args":["delete"],"cwd":"."}),
+        &mut |_| panic!("unexpected prompt")
+    )?);
+    assert!(session.authorize(
+        reader,
+        &json!({"args":["status"],"cwd":"."}),
+        &mut |_| panic!("unexpected prompt")
+    )?);
+    Ok(())
+}
+
+#[test]
+fn interrupted_recovery_removed_reader_cannot_fall_back_to_saved_consent() -> Result<()> {
+    let (mut f, _, _) = interrupted_close_with_saved_permissions(true)?;
+    fs::remove_file(f.root.join("private/recovery-tools/ops.json"))?;
+    let next = f.ask("close")?;
+    assert_eq!(next["scope_review"], "recovery");
+    assert!(next.get("recovery_review").is_none());
+    assert!(s(&next["body"])?.contains("原程序"));
+    f.cmd(&answer_for(&next, "deny"))?;
+    assert_eq!(f.verify()?, Some(false));
+    f.db.execute(
+        "UPDATE jobs SET state='blocked',code='APPROVAL_DENIED' WHERE id=?",
+        [f.id()],
+    )?;
+    crate::windows::transition(&f.db, f.id(), "blocked", "APPROVAL_DENIED")?;
+    let retry = f.ask("close")?;
+    assert_eq!(retry["scope_review"], "recovery");
+    assert_ne!(retry["nonce"], next["nonce"]);
+    f.cmd(&approve_window(&retry))?;
+    assert_eq!(f.verify()?, Some(true));
+    assert!(recovery_choice(
+        &f.db,
+        &lookup(&f.db, f.id())?.unwrap(),
+        f.id()
+    )?);
+    Ok(())
+}
+
+#[test]
+fn interrupted_recovery_without_readers_preserves_normal_window_approval() -> Result<()> {
+    let (mut f, _, _) = interrupted_close_with_saved_permissions(false)?;
+    let id = f.create("close")?;
+    assert_eq!(lookup(&f.db, &id)?.unwrap()["old_state"], "unknown");
+    assert_eq!(f.verify()?, Some(true));
+    assert!(pending(&f.root)?.is_empty());
+    f.run()?;
+    let mut session = f.session()?;
+    assert!(session.elevated && session.readers.is_empty());
+    assert!(session.authorize(
+        &f.cfg["desktop"]["bindings"][0],
+        &json!({"args":["status"],"cwd":"."}),
+        &mut |_| panic!("unexpected prompt")
+    )?);
+    Ok(())
+}
+
 #[test]
 fn one_time_status_reader_is_pinned_and_denies_writes_and_stale_settings() -> Result<()> {
     let mut f = failed_open(false)?;

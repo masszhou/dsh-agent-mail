@@ -1,6 +1,6 @@
 {
   "name": "dsh-agent-mail",
-  "version": "0.16.0",
+  "version": "0.16.1",
   "type": "module",
   "description": "Delegate work between DSH and an independent Host operator, track follow-ups and verify results",
   "repository": {
