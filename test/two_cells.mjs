@@ -26,7 +26,8 @@ if (side === 'blue') {
 }
 const peer = await tool('handoff_probe')
 assert.equal(peer.state,'reachable')
-assert.equal(peer.busy,side==='blue')
+// A busy worker in a different trust domain does not leak its activity.
+assert.equal(peer.busy,false)
 assert.deepEqual(peer.targets,[side,'example'].sort())
 const shared = await submit('Same text in both cells')
 if (side === 'red') {

@@ -9,16 +9,22 @@ Host 为项目配置一次授权。DSH 遇到本端无法完成的工作时，�
 | `runtime` | Host 能做什么 | 不能据此声称完成的事 |
 | --- | --- | --- |
 | `host-cli` | Mac 的 Codex CLI 直接使用授权的本地工具和网络，在临时 Git 副本内构建、执行测试，按授权部署到测试环境。无需 Podman | 继承桌面会话、接管现有浏览器、写回原仓库或发布生产版本 |
-| `macos` | 在独立工作区用系统命令、隔离 Python 和自己编写的检查处理只读数据 | 运行项目程序、图形界面、浏览器、外部服务 |
+| `macos` | 在独立工作区用系统命令、自行编写的检查处理只读数据 | 运行项目程序、图形界面、浏览器、外部服务 |
 | `isolated-linux` | 可选 Podman 环境，离线运行项目、测试与回环服务，可另授权临时 HTTPS 部署 | 访问宿主服务、真实账号、生产、公网或外部客户端 |
 
 `scope=inspect` 只交回检查证据。`scope=deliver` 兼容检查，还允许 Host 在 `private/deliveries/<job>` 留存文本制品。只有授权含 `"share":"cell"` 才把核验后的产物副本发回整个 Cell。执行报告和产物分开授权。即使没有 `share`，启用 `report` 也会公开文件名、摘要和经筛选的命令与输出，务必事先审查可共享范围。
+
+## 项目里的长期工作
+
+`host-cli` 的项目副本按次建立，Host 管理的工具、Skill 和经验归项目和授权版本所有。运行时通过 `MAIL_TOOLS`、`MAIL_SKILLS`、`MAIL_EXPERIENCE` 提供目录。Host 可以安装所需工具、编写脚本、复用操作步骤。记录验证所用的源码版本、适用条件和复测结果。新任务先核实条件仍然成立，失败经验与已证实结论分开。禁止把密钥、私有源码和 App 许可复制到经验记录。授权轮换不会把旧可执行文件自动带入新权限范围。
+
+同一件工作保留目标、版本、复核意见和可恢复的 Codex 线程。程序退出不代表工作结束。已发送而无法核实的命令不自动重做。遇到 `BUDGET_REQUIRED`，在 Mac 审阅累计用时并决定是否追加。等待用户批准的时间另计。窗口独立到期和回收。
 
 ## 开通一个项目
 
 在 Mac 上可直接在 [Agent Mail 的项目授权](macos/README.md) 中添加 Git 来源、选择测试范围、审阅方式和 CLI。App 的绑定、密钥引用与决定记录保存在 Host 私有目录。更改授权后让 DSH 重新探测，旧的授权 ID 不再有效。
 
-以下示例授权 Mac 原生 CLI 检查一个 Git 项目。两端使用 0.15.0。在[已安装的 Host](SETUP.md#mac) 的信箱根目录中准备文件。目录权限 0700，文件权限 0600。仓库路径、分支和目标名均为示例。
+以下示例授权 Mac 原生 CLI 检查一个 Git 项目。两端使用 0.16.0。在[已安装的 Host](SETUP.md#mac) 的信箱根目录中准备文件。目录权限 0700，文件权限 0600。仓库路径、分支和目标名均为示例。
 
 ```sh
 cd "$HOME/Library/Application Support/AgentMailbox"
@@ -43,11 +49,11 @@ mkdir -p private/approvals
 ```
 
 ```sh
-python3 -EsB bin/mail.py grant sample
-python3 -EsB bin/mail.py grants
+./bin/agent-mail grant sample
+./bin/agent-mail grants
 ```
 
-用 `handoff_probe` 核对 `protocol=5`、目标名与授权 ID。探测不拉取源码，也不验证登录。若要替换文件登记的授权，先确认相关工作已结束、窗口已回收，再运行 `python3 -EsB bin/mail.py ungrant TARGET GRANT_ID`，然后重新登记。授权跨重启保留，撤销不删除历史结果。重新登记会生成新 ID。
+用 `handoff_probe` 核对 `protocol=6`、目标名与授权 ID。探测不拉取源码，也不验证登录。若要替换文件登记的授权，先确认相关工作已结束、窗口已回收，再运行 `./bin/agent-mail ungrant TARGET GRANT_ID`，然后重新登记。授权跨重启保留，撤销不删除历史结果。重新登记会生成新 ID。
 
 ## 1Password 与操作许可
 
@@ -129,9 +135,9 @@ Host 配置中的 `"window":{"minutes":60,"max_minutes":120}` 表示就绪后保
 
 ## 需要本人处理时
 
-DSH 可以自动补交测试证据。只有 Host 能恢复登录或产品方向暂停的任务。在可信应用完成登录后，用 `python3 -EsB bin/mail.py resolve JOB_ID SEQ` 确认。不要在信箱、命令行或决策栏输入密码和令牌。
+DSH 可以自动补交测试证据。只有 Host 能恢复登录或产品方向暂停的任务。在可信应用完成登录后，用 `./bin/agent-mail resolve JOB_ID SEQ` 确认。不要在信箱、命令行或决策栏输入密码和令牌。
 
-遇到 `ROADMAP_REQUIRED`，先独立确认问题与原始目标有关。在 Mac 运行 `python3 -EsB bin/mail.py resolve JOB_ID SEQ --decision-stdin`，在下一行输入完整、非敏感的产品选择并按回车。最多 512 个 UTF-8 字节。Host 私有历史保存当前选择并交给执行模型，后续补充沿用最近一次选择。模型的工作结果可能体现该决定。决定只适用于当前这项工作，不改变项目、权限或输入快照。使用 `cancel JOB_ID` 可终止请求。
+遇到 `ROADMAP_REQUIRED`，先独立确认问题与原始目标有关。在 Mac 运行 `./bin/agent-mail resolve JOB_ID SEQ --decision-stdin`，在下一行输入完整、非敏感的产品选择并按回车。最多 512 个 UTF-8 字节。Host 私有历史保存当前选择并交给执行模型，后续补充沿用最近一次选择。模型的工作结果可能体现该决定。决定只适用于当前这项工作，不改变项目、权限或输入快照。使用 `cancel JOB_ID` 可终止请求。
 
 ## 文件与执行限制
 
@@ -141,7 +147,7 @@ Git 输入最多 20,000 个文件和目录、总计 100 MiB、单文件 16 MiB�
 
 Linux 交付文件须直接放在输出目录。文件名用 ASCII 字母或数字开头，其余字符只允许 ASCII 字母、数字和 `._-`，全名不超过 181 字节。内容可用中文。
 
-每个工作进程串行执行。每小时额度按派发轮次计算，补充和恢复也占额度。原生 CLI 默认每轮 120 分钟，人工审批等待另计，受限 `macos` 为 15 分钟。Linux 默认每轮 20 分钟、最多 40 次模型决策，常规检查命令限制为 125 秒。模型调用可能计费。用 `python3 -EsB bin/mail.py status DELIVERY_ID --watch` 查看状态变化和命令摘要，默认不输出任务正文或原始命令。
+每个工作进程串行执行。每小时额度按派发轮次计算，补充和恢复也占额度。原生 CLI 默认每轮 120 分钟，人工审批等待另计，受限 `macos` 为 15 分钟。Linux 默认每轮 20 分钟、最多 40 次模型决策，常规检查命令限制为 125 秒。模型调用可能计费。用 `./bin/agent-mail status DELIVERY_ID --watch` 查看状态变化和命令摘要，默认不输出任务正文或原始命令。
 
 检测到未知执行结果时，保留原任务并由 Host 先核实。强制终止进程或关机后无法保证立即清理，须独立核查临时进程、容器和预览资源。文字请求不能改变授权边界。
 
@@ -149,7 +155,7 @@ Linux 交付文件须直接放在输出目录。文件名用 ASCII 字母或数�
 
 [Cloudflare Worker 示例](examples/worker-preview/README.md)提供一个可独立安装的静态预览驱动。它运行在 Host，插件不内置任何业务任务或服务商凭据。
 
-当服务商的登录只能留在 Host 时，可在 `preview_domain` 之外指定 `preview_driver`。它是 Host 私有、不可由 Cell 写入的 Python 脚本绝对路径。此模式只接受从 GitHub 匿名 HTTPS 取回的公开项目。可发布的是已核验提交中的原始 UTF-8 文件，最多 200 个、合计 1 MiB。模型只选相对路径，不能把任意命令、工作区改写的数据或云登录交给驱动。驱动作为可信后端独立运行。普通原生执行与 Mac 临时部署均不需要该脚本。
+当服务商的登录只能留在 Host 时，可在 `preview_domain` 之外指定 `preview_driver`。它是 Host 私有、不可由 Cell 写入的 Rust 可执行文件绝对路径。此模式只接受从 GitHub 匿名 HTTPS 取回的公开项目。可发布的是已核验提交中的原始 UTF-8 文件，最多 200 个、合计 1 MiB。模型只选相对路径，不能把任意命令、工作区改写的数据或云登录交给驱动。驱动作为可信后端独立运行。普通原生执行与 Mac 临时部署均不需要该驱动。
 
 驱动从标准输入读一份 JSON，标准输出只写一份 JSON。单项操作带有 `action` 和随机 `name`（`am-` 后接 20 位小写十六进制数）。驱动负责核实名称可用、持久保存资源归属并限制所有操作范围。
 

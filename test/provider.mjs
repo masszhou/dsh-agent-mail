@@ -57,15 +57,17 @@ async function serve(req,res) {
   const tools = body.tools.map(t => responses ? t : t.function).filter(t => t.name.startsWith('handoff_'))
   const submit = tools.find(t => t.name === 'handoff_submit')
   assert.deepEqual(Object.keys(submit.parameters.properties).sort(), ['context','target','task'])
-  assert.deepEqual(tools.map(t => t.name).sort(), ['handoff_delegate','handoff_history','handoff_probe','handoff_report','handoff_respond',
-    'handoff_retry','handoff_run','handoff_status','handoff_submit'])
+  assert.deepEqual(tools.map(t => t.name).sort(), ['handoff_delegate','handoff_history','handoff_inbox','handoff_probe','handoff_report','handoff_respond',
+    'handoff_retry','handoff_run','handoff_status','handoff_submit','handoff_work'])
   for (const [name, keys] of [['handoff_run',['plan','target']], ['handoff_report',['id','outcome']],
-    ['handoff_delegate',['bundle','context','grant','intent','parent','revision','target','task','window']],
+    ['handoff_delegate',['bundle','context','grant','intent','parent','resume','revision','target','task','window']],
+    ['handoff_work',['action','id','note']], ['handoff_inbox',['action','id','note','target']],
     ['handoff_history',['offset','target']], ['handoff_respond',['id','reply']]]) {
     const schema = tools.find(t => t.name === name).parameters
     assert.deepEqual(Object.keys(schema.properties).sort(), keys)
     assert.deepEqual([...(schema.required ?? [])].sort(), name === 'handoff_history' ? []
-      : keys.filter(k => !['bundle','revision','window','parent'].includes(k)))
+      : name === 'handoff_work' ? ['action','id'] : name === 'handoff_inbox' ? ['action']
+      : keys.filter(k => !['bundle','revision','window','parent','resume'].includes(k)))
     assert.equal(schema.additionalProperties, false)
     if (name === 'handoff_delegate') {
       const { type, pattern, description } = schema.properties.bundle

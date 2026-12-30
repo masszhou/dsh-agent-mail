@@ -1,7 +1,7 @@
 // From the repository root on macOS, compile with
 // scratch=$(mktemp -d)
 // xcrun swiftc -parse-as-library macos/{Model,Views,Review,Grants,Codex}.swift test/window_review.swift -o "$scratch/window-review"
-// Run "$scratch/window-review". The optional --synthetic-snapshot approve|deny|release
+// Run "$scratch/window-review". The optional --synthetic-snapshot approve|deny|release|custody
 // mode reads one fixture snapshot from stdin and writes one reply to stdout.
 // Nothing is sent to the Host and the actual App is never opened.
 import AppKit
@@ -93,11 +93,45 @@ private struct WindowReviewTests {
     @MainActor static func syntheticSnapshot() {
         do {
             let args=CommandLine.arguments
-            guard args.count==3,args[1]=="--synthetic-snapshot",["approve","deny","release"].contains(args[2]) else {
+            let toolActions=["new-tool","keep-tool","blocked-tool"]
+            guard args.count==3,args[1]=="--synthetic-snapshot",(["approve","deny","release","custody"]+toolActions).contains(args[2]) else {
                 throw CocoaError(.fileReadUnsupportedScheme)
             }
             let data=FileHandle.standardInput.readDataToEndOfFile()
             let snapshot=try JSONDecoder().decode(Snapshot.self,from:data)
+            if toolActions.contains(args[2]) {
+                guard snapshot.waiting>0,snapshot.candidates.count==1,let g=snapshot.candidates.first,
+                      let candidate=g.candidate,let current=g.bindings.first(where:{$0.alias==candidate.alias}) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                let buttons=Buttons()
+                var replies=[Object]()
+                let changes=ToolChangeCard(g:g,current:current,candidate:candidate,blocked:snapshot.changeBlocker(g)){replies.append($0)}
+                    .buttonStyle(ProbeStyle(buttons:buttons)).frame(width:700)
+                let view=NSHostingView(rootView:changes)
+                view.frame=NSRect(origin:.zero,size:view.fittingSize)
+                view.layoutSubtreeIfNeeded()
+                guard replies.isEmpty,view.window==nil,buttons.cancel != nil else {throw CocoaError(.fileReadCorruptFile)}
+                if args[2]=="blocked-tool" {
+                    guard buttons.approve==nil,snapshot.changeBlocker(g) != nil else {throw CocoaError(.fileReadCorruptFile)}
+                    FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject:["blocked":true]))
+                    return
+                }
+                guard let approve=buttons.approve else {throw CocoaError(.fileReadCorruptFile)}
+                if args[2]=="new-tool" {approve()} else {buttons.cancel?()}
+                guard replies.count==1 else {throw CocoaError(.fileReadCorruptFile)}
+                FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject:replies[0],options:.sortedKeys))
+                return
+            }
+            if args[2]=="custody" {
+                guard snapshot.jobs.count==1,let job=snapshot.jobs.first else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                let result:Object=["waiting":snapshot.waitingForCell, "caption":job.caption,
+                    "epoch":job.work?.epoch ?? 0, "claimed":job.work?.claimed ?? false, "cache":job.detailRevision]
+                FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject:result,options:.sortedKeys))
+                return
+            }
             if args[2]=="release" {
                 let eligible=snapshot.warnings.filter{$0.releaseRequest != nil}
                 guard eligible.count==1,let w=eligible.first,let result=release(w).first else {
@@ -112,7 +146,7 @@ private struct WindowReviewTests {
             let result=try press(r,g,approvalAvailable:true,deny:args[2]=="deny",snapshot:snapshot)
             FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject:result,options:.sortedKeys))
         } catch {
-            FileHandle.standardError.write(Data("Expected one synthetic window review and approve|deny|release.\n".utf8))
+            FileHandle.standardError.write(Data("Expected one synthetic snapshot and approve|deny|release|custody.\n".utf8))
             exit(2)
         }
     }

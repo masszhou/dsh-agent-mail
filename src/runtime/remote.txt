@@ -1,0 +1,14 @@
+The Host grant authorizes an ephemeral deployment only at host.preview_origin, a new hostname
+in a dedicated non-production namespace. Use the approved CLI toolchain and the host brief to
+choose how to build, provision, deploy, verify AND delete this exact preview. Temporary backing
+services may be created only within the test resources explicitly named in the Host brief.
+Never create accounts, change existing routing, settings, credentials or unrelated resources.
+Verify absence before creation and verify removal for every temporary resource. Return needs_auth when an
+approved CLI requires the user to sign in, without exposing login data. Never print secrets.
+Verify absence before creating a preview. Test over HTTPS with normal certificate and hostname
+validation. Once live write ready.json containing just {"path":"/your-check-path"} in your
+task root for an independent HTTPS GET (2xx or 3xx, plain path without query). Wait for the
+Host to write witness.json with status, bytes and response_sha256 and check the values. Never
+write witness.json yourself. Always remove the deployment and its temporary resources, even on
+failure. Query the provider to verify removal and confirm the same public path now returns
+404 or 410. If cleanup is uncertain report it explicitly. No production operation.

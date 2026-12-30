@@ -2,14 +2,70 @@ import SwiftUI
 import AppKit
 import UserNotifications
 
+struct WorkItem: Decodable, Identifiable {
+    let id, latest, target, goal, status, updated: String
+    let spent, budget, turns: Int
+    let recovery: String?
+    let epoch: Int?
+    let claimed: Bool?
+
+    var title: String {
+        switch status {
+        case "accepted": return "已接收"
+        case "running","dispatching": return "执行中"
+        case "waiting_cell": return "等待 DSH 补充"
+        case "review": return "待 DSH 复核"
+        case "accepted_result": return "DSH 已签收"
+        case "changes_requested": return "DSH 请求修改"
+        case "assigned": return claimed==true ? "DSH 已认领" : "待 DSH 认领"
+        case "cell_replied": return "DSH 已回复"
+        case "completed","closed": return "已结束"
+        case "needs_decision": return "待本人处理"
+        case "budget": return "待追加预算"
+        case "unknown": return "执行结果待核实"
+        case "cancelled": return "已取消"
+        case "blocked": return "未完成"
+        case "failed": return "失败"
+        case "expired": return "已过期"
+        default: return status
+        }
+    }
+    static func interval(_ seconds:Int) -> String {
+        let n=max(0,seconds)
+        if n<60 {return "\(n) 秒"}
+        if n%60==0 {return "\(n/60) 分钟"}
+        return "\(n/60) 分 \(n%60) 秒"
+    }
+    var budgetText:String {Self.interval(spent)+" / "+Self.interval(budget)}
+}
+
 struct Job: Decodable, Identifiable {
     let id, goal, project, target, state, code, updated, started, summary, revision, trace: String
     let steps, errors, seq: Int
     let report, delivery: Bool
+    let work: WorkItem?
+    let host_request: Bool?
     var live: Bool { ["accepted","dispatching","running"].contains(state) }
     var paused: Bool { state == "needs_decision" }
+    var waitingForCell: Bool { ["HOST_DELEGATED","CELL_INPUT_REQUIRED","CELL_CHECK_REQUIRED"].contains(code) }
+    // Work can change hands more than once in the same timestamp tick.
+    var detailRevision: String {
+        let fields=[id,String(seq),work?.status ?? "",work?.updated ?? "",work?.latest ?? "",String(work?.epoch ?? 0)]
+        return fields.joined(separator:".")
+    }
     var name: String { project.isEmpty ? target : project }
     var caption: String {
+        if host_request==true {
+            if code=="CELL_REPLIED" {return "DSH 已回复"}
+            return work?.claimed==true ? "DSH 已认领" : "待 DSH 认领"
+        }
+        if work?.latest==id && work?.status=="accepted_result" {return "DSH 已签收"}
+        if work?.latest==id && work?.status=="changes_requested" {return "DSH 请求修改"}
+        if code=="BUDGET_REQUIRED" {return "待追加预算"}
+        if code=="WAITING_CAPACITY" {return "等待可用额度"}
+        if code=="AGENT_INCOMPLETE" {return "部分完成"}
+        if code=="CELL_INPUT_REQUIRED" || code=="CELL_CHECK_REQUIRED" {return "等待 DSH"}
+        if code=="EXEC_UNCERTAIN" || code.hasPrefix("INTERRUPTED") {return "中断待核实"}
         switch state {
         case "completed": return code == "AGENT_DELIVERED" ? "已交付" : "已完成"
         case "unknown": return "需核实"
@@ -25,7 +81,11 @@ struct Job: Decodable, Identifiable {
         default: return "失败"
         }
     }
-    var color: Color { state=="completed" ? .sea : (live ? .blue : .amber) }
+    var color: Color {
+        if host_request==true {return code=="CELL_REPLIED" ? .sea:.blue}
+        if work?.latest==id && work?.status=="changes_requested" {return .amber}
+        return state=="completed" ? .sea : (live ? .blue : .amber)
+    }
 }
 struct Step: Decodable {
     let action, program, output, digest: String
@@ -34,6 +94,8 @@ struct Step: Decodable {
 struct Entry: Decodable {
     let stamp, code: String
     let permitted_tools:[String]?
+    let note:String?
+    let generation:Int?
     var title:String {
         ["TASK_TASK":"已批准本次任务","TASK_PROJECT":"已记住项目许可","TASK_PROJECT_ALLOWED":"沿用项目许可",
          "TASK_DENY":"已拒绝委托","TOOL_DENY":"已拒绝工具","TOKEN_DENY":"已拒绝令牌",
@@ -52,7 +114,16 @@ struct Entry: Decodable {
          "AUTO_REVIEW_APPROVED":"Codex 自动审阅通过","AUTO_REVIEW_DENIED":"Codex 自动审阅拒绝",
          "WAITING_TOKEN":"等待凭据许可","WAITING_TOOL":"等待工具许可","WAITING_CODEX":"等待命令许可",
          "HOST_CONTINUING":"授权审阅结束","ACCEPTED":"Host 已接收",
-         "AWAITING_APPROVAL":"等待任务授权","DISPATCHING":"启动独立会话","OPERATOR_STARTED":"Host Codex 已启动",
+         "AWAITING_APPROVAL":"等待任务授权","DISPATCHING":"准备运维会话","OPERATOR_STARTED":"Host Codex 已启动",
+         "BUDGET_REQUIRED":"累计执行时间已用完，等待本人追加","CELL_INPUT_REQUIRED":"等待 DSH 补充信息",
+         "WAITING_CAPACITY":"本小时执行额度已用完，等待可用额度",
+         "CELL_RESPONDED":"DSH 已回复","OWNER_TRANSFERRED":"进度接收会话已切换",
+         "HOST_DELEGATED":"Host 已向 DSH 发起委托","CELL_REPLIED":"DSH 已回复",
+         "accepted_result":"DSH 已签收","changes_requested":"DSH 请求修改",
+         "HOST_PHASE_FAULT":"Host 阶段错误",
+         "RUNTIME_ARMED":"已登记本轮执行，结果尚未确认",
+         "RUNTIME_TRACE_VERIFIED":"本轮回执与命令记录匹配",
+         "RUNTIME_UNCERTAIN":"本轮执行证据待核实，请勿重复执行",
          "HOST_HTTPS_VERIFIED":"Host 已独立验证 HTTPS","HOST_WORKSPACE_REMOVED":"临时工作目录已删除",
          "HOST_STAGE_REMOVED":"预览入口已关闭","HOST_CLI_VERIFIED":"最终检查退出码为 0",
          "AGENT_INCOMPLETE":"已返回部分执行记录，任务未完成","AGENT_EXECUTED":"已返回执行报告","AGENT_DELIVERED":"已返回执行报告和制品",
@@ -117,12 +188,24 @@ struct ToolBinding: Decodable, Identifiable {
         String(reference.dropFirst(5)).replacingOccurrences(of:"/",with:"  ›  ")
     }
 }
+struct ToolCandidate: Decodable, Identifiable {
+    let id, alias, original, executable, identity, sha256: String
+    func decision(_ g:Grant,approve:Bool)->[String:Any] {
+        var result:[String:Any]=["action":approve ? "replace_tool":"discard_tool",
+            "target":g.target,"grant":g.id,"alias":alias,"candidate":id]
+        if approve {result["confirm"]=true}
+        return result
+    }
+}
 struct Grant: Decodable, Identifiable {
     let id, project, target, runtime, scope, brief, domain, review: String
     let managed, remember: Bool
+    let inactive_reason: String?
     let staging, remote, report, mcp: Bool?
     let ref, repository, tracking, share: String?
     let bindings: [ToolBinding]
+    let candidate: ToolCandidate?
+    let candidate_issue: Bool?
     let window:Policy?
     let window_task:Bool?
     let window_brief:String?
@@ -149,6 +232,7 @@ struct Grant: Decodable, Identifiable {
         remember || window_task==true || bindings.contains{$0.trusted==true || $0.window_tool==true}
     }
     var environment: String {
+        if inactive_reason != nil {return "工具待迁移"}
         if managed { return "受管静态预览" }
         if remote==true { return "独立远程预览" }
         return staging==true ? "本机 HTTPS" : "检查与构建"
@@ -242,6 +326,22 @@ struct TestWindow:Decodable,Identifiable,Equatable {
     }
     var noticeID:String { "window-"+id+"-"+state }
 }
+struct GrantIssue: Decodable {
+    let target,code:String
+    var description:String {
+        let reason:String
+        switch code {
+        case "GRANT_FILE": reason="无法读取授权文件，请核查文件归属及权限"
+        case "GRANT_FORMAT": reason="授权记录格式异常，请核查记录及版本"
+        case "GRANT_POLICY": reason="项目、工具或操作范围无效，请核对本机配置"
+        case "GRANT_CONFLICT": reason="授权名称、路由或计划冲突，请检查重复配置"
+        default: reason="请检查本机授权配置"
+        }
+        let label=target=="?" ? "未识别的目标" : target
+        return "\(label) 已停用。\(reason)。\n\(code)"
+    }
+}
+
 struct Snapshot: Decodable {
     let online, integrated: Bool
     let cleanup:Int?
@@ -251,11 +351,30 @@ struct Snapshot: Decodable {
     let grants: [Grant]
     let pending: [Request]
     let windows:[TestWindow]
+    var grant_issues:[GrantIssue]? = nil
+    var grantIssues:[GrantIssue] {grant_issues ?? []}
     var warnings:[TestWindow] {
         windows.filter{["failed","unknown"].contains($0.state) || (!online && $0.expired)}
     }
-    var waiting: Int { pending.count + jobs.filter(\.paused).count + warnings.count }
+    var candidates: [Grant] { grants.filter{$0.candidate != nil} }
+    var waiting: Int { pending.count + jobs.filter(\.paused).count + warnings.count + candidates.count }
+    func changeBlocker(_ g:Grant)->String? {
+        if !integrated {return "App 和 Host 版本不匹配。请完成升级后再更换程序。"}
+        if let w=windows.first(where:{$0.target==g.target && !["closed","released_unverified"].contains($0.state)}) {
+            return "窗口 "+String(w.id.prefix(8))+" 尚未结束，需先核实回收。当前程序和授权保持不变。"
+        }
+        if jobs.contains(where:{$0.target==g.target && ($0.live || $0.paused || ($0.waitingForCell && $0.host_request != true))}) {
+            return "此目标还有委托在执行或等待答复。委托结束后才可更换程序。"
+        }
+        return nil
+    }
     var active: [Job] { jobs.filter(\.live) }
+    var waitingForCell: Bool { jobs.contains(where: \.waitingForCell) }
+    var workerSummary: String {
+        if !online {return "服务已停止"}
+        if !active.isEmpty {return "服务运行中 · 忙碌"}
+        return waitingForCell ? "服务运行中 · 等待 DSH" : "服务运行中 · 空闲"
+    }
     var executing: Int { jobs.filter {["running","dispatching"].contains($0.state)}.count }
     static let empty = Snapshot(online:false,integrated:false,cleanup:nil,codex:nil,version:"—",jobs:[],grants:[],pending:[],windows:[])
 }
@@ -300,12 +419,26 @@ struct LocalIssue: LocalizedError {
         case "CLI_NOT_FOUND":return "在系统和 Homebrew 路径中未找到此工具。可以点「选择」指定路径。"
         case "INVALID": return "输入不符合要求，请检查必填项。"
         case "UNAVAILABLE": return "本机操作未完成。请检查信箱、服务版本和权限。"
+        case "VERSION_MISMATCH": return "App 与 Host 版本不匹配。请完成升级后再审批。"
+        case "BAD_DIGEST": return "执行报告与回执的校验值不符，已停止显示。"
+        case "PENDING_WORK": return "还有委托正在处理或等待补充，请完成后再停止。"
+        case "WORK_CONTROL_UNCONFIRMED": return "DSH 的认领、回复或签收缺少对应回执。请先核对事项记录，避免重复提交。"
+        case "UNEXPECTED_SERVICE": return "服务路径或身份不匹配，未更改后台。"
+        case "CLI_CHANGED": return "授权工具已变化。请核对可执行文件和项目绑定。"
+        case "CANDIDATE_EXISTS": return "此目标已有候选程序。请到「待处理」核对或取消更换。"
+        case "WINDOW_EXPIRED": return "本次窗口已经到期，请核对回收记录。"
+        case "CREDENTIAL_MANAGER","OP_CLI": return "无法调用凭据管理工具。请检查 1Password 和 op CLI。"
         case "DENIED": return "此操作超出当前授权范围。"
         default: return "无法读取本机服务。请确认 Agent Mail 后台已安装。"
         }
     }
 }
 enum Bridge {
+    static let executable=Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/agent-mail")
+    static var signature:String {
+        Bundle.main.object(forInfoDictionaryKey:"AgentMailSignature") as? String == "certificate"
+            ? "证书签名" : "本地临时签名"
+    }
     static var root:URL {
         #if TESTING
         if let p=ProcessInfo.processInfo.environment["AM_TEST_ROOT"] {return URL(fileURLWithPath:p)}
@@ -315,16 +448,20 @@ enum Bridge {
     static func send<T:Decodable>(_ args:[String:Any], _ done:@escaping (Result<T,Error>)->Void) {
         DispatchQueue.global(qos:.userInitiated).async {
             let result=Result<T,Error> {
-                let script=Bundle.main.resourceURL!.appendingPathComponent("macos/bridge.py")
-                guard let python=["/opt/homebrew/bin/python3","/usr/local/bin/python3","/usr/bin/python3"]
-                        .first(where:{FileManager.default.isExecutableFile(atPath:$0)}) else {throw LocalIssue(code:"PYTHON")}
+                guard FileManager.default.isExecutableFile(atPath:executable.path) else {throw LocalIssue(code:"UNAVAILABLE")}
                 let p=Process(), input=Pipe(), out=Pipe()
-                p.executableURL=URL(fileURLWithPath:python)
-                p.arguments=["-IB",script.path,root.path]
-                p.environment=["HOME":FileManager.default.homeDirectoryForCurrentUser.path,"PATH":"/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin","LANG":"en_US.UTF-8"]
-                p.currentDirectoryURL=script.deletingLastPathComponent()
+                p.executableURL=executable
+                p.arguments=["--root",root.path,"bridge"]
+                #if TESTING
+                let home=root.deletingLastPathComponent().path
+                #else
+                let home=FileManager.default.homeDirectoryForCurrentUser.path
+                #endif
+                p.environment=["HOME":home,"PATH":"/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin","LANG":"en_US.UTF-8"]
+                p.currentDirectoryURL=executable.deletingLastPathComponent()
                 p.standardInput=input; p.standardOutput=out; p.standardError=FileHandle.nullDevice
                 let payload=try JSONSerialization.data(withJSONObject:args)
+                guard payload.count<=131072 else {throw LocalIssue(code:"INVALID")}
                 try p.run()
                 try input.fileHandleForWriting.write(contentsOf:payload)
                 try input.fileHandleForWriting.close()
@@ -387,17 +524,22 @@ final class Model: ObservableObject {
             switch res {
             case .success(let value):
                 self.health=""
-                let waiting=Set(value.pending.map(\.id)+value.jobs.filter(\.paused).map{ $0.id+"-"+String($0.seq) }+value.warnings.map(\.noticeID))
+                let newCandidates=value.candidates.compactMap{$0.candidate?.id}
+                let waiting=Set(value.pending.map(\.id)+value.jobs.filter(\.paused).map{ $0.id+"-"+String($0.seq) }+value.warnings.map(\.noticeID)+newCandidates)
                 let ids=Set(value.jobs.map(\.id))
                 if self.previouslyLoaded {
                     if value.warnings.contains(where:{!self.seen.contains($0.noticeID)}) {
                         self.notice("Agent Mail · 请核实回收","临时资源可能仍在运行，请查看待处理。","approvals")
                     } else if value.pending.contains(where:{$0.kind=="credential" && !self.seen.contains($0.id)}) {
                         self.notice("Agent Mail · 请检查 1Password","打开待处理，核对需要更新或解锁的条目。","approvals")
+                    } else if newCandidates.contains(where:{!self.seen.contains($0)}) {
+                        self.notice("Agent Mail · 更换程序待确认","请在「待处理」核对新程序与现有授权范围。","approvals")
                     } else if !waiting.subtracting(self.seen).isEmpty {
                         self.notice("Agent Mail · 需要你确认","打开授权中心查看详情。","approvals")
-                    } else if !ids.subtracting(self.seen).isEmpty {
+                    } else if value.jobs.contains(where:{$0.host_request != true && !self.seen.contains($0.id)}) {
                         self.notice("Agent Mail · 收到委托","已收到新的 DSH 任务。","jobs")
+                    } else if self.snapshot.jobs.contains(where:{ j in j.code=="HOST_DELEGATED" && value.jobs.contains(where:{$0.id==j.id && $0.code=="CELL_REPLIED"}) }) {
+                        self.notice("Agent Mail · DSH 已回复","Host 发出的委托已收到回复。","jobs")
                     } else if self.snapshot.active.contains(where:{ j in value.jobs.contains(where:{$0.id==j.id && !$0.live && !$0.paused}) }) {
                         self.notice("Agent Mail · 任务已更新","请查看执行证据和回收状态。","jobs")
                     }
@@ -414,7 +556,8 @@ final class Model: ObservableObject {
     }
     func refreshDetail() {
         guard let id=selected,let job=snapshot.jobs.first(where:{$0.id==id}) else {return}
-        let key=id+"."+String(job.seq)+"."+String(snapshot.pending.filter{$0.job==id}.map(\.id).hashValue)
+        let requests=snapshot.pending.filter{$0.job==id}.map(\.id)
+        let key=job.detailRevision+"."+String(requests.hashValue)
         if key==lastSeq {return}
         lastSeq=key
         if detail?.id != id {detail=nil}
@@ -422,7 +565,7 @@ final class Model: ObservableObject {
             guard key==self.lastSeq else {return}
             switch res {
             case .success(let data): self.detail=data
-            case .failure: self.detail=nil; self.problem="未能核实此任务的执行记录。可刷新后重试。"
+            case .failure(let e): self.detail=nil; self.problem="未能核实此任务的执行记录。"+e.localizedDescription
             }
         }
     }

@@ -21,7 +21,7 @@ let { agent } = owner
 const exec = {agent,signal:AbortSignal.timeout(35000),callId:'plan-check',rootCallId:'plan-check'}
 const call = (name,args) => ctx.tools.get(name).execute(args,exec)
 const { plans:[plan], protocol } = await call('handoff_probe',{})
-assert([4,5].includes(protocol))
+assert.equal(protocol, 6)
 const sent = await call('handoff_run',{target:plan.target,plan:plan.id})
 assert(sent.id && sent.jobId)
 async function collect(n,code) {

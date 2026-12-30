@@ -58,7 +58,7 @@ async function serve(req,res) {
   if (last.type === 'function_call_output') {
     const row = JSON.parse(typeof last.output === 'string' ? last.output : last.output[0].text)
     if (row.protocol) {
-      assert([4,5].includes(row.protocol))
+      assert.equal(row.protocol, 6)
       assert.equal(row.plans.length,0)
       assert(row.grants.length)
       probes++

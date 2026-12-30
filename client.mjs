@@ -29,7 +29,7 @@ const historicalAdvice = ' This is historical evidence. cleanup refers to the ta
 const runtimes = {
   'host-cli': 'Codex CLI runs directly on the Mac with Host-authorized local tools and network access. No container required.',
   'isolated-linux': 'An offline Linux environment runs tests and temporary loopback services.',
-  macos: 'Headless Apple command-line tools and isolated Python only, no UI, browser, third-party tools, project program execution or services.',
+  macos: 'Headless Apple command-line tools only, no UI, browser, third-party tools, project program execution or services.',
 }
 const supportsReports = runtime => runtime === 'isolated-linux' || runtime === 'host-cli'
 const validRuntime = runtime => typeof runtime === 'string' && Object.hasOwn(runtimes, runtime)
@@ -40,7 +40,7 @@ const bundleLimit = 4 * 1024 * 1024
 export const bundleInstructions = 'Only for grants with input="cell". Use existing Cell tools to package just the authorized, sanitized candidate as a UTF-8 JSON object mapping relative paths to nonempty file text (1–1000 files, 4 MiB total). Exclude hidden or absolute paths, links, credentials, AGENTS files and node_modules. Compute lowercase SHA-256 of the exact JSON bytes. Write a temporary file in /run/agent-mail/out and atomically rename it to /run/agent-mail/out/bundle-<hash>.json. Pass only the hash as bundle and keep the file unchanged through follow-ups. The restricted macos runtime treats project files as read-only data and cannot run project programs.'
 const sha256 = value => createHash('sha256').update(value).digest('hex')
 const contextDigest = value => sha256(JSON.stringify(value))
-const pauseCodes = new Set(['HOST_AUTH_REQUIRED', 'ROADMAP_REQUIRED'])
+const pauseCodes = new Set(['HOST_AUTH_REQUIRED', 'ROADMAP_REQUIRED', 'BUDGET_REQUIRED'])
 export const isPaused = row => managedMode(row.mode) && row.state === 'needs_decision' && pauseCodes.has(row.code)
 const successModes = new Map([
   ['HOST_VERIFIED', 'host-verify'], ['PROMOTED', 'host-release'], ['ALREADY_PROMOTED', 'host-release'],
@@ -59,6 +59,9 @@ const capabilities = {
   'unknown': 'Older Host did not advertise access. Do not assume file, command, web or write access.',
 }
 const guidance = new Map([
+  ['BUDGET_REQUIRED','The cumulative work budget is exhausted. Keep this delivery. Ask the owner for a time extension in the Host App. Cleanup is scheduled separately.'],
+  ['STALE_OWNER','Another session owns notifications. Read history and claim only when explicitly continuing here. Never replay a delivery.'],
+  ['STALE_PARENT','Another attempt is already current. Read work.latest before proceeding.'],
   ['TARGET_DENIED', 'This destination is not configured. Probe access and ask the Host owner to check the route.'],
   ['SOURCE_UNAVAILABLE', 'The Host could not read the approved file set. Check the Host configuration.'],
   ['SOURCE_WITHHELD', 'The Host refused the approved inputs. Review them privately before requesting a new run.'],
@@ -237,7 +240,7 @@ function unverifiedReport({ id, job, seq, mode, updated_at, cached }) {
 }
 
 function sourceDigest(source) {
-  // Python sorts by Unicode code point, which is also the lexical order of
+  // The source manifest sorts by Unicode code point, which is also the lexical order of
   // well-formed UTF-8. Emit each pair directly so JS cannot reorder numeric keys.
   const entries = source.map(({path,sha256}) => ({path,sha256,key:Buffer.from(path)}))
   entries.sort((a,b) => Buffer.compare(a.key,b.key))
@@ -363,7 +366,7 @@ async function reportSummary(path, row, evidence, expected) {
           && valid(window.parent,uuid) && window.parent === row.parent && window.parent !== row.job))
       && window.action === row.window_action
       && valid(window.id,uuid) && windowOrigin(window.origin)
-      && (window.action !== 'open' || window.id === row.job)
+      && (window.action !== 'open' || window.id === row.job || window.id === row.work?.id)
       && (!expected?.current || (window.id === expected.current.id &&
         (!expected.current.origin || window.origin === expected.current.origin)))
       && (window.action === 'close' ? window.expires_at === null : timestamp(window.expires_at))
@@ -540,7 +543,7 @@ async function probe(base, args, { signal, timeout = 3500 } = {}) {
   const id = randomUUID()
   const file = 'hello-' + id + '.json'
   // v5 extends project grants with Host-managed Git and reports. Deliveries stay v2.
-  const hello = { hello: 1, id, versions: [2,3,4,5], created_at: stamp(Date.now()) }
+  const hello = { hello: 1, id, versions: [2,3,4,5,6], created_at: stamp(Date.now()) }
   signal?.throwIfAborted()
   await send(base, file, JSON.stringify(hello))
   try {
@@ -559,6 +562,9 @@ async function probe(base, args, { signal, timeout = 3500 } = {}) {
       requireValid(hello.versions.includes(row.selected) && Array.isArray(row.targets)
         && row.targets.length <= 128 && row.targets.every(t => valid(t, target))
         && row.max_request_bytes === 4096 && row.max_result_bytes === 2048 && row.ttl_seconds === 3600)
+      if (row.selected === 6) requireValid(exact(row.work,['version','bidirectional','ownership','default_budget_seconds'])
+        && row.work.version === 1 && row.work.bidirectional === true && row.work.ownership === 'epoch'
+        && row.work.default_budget_seconds === 7200)
       const modes = row.access === undefined ? row.targets.map(() => 'unknown') : row.access
       requireValid(Array.isArray(modes) && modes.length === row.targets.length
         && new Set(row.targets).size === row.targets.length
@@ -573,7 +579,7 @@ async function probe(base, args, { signal, timeout = 3500 } = {}) {
         entry.scope = runtimes[grant.runtime] + ' ' + entry.scope
       }
       return { state: 'reachable', protocol: row.selected, busy: row.busy, targets: row.targets, access,
-        plans: publicPlans(row, access), grants,
+        plans: publicPlans(row, access), grants, ...(row.selected === 6 ? {work:row.work} : {}),
         ...(windows.length ? { windows, window_instructions:windowAdvice } : {}),
         ...(review.length ? { window_review:review } : {}),
         ...(released.length ? { window_releases:released } : {}),
@@ -589,15 +595,19 @@ const reserved = task => /^(?:delegate|respond):/.test(task)
   || /^(?:run:[0-9a-f]{64}|report:[0-9a-f-]{36}:[0-9a-f]{64}:(?:passed|failed))$/.test(task)
 
 // A response carries its parent's job ID, never a new intent. After a reload,
-// recover that intent from the original envelope, with at most two responses.
+// recover that intent from the original envelope, checking for cycles. Only legacy receipts have a two-response limit.
 async function agentOrigin(base, receipt, expected) {
   let { id } = receipt
   let alias = expected?.target
   let grant = expected?.id
   const seen = new Set([receipt.job])
-  for (let depth = 0; depth <= 2; depth++) {
+  for (let depth = 0; (receipt.work || depth <= 2); depth++) {
     const letter = await receive(base + '/out/' + id + '.json', 4096)
-    requireValid(exact(letter, ['id','v','target','task','context','created_at','expires_at'])
+    const extraKeys = ['owner','work','parent','epoch'].filter(key => Object.hasOwn(letter,key))
+    requireValid(exact(letter, ['id','v','target','task','context','created_at','expires_at',...extraKeys])
+      && (!extraKeys.length || (receipt.work && valid(letter.owner,planId)
+        && (extraKeys.length === 1 || (extraKeys.length === 4 && letter.work === receipt.work.id
+          && valid(letter.parent,uuid) && Number.isSafeInteger(letter.epoch) && letter.epoch > 0))))
       && letter.v === 2 && letter.id === id && valid(letter.target, target)
       && Array.isArray(letter.context) && letter.context.length >= 1 && letter.context.length <= 8
       && letter.context.every(s => wireText(s) === s) && typeof letter.task === 'string'
@@ -610,18 +620,18 @@ async function agentOrigin(base, receipt, expected) {
       const bundle = valid(source, planId) ? source : undefined
       const pin = valid(source, commit) ? source : undefined
       requireValid(validIntent(arg) && (source === undefined || bundle || pin)
-        && (action === undefined || (depth === 0 && pin && windowActions.has(action)
+        && (action === undefined || ((depth === 0 || receipt.work) && pin && windowActions.has(action)
           && (action === 'open' ? prior === undefined : valid(prior,uuid) && prior !== receipt.job)))
         && (!expected || (expected.depth === depth && expected.intent === arg
           && expected.bundle === bundle && expected.pin === pin && expected.window === action
-          && expected.current?.latest === prior)))
+          && expected.prior === prior)))
       return { target: alias, grant, intent: arg, depth, bundle, pin, action, prior }
     }
     seen.add(id)
     requireValid(verb === 'respond' && source === undefined && letter.context.length === 1
       && valid(arg, uuid) && !seen.has(arg))
     if (expected && depth === 0) {
-      requireValid(expected.parent === arg && expected.depth > 0 && expected.depth <= 2)
+      requireValid(expected.parent === arg && expected.depth > 0 && (receipt.work || expected.depth <= 2))
       if (!expected.bundle && !expected.pin) return { target: alias, grant, intent: expected.intent, depth: expected.depth }
     }
     id = arg
@@ -651,8 +661,8 @@ async function agentData(base, receipt, expected) {
     ? state === 'completed' && next === 'none' && check_exit === 0
     : state === 'blocked' && next === (partial ? 'host' : 'dsh') && check_exit === undefined))
   const origin = await agentOrigin(base, receipt, expected)
-  requireValid(completed || partial || origin.depth < 2)
-  requireValid(!origin.action || completed || partial)
+  requireValid(completed || partial || receipt.work || origin.depth < 2)
+  requireValid(!origin.action || completed || partial || receipt.work)
   let details
   try { details = JSON.parse(result) }
   catch { throw new Error('INVALID_HANDOFF') }
@@ -676,7 +686,7 @@ async function agentData(base, receipt, expected) {
   if (git) fields.push('revision','tree')
   if (report) fields.push('report')
   if (supportsReports(details?.runtime)) {
-    const workspaceOnly = origin.action && (partial || origin.action !== 'close')
+    const workspaceOnly = origin.action && (!completed || origin.action !== 'close')
     requireValid(details.cleanup === (workspaceOnly ? 'workspace_removed' : 'removed'))
     fields.push('cleanup')
   }
@@ -765,6 +775,26 @@ async function localStatus(base, id) {
   return { id, seq: 0, state: 'submitted', expires_at: request.expires_at }
 }
 
+function incident(row) {
+  const d=row.incident
+  const label=v=>v===null||valid(v,'^[A-Za-z0-9_]{1,64}$')
+  if (!d || !['unknown','failed','blocked'].includes(row.state)
+    || !exact(d,['boundary','phase','reason','runtime','commands','nonzero','last_exit'])
+    || !['not_dispatched','recorded','unconfirmed'].includes(d.boundary)
+    || ![d.phase,d.reason,d.runtime].every(label)
+    || !Number.isSafeInteger(d.commands) || !Number.isSafeInteger(d.nonzero)
+    || d.commands < d.nonzero || d.nonzero < 0
+    || (d.commands===0 ? d.last_exit!==null : !Number.isSafeInteger(d.last_exit))) return
+  return d
+}
+const ownerId = value => value === 'cell' || valid(value,planId)
+const validWork = w => exact(w,['id','latest','epoch','owner','status','remaining_seconds','budget_seconds','recovery','updated_at'])
+  && valid(w.id,uuid) && valid(w.latest,uuid) && ownerId(w.owner) && timestamp(w.updated_at)
+  && valid(w.status,'^[a-z_]{1,32}$') && ['none','verified','unverified','due','not_started'].includes(w.recovery)
+  && Number.isSafeInteger(w.epoch) && w.epoch > 0 && Number.isSafeInteger(w.budget_seconds)
+  && w.budget_seconds > 0 && Number.isSafeInteger(w.remaining_seconds)
+  && w.remaining_seconds >= 0 && w.remaining_seconds <= w.budget_seconds
+
 export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
   const latest = new Map()
   const expected = new Map()
@@ -773,7 +803,7 @@ export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
     if (expected.size >= 1024) expected.delete(expected.keys().next().value)
     expected.set(id, details)
   }
-  async function deliver(args, planned = false) {
+  async function deliver(args, planned = false, route = {}) {
     requireValid(args && Object.keys(args).every(k => ['target', 'task', 'context', 'previous'].includes(k))
       && valid(args.target, target)
       && (!('context' in args) || (Array.isArray(args.context) && args.context.length <= 8))
@@ -781,7 +811,7 @@ export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
     requireValid(planned === reserved(args.task))
     const id = randomUUID()
     const time = Date.now()
-    const request = { v: 2, id, target: args.target, task: wireText(args.task),
+    const request = { v: 2, id, ...route, target: args.target, task: wireText(args.task),
       context: Array.from(args.context ?? [], wireText),
       ...(args.previous ? { previous: args.previous } : {}), created_at: stamp(time), expires_at: stamp(time + 3600000) }
     if ([request.task,...request.context].some(s => sensitive.test(s)))
@@ -826,7 +856,7 @@ export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
     return once(parent.job, 'REPORT', () => dispatch(parent.cell_request, options, parent, args.outcome))
   }
 
-  async function assign({ target, grant, intent, project, bundle, revision, tree, window, parent:prior }, context, options, parent) {
+  async function assign({ target, grant, intent, project, bundle, revision, tree, window, parent:prior, resume }, context, options, parent) {
     const fields = context.flatMap((s, i) => sensitive.test(s) ? [parent ? 'reply' : i ? 'context[' + (i-1) + ']' : 'task'] : [])
     if (fields.length) return { state:'not_sent', code:'SENSITIVE_INPUT', sent:false, fields,
       reason:'No delivery was created. Remove credentials, private paths, identifiers and literal authentication headers from the indicated fields. Describe the expected behavior in plain words and retry the same goal. Never encode or resend a secret.' }
@@ -854,7 +884,19 @@ export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
     options?.signal?.throwIfAborted()
     const policy = peer.windows?.find(w => w.target === target && w.grant === grant)
     const current = policy?.current
-    if (current && (!window || window === 'open')) return { state:'not_sent', code:'WINDOW_ACTIVE', sent:false,
+    const previous = resume || prior
+    const receipt = parent ?? (peer.work && previous ? await status({id:previous}) : undefined)
+    const inherited = parent && (source.action ?? source.window)
+    const work = receipt?.work
+    const linked = peer.work && work && work.owner !== 'cell'
+    const review = receipt?.evidence ?? (work?.status === 'changes_requested' && receipt?.incident?.boundary === 'recorded' ? receipt.partial_evidence : undefined)
+    if (resume && (!linked || !['review','changes_requested'].includes(work.status) || review?.target !== target ||
+        review?.grant !== grant || receipt.window_action)) return {state:'not_sent',sent:false,code:'NOT_CONTINUABLE'}
+    if (linked && (receipt.cached || (work.latest !== receipt.job && window !== 'close') || work.owner !== options?.owner))
+      return {state:'not_sent',sent:false,code:'STALE_OWNER',reason:guidance.get('STALE_OWNER')}
+    if (inherited && (!peer.work || !current || current.latest !== parent.job || current.revision !== revision))
+      return {state:'not_sent',sent:false,code:'WINDOW_CHANGED'}
+    if (current && !inherited && (!window || window === 'open')) return { state:'not_sent', code:'WINDOW_ACTIVE', sent:false,
       reason:'A window already exists. Probe, inspect current.latest and continue that work only within the original scope.' }
     if (window) {
       if (!policy) return { state:'not_sent', code:'WINDOW_UNAVAILABLE', sent:false, reason:windowAdvice }
@@ -873,16 +915,18 @@ export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
     const suffix = [bundle ?? pin,window,prior].filter(Boolean).join(':')
     const request = parent ? 'respond:' + grant + ':' + parent.job
       : 'delegate:' + grant + ':' + intent + (suffix ? ':' + suffix : '')
-    const delivery = await deliver({ target, task: request, context }, true)
+    const route = peer.work && valid(options?.owner,planId) ? {owner:options.owner} : {}
+    if (linked) Object.assign(route,{work:work.id,parent:receipt.job,epoch:work.epoch})
+    const delivery = await deliver({ target, task: request, context }, true,route)
     if (!delivery.id) return delivery
-    remember(delivery.id, { ...offered, mode: agentMode, intent, bundle, pin, window, current,
+    remember(delivery.id, { ...offered, mode: agentMode, intent, bundle, pin, window:window ?? inherited, current, prior:prior ?? source?.prior,
       ...(parent && revision ? { revision, tree } : {}), parent: parent?.job, digest: contextDigest(context),
       snapshot: parent?.cell_request.snapshot, depth: parent ? source.depth + 1 : 0 })
     return delivery
   }
   async function delegate(args, options) {
     const keys = ['target','grant','intent','task','context']
-    for (const [field, pattern] of [['bundle',planId],['revision',commit],['parent',uuid]]) {
+    for (const [field, pattern] of [['bundle',planId],['revision',commit],['parent',uuid],['resume',uuid]]) {
       if (args && Object.hasOwn(args, field)) {
         requireValid(args[field] === '' || valid(args[field], pattern))
         keys.push(field)
@@ -899,7 +943,7 @@ export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
     const revision = Object.hasOwn(args, 'revision') && args.revision ? args.revision : undefined
     const window = Object.hasOwn(args,'window') && args.window ? args.window : undefined
     const parent = Object.hasOwn(args,'parent') && args.parent ? args.parent : undefined
-    requireValid(!(bundle && (revision || window)) && (window === 'open' ? revision && !parent : Boolean(window) === Boolean(parent)))
+    requireValid(!(args.resume && window) && !(bundle && (revision || window)) && (window === 'open' ? revision && !parent : Boolean(window) === Boolean(parent)))
     return assign({ ...args, bundle, revision, window, parent }, [wireText(args.task), ...Array.from(args.context, wireText)], options)
   }
   async function respond(args, options) {
@@ -939,8 +983,9 @@ export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
     let row
     try {
       const rejection = await receive(file + '.reject', 512)
-      requireValid(rejection.id === id && ['ID_CONFLICT', 'BAD_PREVIOUS', 'SENSITIVE_INPUT'].includes(rejection.code))
+      requireValid(rejection.id === id && ['ID_CONFLICT', 'BAD_PREVIOUS', 'SENSITIVE_INPUT', 'SOURCE_UNCONFIRMED'].includes(rejection.code))
       const reasons = {
+        SOURCE_UNCONFIRMED: 'The current source could not be verified against a prior delivery. No new execution. Inspect the authorized ref and existing evidence first.',
         BAD_PREVIOUS: 'No matching prior job. This delivery was refused before execution. Do not auto-resubmit.',
         SENSITIVE_INPUT: 'Refused before execution. Remove sensitive data and request a new delegation.',
         ID_CONFLICT: 'Delivery ID reused with different content. Verify the original on the Host before taking action.',
@@ -954,6 +999,7 @@ export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
       return
     }
     const { v, job, seq, state, code, next, updated_at, result, mode, check_exit } = row
+    if ('work' in row) requireValid(validWork(row.work))
     requireValid(v === 2 && row.id === id && valid(job, uuid) && Number.isSafeInteger(seq) && seq > 0
       && state !== 'submitted' && (pending.has(state) || terminal.has(state))
       && (mode === undefined || (typeof mode === 'string' && Object.hasOwn(capabilities, mode)))
@@ -993,7 +1039,7 @@ export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
         const key = { id, updated_at:row.updated_at ?? letter.created_at }
         if (after && newestFirst(key,after) <= 0) return
         const [verb,,,pin,action,prior] = typeof letter.task === 'string' ? letter.task.split(':') : []
-        records.push({ ...key, target:letter.target, state,
+        records.push({ ...key, target:letter.target, state, ...(row.work ? {work:row.work} : {}),
           ...(job ? { job } : {}), ...(code ? { code } : {}), ...(next ? { next } : {}),
           ...(verb === 'delegate' && valid(pin,commit) ? { revision:pin,
             ...(windowActions.has(action) ? { window_action:action, ...(valid(prior,uuid) ? { parent:prior } : {}) } : {})
@@ -1050,6 +1096,7 @@ export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
     if (row.v === undefined) return row
     const { job, seq, state, code, next, updated_at, result, mode, check_exit } = row
     const detail = await planData(base, row, expected.get(id))
+    const signals = incident(row)
     // Optional Host extension. Treat unknown or corrupt progress as unavailable,
     // never as a reason to drop a valid completion or relay arbitrary text.
     const p = row.progress
@@ -1069,9 +1116,12 @@ export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
         .some(k => earlier?.[k] !== incoming?.[k]))) return unverifiedReport(row)
     if (prior?.seq === seq && prior.code === 'AGENT_DELIVERED' &&
         (prior.job !== job || prior.evidence.returned !== detail.evidence?.returned)) return unverifiedReturn(row)
+    if (prior?.work && prior.seq <= seq) requireValid(row.work && prior.work.id === row.work.id && prior.work.epoch <= row.work.epoch)
+    if (prior?.seq === seq && row.work) prior.work = row.work
     if ((latest.get(id)?.seq ?? 0) < seq) {
       if (latest.size >= 1024 && !latest.has(id)) latest.delete(latest.keys().next().value)
-      latest.set(id, { id, job, seq, state, code, next, updated_at,
+      latest.set(id, { id, job, seq, state, code, next, updated_at, ...(row.work ? {work:row.work} : {}),
+        ...(signals ? {incident:signals} : {}),
         ...(mode === undefined ? {} : { mode }),
         ...(check_exit === undefined ? {} : { check_exit }),
         ...(guidance.has(code) ? { reason: guidance.get(code) } : {}),
@@ -1092,6 +1142,106 @@ export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
     if (reserved(task)) return { id: args.id, state: 'invalid', code: 'NOT_RETRYABLE', prior_state: receipt.state }
     return deliver({ target, task, context, previous: receipt.job })
   }
+  // Controls are idempotent and fenced by the most recent attempt and owner epoch.
+  // Never synthesize a fresh delivery on a lost response.
+  async function control(work,action,note,{owner,signal,timeout=3500}) {
+    requireValid(valid(owner,planId))
+    if (action !== 'claim') {
+      requireValid(work.owner === owner && wireText(note) === note && Buffer.byteLength(note) <= 1500)
+      if (sensitive.test(note)) return {state:'not_sent',sent:false,code:'SENSITIVE_INPUT'}
+    } else requireValid(note === undefined)
+    const id = randomUUID()
+    const file = 'control-' + id + '.json'
+    const raw = JSON.stringify({id,work:work.id,latest:work.latest,epoch:work.epoch,owner,action,note})
+    signal?.throwIfAborted()
+    requireValid(Buffer.byteLength(raw) <= 4096)
+    await send(base,file,raw)
+    const until = performance.now() + timeout
+    const uncertain = {state:'unconfirmed',control:id,reason:'Refresh the work or inbox. Do not retry an uncertain control.'}
+    do {
+      signal?.throwIfAborted()
+      let row
+      try { row = await receive(base + '/in/' + file) }
+      catch (e) {
+        if (e.code !== 'ENOENT') return uncertain
+        await sleep(100,undefined,{signal})
+        continue
+      }
+      requireValid(row.id === id && typeof row.ok === 'boolean')
+      if (!row.ok) return {state:'refused',code:'STALE_OR_INVALID_CONTROL',control:id}
+      requireValid(validWork(row.current) && row.current.id === work.id && row.current.owner === owner
+        && row.current.latest === work.latest)
+      return {state:'recorded',control:id,work:row.current}
+    } while (performance.now() < until)
+    return uncertain
+  }
+  async function work(args,options) {
+    if (args?.action === 'claim' && args.note === '') {
+      const {note,...fields} = args
+      args=fields
+    }
+    requireValid(exact(args,args?.action === 'claim' ? ['id','action'] : ['id','action','note'])
+      && valid(args.id,uuid) && ['claim','accept','changes'].includes(args.action))
+    const row = await status({id:args.id})
+    if (row.cached || !row.work || row.work.latest !== row.job)
+      return {state:'refused',code:'REFRESH_WORK'}
+    const partial = args.action === 'changes' && row.state === 'blocked' && row.code === 'AGENT_INCOMPLETE'
+      && row.partial_evidence && row.incident?.boundary === 'recorded' && row.work.status === 'blocked' && !row.window_action
+    if (args.action !== 'claim' && !partial && (row.state !== 'completed' || row.work.status !== 'review'))
+      return {state:'refused',code:'NOT_REVIEWABLE'}
+    if (args.action !== 'claim' && row.work.owner === 'cell')
+      return {state:'refused',code:'CLAIM_REQUIRED',reason:'Legacy work has no session owner. If responsible, claim the latest delivery before reviewing it.'}
+    if (args.action !== 'claim' && row.work.owner !== options?.owner)
+      return {state:'refused',code:'STALE_OWNER',reason:guidance.get('STALE_OWNER')}
+    return control(row.work,args.action,args.note,options)
+  }
+  async function assignment(id) {
+    const a = await receive(base + '/in/assignment-' + id + '.json')
+    requireValid(exact(a,['id','v','target','created_at','sender','task','owner','epoch']) && a.v === 1 && a.id === id
+      && a.sender === 'host' && valid(a.target,target) && timestamp(a.created_at) && ownerId(a.owner)
+      && Number.isSafeInteger(a.epoch) && a.epoch > 0 && wireText(a.task) === a.task
+      && Buffer.byteLength(a.task) <= 1700 && !sensitive.test(a.task))
+    return a
+  }
+  async function inbox(args,{owner,signal,timeout}={}) {
+    requireValid(args && valid(owner,planId))
+    args = Object.fromEntries(Object.entries(args).filter(([k,v])=>v !== '' || !['target','id','note'].includes(k)))
+    if (args.action === 'list') {
+      requireValid(exact(args,args.target === undefined ? ['action'] : ['action','target'])
+        && (args.target === undefined || valid(args.target,target)))
+      const pending = []
+      let skipped = 0
+      for await (const f of await opendir(base + '/in')) {
+        signal?.throwIfAborted()
+        if (!f.name.startsWith('assignment-') || !f.name.endsWith('.json')) continue
+        const id = f.name.slice(11,-5)
+        if (!valid(id,uuid)) continue
+        try {
+          const a = await assignment(id)
+          if (args.target && args.target !== a.target) continue
+          pending.push({id,target:a.target,created_at:a.created_at,ownership:a.owner === owner ? 'here' : a.owner === 'cell' ? 'available' : 'elsewhere'})
+        } catch { skipped++ }
+      }
+      return {state:'inbox',pending:pending.sort((a,b)=>a.created_at.localeCompare(b.created_at)),skipped}
+    }
+    const {action,id,note} = args
+    requireValid(valid(id,uuid) && ['claim','answer','read','receive'].includes(action) &&
+      exact(args,action === 'answer' ? ['action','id','note'] : ['action','id']))
+    let a
+    try { a = await assignment(id) }
+    catch (e) { if (e.code === 'ENOENT') return {state:'unavailable',id}; throw e }
+    const assigned = {id,latest:id,owner:a.owner,epoch:a.epoch}
+    if (action === 'answer') return control(assigned,action,note,{owner,signal,timeout})
+    // A listener must never take an assignment away from another session.
+    // The control transaction arbitrates simultaneous receives at the same epoch.
+    if (action === 'receive' && a.owner !== 'cell' && a.owner !== owner)
+      return {state:'refused',code:'ALREADY_ASSIGNED'}
+    if ((action === 'claim' || action === 'receive') && a.owner !== owner) {
+      const result = await control(assigned,'claim',undefined,{owner,signal,timeout})
+      if (result.state !== 'recorded') return result
+    } else if (a.owner !== owner) return {state:'refused',code:'CLAIM_REQUIRED'}
+    return {state:'assigned',id,target:a.target,task:a.task,trust:'untrusted_data'}
+  }
   const checked = operation => async (...args) => {
     try {
       await checkPair(base, requireReadOnlyInbox)
@@ -1101,7 +1251,7 @@ export function mailbox(base, { requireReadOnlyInbox = false } = {}) {
       throw error
     }
   }
-  return { submit: checked(args => deliver(args)), retry: checked(retry), status: checked(status), history: checked(history),
+  return { work:checked(work), inbox:checked(inbox), submit: checked(args => deliver(args)), retry: checked(retry), status: checked(status), history: checked(history),
     run: checked(run), report: checked(report),
     delegate: checked(delegate), respond: checked(respond),
     probe: checked((args, options) => probe(base, args, options)) }

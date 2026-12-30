@@ -2,27 +2,27 @@
 
 [日常用法](README.md) · [项目授权](GRANTS.md) · [文件协议](PROTOCOL.md) · [隔离验证](VALIDATION.md)
 
-0.15.0 在 Mac 运行一个后台收件服务，在 DSH Cell 安装一个插件。两端沿用同一对目录，无需开放端口。首次安装只提供文字答复。Host 按[项目授权指南](GRANTS.md) 开放一次项目范围后，DSH 可持续委托不同任务，无需为每项任务设定命令、注册计划或手动转发。
+0.16.0 在 Mac 运行一个后台收件服务，在 DSH Cell 安装一个插件。两端沿用同一对目录，无需开放端口。首次安装只提供文字答复。Host 按[项目授权指南](GRANTS.md) 开放一次项目范围后，DSH 可持续委托不同任务，无需为每项任务设定命令、注册计划或手动转发。
 
 ## Mac
 
-使用 Python 3.11+ 和 Codex CLI 0.166.0。先确认本机 CLI 可以独立完成任务。此版本按实测的命令行参数和事件格式校验，升级 CLI 前要重新验证隔离。
-
-首次安装从可信、容器不可写的源码副本运行。插件市场只安装 DSH 端。请勿直接从容器可写的目录启动 Mac 程序。
+需要 macOS 14+、Xcode Command Line Tools、Rust 1.88+ 和已登录的 Codex CLI。以 CLI 0.166.0 为验收基线。Cell 插件只安装在 DSH，Mac 从可信、Cell 不可写的源码目录构建。
 
 ```sh
 umask 077
-root="$HOME/Library/Application Support/AgentMailbox"
-mkdir "$root" && mkdir "$root/bin" &&
-  install -m 600 host/*.py "$root/bin/" &&
-  install -m 600 compose.mail.yaml "$root/" &&
-  python3 -EsB "$root/bin/mail.py" init &&
-  python3 -EsB "$root/bin/mail.py" start
+build="$(mktemp -d)"
+./macos/build.sh "$build"
+app="$build/Agent Mail.app"
+host="$app/Contents/Helpers/agent-mail"
+"$host" install --app "$app" --check
+"$host" install --app "$app"
+cd "$HOME/runtime-services/agent-mail"
+./start.command
+./app.command
+./status.command
 ```
 
-初始化只运行一次。`start` 注册当前用户的 LaunchAgent，`stop` 卸载它。执行任务时才调用独立的 Codex CLI，无需打开桌面会话。`status` 显示 `loaded worker active` 表示服务运行中，`unloaded worker inactive` 表示已停用。前台调试可用 `serve`，Ctrl-C 停止。不要和后台服务同时运行。Host 未在线时普通任务仍可排队，默认投递有效期一小时。项目委托和计划在发送前需要实时探测。
-
-可选安装 [Agent Mail 菜单栏](macos/README.md)。保留原来的收件服务、启停命令和 Cell 挂载。构建 App 使用本机工具链。
+已有安装请用下方升级流程。`start` 注册本用户 LaunchAgent，`stop` 卸载它。菜单栏 App 可单独退出。信箱和历史在 `~/Library/Application Support/AgentMailbox`，启停和更新入口统一在 `~/runtime-services/agent-mail/`。不需要用户维护版本目录。Mac 不在线时，普通文字消息可排队，默认一小时内有效。需要项目授权的委托必须先完成实时探测。
 
 ## 故障追溯
 
@@ -30,11 +30,11 @@ mkdir "$root" && mkdir "$root/bin" &&
 
 ```sh
 cd "$HOME/Library/Application Support/AgentMailbox"
-python3 -EsB bin/mail.py diagnose
-python3 -EsB bin/mail.py diagnose JOB_ID --step 4
-python3 -EsB bin/mail.py diagnose JOB_ID --op 1
-python3 -EsB bin/mail.py diagnose JOB_ID --json
-python3 -EsB bin/mail.py diagnose --self-test
+./bin/agent-mail diagnose
+./bin/agent-mail diagnose JOB_ID --step 4
+./bin/agent-mail diagnose JOB_ID --op 1
+./bin/agent-mail diagnose JOB_ID --json
+./bin/agent-mail diagnose --self-test
 ```
 
 前四条只读历史。先看失败步骤和操作编号，再用 `--step` 查看该步记录的结构差异及行号。若显示 `Mentions`，可按提示查看较早一步捕获的脚本。文件被提及不证明执行时字节完全相同。旧任务仍可核对已有审计记录，不能补出未留存的源码。
@@ -54,29 +54,27 @@ Mac 本机只保留最近 30 笔有记录的委托的附加诊断，随新任务
 
 ## 升级和回退
 
-已有安装升级时保留现有挂载。以下命令供从源码安装的 Host 使用。如果安装由版本管理器维护，请用该管理器完成升级和回退，避免覆盖它的版本记录。
-
-1. 先暂停新投递，确认任务、审批和 Cell 会话均已空闲。先回收限时环境，核对 `doctor` 的 `outstanding_windows`。仅从 0.13.0、0.14.0、0.14.1、0.14.2 或 0.14.3 升到 0.15.0 时允许保留已失败、无待执行回收、原授权匹配且历史可核对的遗留窗口。升级不会关闭这些窗口，仍须申请并核实回收。回退不适用此例外。
-2. 在可信的 0.15.0 源码目录运行预检。预检可以在服务运行时执行。成功后停止服务，完整备份信箱。
-
-```sh
-python3 -EsB upgrade.py --check
-python3 -EsB "$HOME/Library/Application Support/AgentMailbox/bin/mail.py" stop
-```
-
-3. 更新 Host 代码、启动并检查状态。脚本保留原路由和执行历史，不重新初始化。
+1. 在 App 确认没有在执行、等审批或等补证的任务。退出菜单栏 App。在新版本源码目录构建，检查签名和版本。
+2. 预检通过后执行升级。升级器重新检查任务，保存原有代码和脚本，切换后台与 App。正在运行的后台会恢复运行。原信箱、历史、授权与未结责任保留。预检拒绝切换时先核对 `./check.command` 和未决事项，勿删除数据库或用旧备份覆盖。
+3. 在 DSH 从原索引更新，空闲时按提示重启。在新会话只执行 `handoff_probe`，核对协议 6、目标和授权。2–5 版客户端可用双方共有的旧能力。工作归属和主动来信需要版本 6。
 
 ```sh
-python3 -EsB upgrade.py
-python3 -EsB "$HOME/Library/Application Support/AgentMailbox/bin/mail.py" start
-python3 -EsB "$HOME/Library/Application Support/AgentMailbox/bin/mail.py" doctor
+umask 077
+build="$(mktemp -d)"
+./macos/build.sh "$build"
+app="$build/Agent Mail.app"
+host="$app/Contents/Helpers/agent-mail"
+"$host" upgrade --app "$app" --check
+"$host" upgrade --app "$app"
+cd "$HOME/runtime-services/agent-mail"
+./app.command
+./check.command
+./status.command
 ```
 
-4. 在 DSH 刷新原插件索引并更新「任务委托」，按提示重启。在新会话只执行 `handoff_probe`，核对 `protocol=5`、`access` 与 `grants`。需要限时保留时，另查 `windows`，使用两端都支持此能力的版本。授权为空时仍能协商 v5。旧会话可能缓存旧工具，勿用它重投。
+0.15.0 的原始代码摘要和入口须匹配才能直接迁移。旧 Python 预览驱动只保留记录，需独立迁移后再授权。[静态预览示例](examples/worker-preview/README.md) 提供可选的 Rust 版本。新后台无需旧解释器。
 
-**混用版本。** 新 Host 为旧客户端保留普通路由和双方支持的计划。新客户端连接旧 Host 时只能使用其实际公布的能力。v2 支持普通路由，v3 增加单次计划，持久项目委托需要双方支持 v4，Git、原生 CLI、独立报告和预发布需要 v5。旧客户端可能无法解读新模式的历史回执。不要把能力缺失解释为验证通过。
-
-**回退。** 先停止新投递，处理等待中的任务，在当前 Host 上撤销持久授权并移除已登记的单次计划。等后台把等待补充或补测的记录处理完毕，再停服备份。在同一份源码中运行 `python3 -EsB upgrade.py --rollback` 并重新启动。该命令只恢复 Host 代码。若旧版不支持现有路由或无法保留检查和委托证据，使用兼容版本。不要删除历史、授权文件或回执来绕过检查。
+若切换途中断电，可用同一候选的 `"$host" upgrade --recover-interrupted` 核对日志恢复。回退前停止新投递、处理完未结任务与资源。使用安装目录内的 `./rollback.command --check`、`./rollback.command`。回退仅恢复代码和入口。若上版为 Python，显式回退会恢复旧的运行要求。升级或回退均不会批准新的项目权限。
 
 ## Cell
 
@@ -93,14 +91,14 @@ python3 -EsB "$HOME/Library/Application Support/AgentMailbox/bin/mail.py" doctor
 
 1. DSH 先在 Cell 内完成能做的步骤。在已授权目标内，遇到容器无法完成的工作时，调用 `handoff_probe`，核对项目、运行环境和范围。
 2. 选择匹配的 `host-agent` 目标，用 `handoff_delegate` 发送自然语言目标和必要资料。Host 独立检查授权、按授权取源并选择检查命令。只做验证时用 `inspect`。经授权需要保留文件时用 `deliver`。
-3. DSH 保存投递编号 `id`。进度通知仅作提示。收到最终 jobs 通知后用 `handoff_status` 查询。遇到 `CELL_INPUT_REQUIRED`，在原范围内核实事实，再用 `handoff_respond` 回复一次。最多两轮补充。已回复时跟随 `continuation`，不要重发原任务。
+3. DSH 保存投递编号 `id`。进度通知仅作提示。收到最终 jobs 通知后用 `handoff_status` 查询。遇到 `CELL_INPUT_REQUIRED`，在原范围内核实事实，再用 `handoff_respond` 回复一次。v6 归属明确的委托按工作预算接续，旧客户端最多补充两轮。已回复时跟随 `continuation`，不要重发原任务。
 4. 收到 `AGENT_EXECUTED` 或 `AGENT_DELIVERED` 后核对 `evidence` 中的范围、快照和结论。后者额外提供文件摘要，文件保存在 Host 的 `private/deliveries/<job>/`。若有 `report_path`，按 `report_summary` 与报告核对源码、每项验收条件和资源回收。登录和产品决定交给本机可信流程。
 
 ### 运行环境
 
 | 选择 | 可以验证 | 限制 |
 | --- | --- | --- |
-| `host-cli` | 在 Mac 上直接使用已获准的命令行工具和网络。按授权从 Git 取源、准备环境、执行项目和部署，独立记录 HTTPS 证据 | 使用一次性工作区，单次 CLI 默认 120 分钟，运行中的人工审批另计。部署另需 `staging=true`。不会沿用桌面会话或自动获得云账户权限 |
+| `host-cli` | 在 Mac 上直接使用已获准的命令行工具和网络。按授权从 Git 取源、准备环境、执行项目和部署，独立记录 HTTPS 证据 | 按次重建工作副本，项目工具和工作记录长期保存。默认累计 120 分钟，运行中的人工审批另计。部署另需 `staging=true`。不会沿用桌面会话或自动获得云账户权限 |
 | `macos` | 在独立工作区读取项目副本，使用系统工具或自行编写的检查程序分析数据 | 项目副本只读。操作规则禁止执行或导入项目代码、启动服务或联网。仅临时目录可写，`deliver` 另开放输出目录。每次执行最多 15 分钟 |
 | `isolated-linux` | 在 Host 管理的一次性 Podman 容器里运行项目代码和测试，可使用回环地址及合成数据 | 必须预置固定镜像与依赖。非特权用户，无外网，不拉取镜像。只读挂载项目快照，容器在 `/work` 中处理可写副本。默认 2 CPU、2 GiB 内存、768 MiB 工作区、最多 40 步，执行时限 20 分钟 |
 
@@ -161,15 +159,15 @@ Mac 私有目录的 `route.json` 控制目标、CLI 路径和调用上限。默�
 只有需要同时接入多个 Cell 时才用。默认登录服务仍然只管一个信箱。为每个 Cell 分别初始化独立根目录、配置目标和限额，分别挂载各自的 in 与 out。两个根目录不能重叠。先确认没有其他进程服务这些信箱。以下命令使用两个已初始化的示例目录，在前台运行，按 Ctrl-C 停止。
 
 ```sh
-python3 -EsB "$HOME/Library/Application Support/AgentMailbox/bin/mail.py" --root "$HOME/mail-a" serve --also "$HOME/mail-b"
+"$HOME/Library/Application Support/AgentMailbox/bin/agent-mail" --root "$HOME/mail-a" serve --also "$HOME/mail-b"
 ```
 
-一个进程轮流取件，同一时刻只执行一项。执行期间也能响应其他信箱的探测。每个信箱独立去重、计限额和存储回执。等待额度的请求可能让其他请求先处理，投递顺序不保证执行顺序。各信箱共享进程、磁盘资源和 Host 登录账户，配额总和可能增加费用。遇到存储错误或配置冲突时需要检查整个进程。需要进程故障隔离时，分别启动不同根目录的服务。切勿将同一根目录交给两个进程。检查某个信箱时在命令中指定对应的 `--root`。
+同一进程为每个信箱建立独立工作线程和到期回收线程。执行期间也能响应其他信箱的探测。每个信箱独立去重、计限额和存储回执。等待额度的请求可能让其他请求先处理，投递顺序不保证执行顺序。各信箱共享进程、磁盘资源和 Host 登录账户，配额总和可能增加费用。遇到存储错误或配置冲突时需要检查整个进程。需要进程故障隔离时，分别启动不同根目录的服务。切勿将同一根目录交给两个进程。检查某个信箱时在命令中指定对应的 `--root`。
 
 ## 自检与备份
 
 ```sh
-python3 -EsB "$HOME/Library/Application Support/AgentMailbox/bin/mail.py" doctor
+"$HOME/Library/Application Support/AgentMailbox/bin/agent-mail" doctor
 ```
 
 这条命令只检查本地文件、锁和数据库，不启动服务、不提交任务、不读取正文用于展示。输出没有目录名、目标名、编号或任务内容。

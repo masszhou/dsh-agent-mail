@@ -16,7 +16,11 @@ struct Tray: View {
             HStack{
                 Label("\(model.snapshot.waiting) 待处理",systemImage:"checkmark.shield")
                 Spacer()
-                Text("\(model.snapshot.executing) 执行中")
+                if model.snapshot.executing==0 && model.snapshot.waitingForCell {
+                    Text("等待 DSH")
+                } else {
+                    Text("\(model.snapshot.executing) 执行中")
+                }
             }.font(.headline)
             if model.snapshot.waiting>0 {
                 Button {model.navigate(.approvals)} label: {Text("审阅请求").frame(maxWidth:.infinity)}

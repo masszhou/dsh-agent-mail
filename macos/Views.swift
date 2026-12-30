@@ -56,8 +56,9 @@ struct ShellView: View {
                             Image(systemName:p.icon).frame(width:18)
                             Text(p.rawValue)
                             Spacer()
-                            if p == .approvals && s.waiting>0 {
-                                Text(String(s.waiting)).font(.caption.bold()).foregroundStyle(.white)
+                            let count = p == .approvals ? s.waiting : (p == .grants ? s.grantIssues.count : 0)
+                            if count>0 {
+                                Text(String(count)).font(.caption.bold()).foregroundStyle(.white)
                                     .padding(.horizontal,7).padding(.vertical,2).background(Color.amber,in:Capsule())
                             }
                         }.font(.system(size:14,weight:model.page == p ? .semibold:.regular))
@@ -72,13 +73,13 @@ struct ShellView: View {
                     HStack {Text("Mac Host").font(.headline); Spacer()
                         Circle().fill(!model.health.isEmpty ? Color.amber : (s.online ? Color.sea:.secondary)).frame(width:8,height:8)
                     }
-                    Text(!model.health.isEmpty ? "无法连接" : s.online ? (s.active.isEmpty ? "服务运行中 · 空闲":"服务运行中 · 忙碌") : "服务已停止")
+                    Text(!model.health.isEmpty ? "无法连接" : s.workerSummary)
                         .font(.callout).foregroundStyle(.secondary)
                     Button {
                         if s.online {stop=true} else {model.invoke(["action":"start"])}
                     } label: {
                         Label(s.online ? "Stop":"Start",systemImage:s.online ? "stop.fill":"play.fill").frame(maxWidth:.infinity)
-                    }.disabled(model.busy || (s.online && !s.active.isEmpty) || !model.health.isEmpty || model.updated==nil)
+                    }.disabled(model.busy || (s.online && (!s.active.isEmpty || s.waitingForCell)) || !model.health.isEmpty || model.updated==nil || !s.integrated)
                         .controlSize(.large).help("只允许在空闲时停止后台")
                     let appVersion=Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "—"
                     Text("App \(appVersion) · Host \(s.version)").font(.caption).foregroundStyle(.secondary)
@@ -113,7 +114,10 @@ struct JobBrowser: View {
     @ObservedObject var model:Model
     var jobs:[Job] {
         let q=model.search.trimmingCharacters(in:.whitespacesAndNewlines)
-        return model.snapshot.jobs.filter{q.isEmpty || [$0.target,$0.name,$0.goal,$0.id,$0.caption,$0.revision].joined(separator:" ").localizedCaseInsensitiveContains(q)}
+        return model.snapshot.jobs.filter { job in
+            let fields=[job.target,job.name,job.goal,job.id,job.caption,job.revision,job.work?.id ?? "",job.work?.goal ?? ""]
+            return q.isEmpty || fields.joined(separator:" ").localizedCaseInsensitiveContains(q)
+        }
     }
     var body:some View {
         HStack(spacing:0){
@@ -215,7 +219,7 @@ struct JobView:View {
             }
             Picker("",selection:$tab){
                 Text("概览").tag(0)
-                Text("命令 \(j.steps)").tag(1)
+                if j.host_request != true {Text("命令 \(j.steps)").tag(1)}
                 Text("时间线").tag(2)
             }.pickerStyle(.segmented).labelsHidden()
             ScrollView {
@@ -234,7 +238,13 @@ struct JobView:View {
                                     Text(clockText(d.events[i].stamp,full:true)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                                     Circle().fill(Color.sea).frame(width:6,height:6)
                                     VStack(alignment:.leading,spacing:4) {
-                                        Text(verbatim:d.events[i].title).font(.callout).textSelection(.enabled).help(d.events[i].code)
+                                        let item=d.events[i]
+                                        let round=item.generation.map { "第 \($0) 轮 · " } ?? ""
+                                        Text(verbatim:round+item.title).font(.callout).textSelection(.enabled).help(item.code)
+                                        if let note=d.events[i].note {
+                                            Text(verbatim:note).font(.callout).textSelection(.enabled)
+                                                .foregroundStyle(d.events[i].code=="HOST_PHASE_FAULT" ? Color.amber:Color.secondary)
+                                        }
                                         if let tools=d.events[i].permitted_tools {
                                             Text(verbatim:"新许可的工具 · "+tools.joined(separator:"、"))
                                                 .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
@@ -249,6 +259,39 @@ struct JobView:View {
         }.padding([.top,.leading],22).padding(.trailing,17).padding(.bottom,12).frame(maxWidth:.infinity,alignment:.leading)
     }
     @ViewBuilder var overview:some View {
+        if let work=j.work {
+            VStack(alignment:.leading,spacing:9) {
+                HStack {
+                    Label("工作事项 · "+String(work.id.prefix(8)),systemImage:"tray.full").font(.headline)
+                    Text("\(work.turns) 次投递").font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    Badge(title:work.title,color:["budget","unknown","blocked","failed","changes_requested"].contains(work.status) ? .amber:.sea)
+                }
+                if work.goal != j.goal {
+                    Text(verbatim:"原始目标　"+work.goal).textSelection(.enabled).font(.callout)
+                }
+                if let epoch=work.epoch, work.claimed==true {
+                    let transfers=max(0,epoch-(j.host_request==true ? 2 : 1))
+                    Text(transfers>0 ? "DSH 会话已认领 · 已转交 \(transfers) 次" : "DSH 会话已认领")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                if j.host_request != true { HStack {
+                    Text("累计执行　"+work.budgetText).monospacedDigit()
+                    Spacer()
+                    if work.turns>1 {
+                        Button("同一事项"){model.search=work.id}.buttonStyle(.link)
+                    }
+                    if work.latest != j.id && model.snapshot.jobs.contains(where:{$0.id==work.latest}){
+                        Button("最新投递"){model.search="";model.select(work.latest)}.buttonStyle(.link)
+                    }
+                }.font(.callout) }
+                if work.status=="waiting_cell" {
+                    Text("已交回 DSH 处理技术问题，无需人工转发。").font(.callout).foregroundStyle(.secondary)
+                } else if work.status=="unknown" {
+                    Text("实际执行结果仍需核查。请先核对已有证据，避免重复操作。").font(.callout).foregroundStyle(Color.amber)
+                }
+            }.panel()
+        }
         if let w=window {
             VStack(alignment:.leading,spacing:6) {
                 HStack {
@@ -270,13 +313,20 @@ struct JobView:View {
             }.panel()
         }
         VStack(alignment:.leading,spacing:10) {
-            Label("DSH 委托",systemImage:"tray.and.arrow.down").font(.headline)
+            Label(j.host_request==true ? "Host 委托给 DSH" : "DSH 委托",systemImage:"tray.and.arrow.down").font(.headline)
             Text(verbatim:j.goal).textSelection(.enabled).lineSpacing(3).lineLimit(expanded ? nil : 4)
             if expanded {ForEach(detail?.context ?? [],id:\.self){Text(verbatim:$0).textSelection(.enabled)}}
             if j.goal.count>90 || detail?.context.isEmpty==false {
                 Button(expanded ? "收起":"展开全文"){expanded.toggle()}.buttonStyle(.link)
             }
         }.panel()
+        if j.host_request==true {
+            VStack(alignment:.leading,spacing:9) {
+                Label("DSH 回复",systemImage:"arrowshape.turn.up.left").font(.headline)
+                Text(verbatim:j.summary.isEmpty ? "等待 DSH 处理。Host 不会直接操作容器。" : j.summary)
+                    .textSelection(.enabled).font(.callout)
+            }.panel()
+        } else {
         VStack(alignment:.leading,spacing:11) {
             HStack {
                 Label("Host 执行",systemImage:"terminal").font(.headline)
@@ -353,8 +403,9 @@ struct JobView:View {
             }.panel()
         }
         if j.report {
-            Label("交付记录只说明 Host 做过什么。业务验收结论由原 DSH 会话给出。",systemImage:"info.circle")
+            Label("交付记录说明 Host 做过什么。业务验收结论由负责本事项的 DSH 会话给出。",systemImage:"info.circle")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+        }
         }
     }
 }
@@ -434,6 +485,11 @@ struct Preferences:View {
             VStack(alignment:.leading,spacing:9) {
                 Text("运行环境").font(.headline)
                 Text("Agent Mail  "+(Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "—")+"  ·  Host  "+model.snapshot.version)
+                Text("agent-mail · Rust · "+Bridge.signature).font(.callout)
+                Text(Bridge.executable.path).textSelection(.enabled).font(.caption.monospaced())
+                if Bridge.signature=="本地临时签名" {
+                    Text("重新构建后，macOS 可能再次确认系统权限。请核对程序名称和路径。").font(.callout).foregroundStyle(.secondary)
+                }
                 Text(Bridge.root.path).textSelection(.enabled).font(.callout.monospaced())
                 Text("关闭窗口后仍可从菜单栏打开。退出 App 不会停止收件服务。")
                 if !model.snapshot.integrated {Text("当前 Host 支持查看历史记录，暂未接入交互审批。").foregroundStyle(Color.amber)}

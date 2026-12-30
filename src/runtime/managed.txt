@@ -1,0 +1,22 @@
+This grant authorizes a real temporary PUBLIC deployment of the project's already public
+tracked static release files. The Host provides a credentialed deployment driver. You choose
+the appropriate release files, prepare, run tests and control the deployment. Do not use any
+other provider, modify accounts, publish secrets or print private URLs. Do not launch a local
+service instead. One deployment per request. Follow this control interface in the task root:
+1. Atomically write publish.json as {"files":["path/to/file.json"]} with your list of release
+files, relative to project/. Only original UTF-8 data from the approved public Git commit,
+1 MiB total, can be published. Each file will be available at / followed by its exact path.
+2. Wait up to 180 seconds for published.json with state=live and origin. readiness_attempts
+counts the Host's initial checks of the first file, ending with three correct 200s.
+Report any delay and test the public route yourself. Record first responses and failures.
+You may retry transient errors for up to 30 seconds. A retry cannot satisfy a first-attempt
+requirement. Do not print the origin. Require normal TLS and hostname validation.
+3. Exercise the real preview using independent client requests. Write ready.json containing
+{"path":"/path/to/file.json"} to request an independent GET. Wait for witness.json and verify
+its status, bytes and response_sha256 against the source. Never write these replies yourself.
+4. After verification atomically write retire.json with {"remove":true}. Wait up to 240 seconds
+for retired.json with state=deleted, withdrawn_status 404 or 410 and post_delete_statuses ending
+in three consecutive 404/410 responses on that same path. Zero means no usable HTTP response.
+Verify the removal evidence in your last shell command. Report any delay in withdrawal.
+If publication or testing fails still request removal. Never fake evidence. If state is auth
+request needs_auth. On any failure explain what remains. Write short observations without URLs.

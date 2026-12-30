@@ -42,6 +42,13 @@ struct ReviewList:View {
                     ForEach(s.pending){r in
                         ReviewCard(model:model,r:r).id(r.nonce)
                     }
+                    ForEach(s.candidates){g in
+                        if let candidate=g.candidate,let current=g.bindings.first(where:{$0.alias==candidate.alias}) {
+                            ToolChangeCard(g:g,current:current,candidate:candidate,blocked:s.changeBlocker(g)) {model.invoke($0)}
+                                .disabled(model.busy || !model.health.isEmpty)
+                                .id(candidate.id)
+                        }
+                    }
                     ForEach(windows){w in
                         if let g=s.grants.first(where:{$0.target==w.target && $0.id==w.grant}) {
                             WindowPermissions(model:model,w:w,g:g).id(w.latest+g.id)
@@ -53,6 +60,47 @@ struct ReviewList:View {
                 }.padding(24)
             }
         }
+    }
+}
+
+struct ToolChangeCard:View {
+    let g:Grant
+    let current:ToolBinding
+    let candidate:ToolCandidate
+    let blocked:String?
+    let send:([String:Any])->Void
+    func program(_ title:String,_ path:String,_ identity:String)->some View {
+        VStack(alignment:.leading,spacing:4){
+            Text(verbatim:title).font(.callout.bold())
+            Text(verbatim:path).font(.callout.monospaced()).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+            Text(verbatim:"文件标识　"+identity).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+        }
+    }
+    var body:some View {
+        VStack(alignment:.leading,spacing:11){
+            Label("更换程序 · "+candidate.alias,systemImage:"arrow.triangle.2.circlepath").font(.headline)
+            Text(verbatim:g.project+" · "+g.target+" · "+current.credentialLabel).font(.callout).textSelection(.enabled)
+            program("原授权程序",current.executable,candidate.original)
+            program("候选程序",candidate.executable,candidate.identity)
+            Text(verbatim:"SHA-256　"+candidate.sha256).font(.caption.monospaced()).textSelection(.enabled)
+            if !current.variable.isEmpty {
+                Text(verbatim:"凭据变量　"+current.variable).font(.callout.monospaced())
+            }
+            Text(verbatim:g.windowOnly(current.alias) ? "仅在批准的窗口内可用。"+g.authority(elevated:true) : g.brief)
+                .font(.callout).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+            if let label=g.cleanupLabel(current.alias) {Text(verbatim:label).font(.callout)}
+            Text("新程序获准调用时可使用原凭据。别名、凭据来源、窗口范围和回收要求不变。更换后生成新授权编号，原来记住的许可失效。旧程序文件保留。")
+                .foregroundStyle(.secondary).font(.callout).fixedSize(horizontal:false,vertical:true)
+            if let blocked {Caution(text:blocked)}
+            HStack {
+                Button("保留原程序",role:.cancel){send(candidate.decision(g,approve:false))}
+                Spacer()
+                if blocked==nil {
+                    Button("确认更换程序"){send(candidate.decision(g,approve:true))}
+                        .tint(.sea)
+                }
+            }
+        }.panel()
     }
 }
 
@@ -309,7 +357,7 @@ struct ReviewCard:View {
         }
     }
     var review:WindowReview {WindowReview(r,grant:g)}
-    var disabled:Bool {model.busy || !model.health.isEmpty || !model.snapshot.online}
+    var disabled:Bool {model.busy || !model.health.isEmpty || !model.snapshot.online || !model.snapshot.integrated}
     func decide(_ choice:String) {
         guard case .ordinary=review else {return}
         var request=r.answer(choice)
@@ -325,6 +373,11 @@ struct ReviewCard:View {
                 Text(verbatim:r.title).font(.system(size:17,weight:.semibold))
                 Spacer()
                 Label("审批截止 "+clockText(r.expires,full:true),systemImage:"clock").font(.callout).foregroundStyle(.secondary)
+            }
+            Label("agent-mail · Host "+model.snapshot.version+" · "+Bridge.signature,systemImage:"checkmark.shield")
+                .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            if let binding=g?.bindings.first(where:{$0.alias==r.alias}) {
+                Text(verbatim:binding.alias+" · "+binding.executable).font(.caption.monospaced()).textSelection(.enabled)
             }
             if r.kind=="credential" {
                 if let b=g?.bindings.first(where:{$0.alias==r.alias && $0.source=="op"}) {
@@ -376,7 +429,9 @@ struct ReviewCard:View {
             if r.kind=="task" && (r.body.count>140 || r.body.filter{$0=="\n"}.count>=6) {
                 Button(expanded ? "收起":"展开委托全文（\(r.body.count) 字符）"){expanded.toggle()}.buttonStyle(.link)
             }
-            if case .ordinary=review {
+            if case .ordinary=review,r.choices.count<2 || r.choices.first != "deny" {
+                Caution(text:"本次请求缺少可核验的审批选项。请核对后台版本。")
+            } else if case .ordinary=review {
                 ordinaryActions
             } else {
                 WindowConsent(r:r,review:review){model.invoke($0)}
@@ -439,25 +494,52 @@ struct PausedCard:View {
     @ObservedObject var model:Model
     let j:Job
     @State private var choice=""
+    @State private var additional=7200
     var roadmap:Bool {j.code=="ROADMAP_REQUIRED"}
+    var budget:Bool {j.code=="BUDGET_REQUIRED"}
     var delegated:Bool {model.snapshot.grants.contains(where:{$0.target==j.target})}
     var body:some View {
         VStack(alignment:.leading,spacing:13){
             HStack {
                 Badge(title:j.target)
-                Text(roadmap ? "产品决策":"需要完成登录").font(.headline)
+                Text(budget ? "需要追加执行预算" : roadmap ? "产品决策":"需要完成登录").font(.headline)
                 Spacer()
                 Button("查看任务"){model.search="";model.select(j.id);model.page = .jobs}.buttonStyle(.link)
             }
             Text(verbatim:j.goal).textSelection(.enabled)
             if !j.summary.isEmpty {Text(verbatim:j.summary).textSelection(.enabled)}
-            if roadmap && delegated {TextField("产品选择（请勿输入令牌或密码）",text:$choice)}
-            else if roadmap {Text("请先在项目中完成决策，再确认继续。")}
-            else {Text("请先在对应工具中完成登录，确认后 Host 会恢复任务。").foregroundStyle(.secondary)}
-            Button(roadmap ? "提交决策并继续":"已登录，继续"){
-                model.invoke(["action":"resolve","id":j.id,"seq":j.seq,"choice":choice])
-            }.controlSize(.large).buttonStyle(.borderedProminent).tint(.sea)
-                .disabled(model.busy || (roadmap && delegated && choice.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty))
-        }.panel()
+            if budget {
+                if let work=j.work {
+                    Text("工作事项 "+String(work.id.prefix(8))+" · 累计执行 "+work.budgetText).font(.callout).monospacedDigit()
+                    if work.goal != j.goal {Text(verbatim:"原始目标　"+work.goal).textSelection(.enabled)}
+                    Text("只增加这个事项的执行时间。工具授权和测试窗口有效期不变，到期回收仍照常安排。")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Picker("追加时长",selection:$additional){
+                        ForEach([1800,3600,7200,14400],id:\.self){n in
+                            Text(WorkItem.interval(n)).tag(n)
+                        }
+                    }.pickerStyle(.segmented)
+                    HStack {
+                        Button("停止本次工作",role:.destructive){
+                            model.invoke(["action":"cancel","id":j.id,"seq":j.seq,"confirm":true])
+                        }
+                        Spacer()
+                        Button("追加 "+WorkItem.interval(additional)+" 并继续"){
+                            model.invoke(["action":"resolve","id":j.id,"seq":j.seq,"choice":String(additional),"confirm":true])
+                        }.buttonStyle(.borderedProminent).tint(.sea)
+                    }.controlSize(.large).disabled(work.latest != j.id || work.status != "budget")
+                } else {
+                    Caution(text:"未能关联到原工作事项，暂不能追加预算。")
+                }
+            } else {
+                if roadmap && delegated {TextField("产品选择（请勿输入令牌或密码）",text:$choice)}
+                else if roadmap {Text("请先在项目中完成决策，再确认继续。")}
+                else {Text("请先在对应工具中完成登录，确认后 Host 会恢复任务。").foregroundStyle(.secondary)}
+                Button(roadmap ? "提交决策并继续":"已登录，继续"){
+                    model.invoke(["action":"resolve","id":j.id,"seq":j.seq,"choice":choice])
+                }.controlSize(.large).buttonStyle(.borderedProminent).tint(.sea)
+                    .disabled(roadmap && delegated && choice.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+            }
+        }.panel().disabled(model.busy || !model.health.isEmpty || !model.snapshot.integrated)
     }
 }

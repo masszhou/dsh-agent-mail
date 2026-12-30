@@ -30,10 +30,14 @@ struct GrantList:View {
                     }
                 }
                 if !model.snapshot.integrated {Caution(text:"请先将 Host 更新到支持交互审批的版本。")}
+                ForEach(Array(model.snapshot.grantIssues.enumerated()),id:\.offset){_,issue in
+                    Caution(text:issue.description)
+                        .textSelection(.enabled)
+                }
                 ForEach(model.snapshot.grants){g in
                     GrantCard(model:model,g:g)
                 }
-                if model.snapshot.grants.isEmpty {
+                if model.snapshot.grants.isEmpty && model.snapshot.grantIssues.isEmpty {
                     Text("添加 Git 来源和测试范围后，DSH 就能发现该项目。").foregroundStyle(.secondary)
                 }
             }.padding(24)
@@ -187,6 +191,16 @@ struct GrantCard:View {
     func change(_ action:String,_ data:[String:Any]=[:]){
         model.invoke(["action":action,"target":g.target,"grant":g.id].merging(data){a,_ in a})
     }
+    func chooseReplacement(_ tool:ToolBinding) {
+        let panel=NSOpenPanel()
+        panel.canChooseDirectories=false
+        panel.prompt="放入待处理"
+        panel.message="选择可信的 Mac 程序。核对并确认后才会更换。"
+        if panel.runModal() == .OK,let url=panel.url {
+            model.invoke(["action":"stage_tool","target":g.target,"grant":g.id,
+                          "alias":tool.alias,"executable":url.path]){model.page = .approvals}
+        }
+    }
     var body:some View {
         VStack(alignment:.leading,spacing:11){
             HStack{
@@ -203,6 +217,9 @@ struct GrantCard:View {
                 if let ref=g.ref {Text("·  "+ref)}
                 if g.mcp==true {Text("·  MCP")}
             }.font(.callout).foregroundStyle(.secondary)
+            if g.inactive_reason != nil {
+                Caution(text:"已保留原授权。旧版预览工具尚未迁移，当前 Host 不会执行此目标或向 DSH 声明可用。请核对替代工具后再启用。")
+            }
             if let w=g.window {
                 Label("可申请保留 \(w.minutes) 分钟，含延期最多 \(w.max_minutes) 分钟",systemImage:"clock").font(.callout)
             }
@@ -225,6 +242,9 @@ struct GrantCard:View {
                 }
             }
             if interactive {
+                if g.candidate_issue==true {
+                    Caution(text:"本机候选程序记录损坏，不能批准更换。原授权仍然有效，请核对本机记录。")
+                }
                 ForEach(g.bindings){b in
                     Divider()
                     HStack{
@@ -242,6 +262,14 @@ struct GrantCard:View {
                             Badge(title:"仅限窗口专用授权",color:.secondary)
                         } else {
                             Badge(title:b.permission,color:b.trusted==true || b.window_tool==true ? .sea:.secondary)
+                        }
+                        if !g.managed && model.snapshot.integrated {
+                            if g.candidate?.alias==b.alias {
+                                Button("审阅更换"){model.page = .approvals}
+                            } else if g.candidate==nil {
+                                Button("更换程序…"){chooseReplacement(b)}
+                                    .disabled(model.busy || !model.health.isEmpty || g.candidate_issue==true)
+                            }
                         }
                         Button("移除"){remove=b.alias}
                             .disabled(g.cleanupTools.contains(b.alias))

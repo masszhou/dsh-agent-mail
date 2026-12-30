@@ -1,6 +1,6 @@
 # Agent Mail 文件协议
 
-0.15.0 使用 **v5 发现能力，v2 投递任务和回执**。Cell 根据项目授权选择目标，直接交给 Host 缺少权限或环境的那部分工作。Host 决定源代码、运行环境和权限。消息通过共享目录传递。
+0.16.0 使用 **v6 发现能力，v2 投递任务和回执**。Cell 根据项目授权选择目标，直接交给 Host 缺少权限或环境的那部分工作。Host 决定源代码、运行环境和权限。消息通过共享目录传递。
 
 启用菜单栏审批的目标可处于 `accepted / AWAITING_APPROVAL`。此时已固定 Git 版本，尚未启动 Codex。等待本机决定即可，不重复提交。任务被拒为 `blocked / APPROVAL_DENIED`，审批与固定请求不一致为 `blocked / APPROVAL_INVALID`。执行中的额外请求、许可、工具路径、令牌来源和账号信息只留在 Host；现有 v5 客户端可继续使用原有通知和回执机制。
 
@@ -18,6 +18,8 @@ console.log(peer.state, peer.protocol, peer.access, peer.grants, peer.windows)
 | 用途 | DSH 工具 | Node 客户端 |
 | --- | --- | --- |
 | 查能力 | `handoff_probe` | `box.probe({})` |
+| 管理归属与复核 | `handoff_work` | `box.work({id,action,note},{owner})`，认领省略 note |
+| 独立来信 | `handoff_inbox` | `box.inbox({action:"list",target},{owner})`，自动唤醒由 DSH 插件的 watch 动作处理 |
 | 查历史 | `handoff_history` | `box.history({})`，可选 `target`、`offset` |
 | 委托项目内的工作 | `handoff_delegate` | `box.delegate({target, grant, intent, task, context})`，可另带 `revision` 或 `bundle`，限时窗口另用 `window`、`parent` |
 | 补充 Host 所需事实 | `handoff_respond` | `box.respond({id, reply})` |
@@ -27,7 +29,7 @@ console.log(peer.state, peer.protocol, peer.access, peer.grants, peer.windows)
 | 使用普通路由 | `handoff_submit` | `box.submit({target, task, context})` |
 | 明确重做普通任务 | `handoff_retry` | `box.retry({id})` |
 
-DSH 工具返回 `jobId` 后结束当前轮，在自动唤醒时用投递 `id` 收件。独立客户端自行保存投递编号、轮询和处理超时。[Python 示例](examples/mailbox_peer.py) 仅演示 v2 普通路由，需要 Python 3.11+。v5 基础能力需要两端为 0.9.0 或更高版本。保留环境和接续窗口需要两端为 0.12.0 或更高版本。
+DSH 工具返回 `jobId` 后结束当前轮，在自动唤醒时用投递 `id` 收件。独立客户端自行保存投递编号、轮询和处理超时。[Rust 示例](examples/mailbox_peer.rs) 演示 v2 普通路由。v5 基础能力需要两端为 0.9.0 或更高版本。保留环境和接续窗口需要两端为 0.12.0 或更高版本。
 
 ## 新会话与接续
 
@@ -39,6 +41,33 @@ DSH 工具返回 `jobId` 后结束当前轮，在自动唤醒时用投递 `id` �
 4. 换会话或收到反馈后，先查 `handoff_history` 和最新 `handoff_probe`。用 `handoff_status({id, watch:true})` 在当前会话观察仍在进行的投递。已完成的轮次按证据复核，后续工作按窗口规则关联。切换会话不会自动转移通知。
 
 `handoff_history` 只读同一信箱中的投递和回执元数据，不调用 Host、启动观察或返回正文、命令、凭证与地址。首页扫描完整发件目录，可按目标别名 `target` 筛选。按更新时间倒序、同一秒按投递编号升序排列，每页至多 12 条。保持筛选条件，用 `next_offset` 作为下一次的 `offset`，直到没有下一页。翻页时客户端可复用最近 60 秒内的一批元数据。信箱有变化时用 `offset=0` 重新扫描，按投递编号去重。`skipped` 非零或 `truncated=true` 表示结果不完整。列表只帮助定位，不能单独证明任务完成、当前授权或资源状态。
+
+## 双向协作
+
+版本 6 在握手中提供 `work`。首次委托携带会话编号的 SHA-256 作为通知地址 `owner`。这是同一个 Cell 内的路由信息，不能证明权限。回执中的 `work.id` 在各轮保持不变，`latest` 指当前 job，`epoch` 是归属版本。每次变更都必须引用当前最新工作和版本。旧线程不能通过旧版本的已读结果推进新工作。
+
+| 需要做的事 | 在 DSH 内使用 |
+| --- | --- |
+| 听取独立来信 | 在指定会话调用 `handoff_inbox({action:"watch",target:"review"})`。有待办时直接收取清单。监听过程中到达的新件仅唤醒认领成功的会话。通知只携带 ID，每次监听接一件 |
+| 查收与回复 | `list` 查阅待处理元数据，`claim` 指定 ID 接手，`read` 读取本会话任务，`answer` 用 `note` 回复脱敏结论。按 Cell 自己的权限判断能否处理 |
+| Host 执行中提问 | 收到 `CELL_INPUT_REQUIRED`，核对原投递，通过 `handoff_respond` 回答并观察后继投递。不要改用独立来信 |
+| 切换会话 | 获明确交接后用 `handoff_work({id,action:"claim"})` 接管最新投递，再用 `handoff_status` 检查。原观察者停止通知 |
+| 复核或返工 | `handoff_work({id,action:"accept",note})` 记录独立验收。若存在已查明问题，用 `changes` 记录依据，普通项目委托设置 `resume` 为原投递 ID，可携带新版本。仍在窗口内时只用窗口动作 |
+
+普通委托只有在报告哈希和原执行记录可复核、`incident.boundary=recorded`，且状态为 `blocked / AGENT_INCOMPLETE` 时，才可对未完成结果记录 `changes`。确认影响和根因后，用 `resume` 提交修订版本或补充条件，保留原始失败与累计预算。这个动作不能签收失败、自动重派、重开窗口或覆盖未知结果。资源窗口仍需独立核销。
+
+Host 可从本机发起独立请求，接收者由 Cell 自己安排。以下示例只要求一次范围确认，不授予任何权限。
+
+```sh
+cd "$HOME/Library/Application Support/AgentMailbox"
+printf '%s\n' 'Can you independently check the agreed result? Report missing evidence.' | ./bin/agent-mail assign review --stdin
+./bin/agent-mail reply REQUEST_ID
+./bin/agent-mail work
+```
+
+主动请求发布到 `in/assignment-<id>.json`。控制操作通过 `out/control-<id>.json` 和同名收件回执传输，绑定 `id, work, latest, owner, epoch, action` 及可选的 `note`。同一控制编号的内容不可更改。出现 `unconfirmed` 时先刷新归属和回复，不能假定发送失败。接续委托在信封中附带 `owner, work, parent, epoch`。不支持版本 6 的对方不会收到这些扩展字段。
+
+`work.status` 表示整件工作的阶段，执行结果待复核时为 `review`。独立检查 `work.recovery` 和最新窗口证据。`verified` 需结合具体的回收报告核实，`unverified` 不代表资源已删除。默认 `budget_seconds=7200`，`remaining_seconds` 反映已计费的工作时间，等待人和 Cell 时暂停计时。只有 Host 的本地决定能增加预算。超过时限且无法确认停机结果时保留未知，不能靠追加时间重放。到期回收有单独队列。
 
 ## 文件与信任
 
@@ -52,11 +81,11 @@ DSH 工具返回 `jobId` 后结束当前轮，在自动唤醒时用投递 `id` �
 发 `out/hello-<id>.json`，只认本次随机 id 对应的 `in/hello-<id>.json`。示例时间须换为当前时间。
 
 ```json
-{"hello":1,"id":"00000000-0000-4000-8000-000000000001","versions":[2,3,4,5],"created_at":"2030-01-01T10:00:00Z"}
+{"hello":1,"id":"00000000-0000-4000-8000-000000000001","versions":[2,3,4,5,6],"created_at":"2030-01-01T10:00:00Z"}
 ```
 
 ```json
-{"hello":1,"id":"00000000-0000-4000-8000-000000000001","selected":5,"busy":false,"targets":["sample-check"],"access":["host-agent"],"grants":[{"target":"sample-check","project":"sample","scope":"inspect","runtime":"host-cli","input":"git","ref":"refs/heads/main","report":true,"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],"max_request_bytes":4096,"max_result_bytes":2048,"ttl_seconds":3600}
+{"hello":1,"id":"00000000-0000-4000-8000-000000000001","selected":6,"work":{"version":1,"bidirectional":true,"ownership":"epoch","default_budget_seconds":7200},"busy":false,"targets":["sample-check"],"access":["host-agent"],"grants":[{"target":"sample-check","project":"sample","scope":"inspect","runtime":"host-cli","input":"git","ref":"refs/heads/main","report":true,"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],"max_request_bytes":4096,"max_result_bytes":2048,"ttl_seconds":3600}
 ```
 
 版本列表含 1–8 个 1–255 的整数，必须包含 2 以声明支持任务信封。Host 选择双方支持的最高发现版本，与授权数量无关。无共同版本时只回 `hello`、`id`、`busy` 和 `selected=0`。Node 客户端把 `selected` 显示为 `protocol`。
@@ -67,6 +96,7 @@ DSH 工具返回 `jobId` 后结束当前轮，在自动唤醒时用投递 `id` �
 | 3 | 增加单次计划 `plans` 和模式 `host-verify`、`host-release`。0.7 Host 没有可用计划时可能选择 2 |
 | 4 | 增加持久项目授权 `grants` 和模式 `host-agent`。v4 看不到要求 `report=true` 的授权 |
 | 5 | 增加 `host-cli`、Git 输入、执行报告和可选临时部署。若没有授权，`grants` 为空数组。0.12.0 另可在握手顶层声明 `windows` |
+| 6 | 增加可接续工作、双向来信、会话归属和累计预算 |
 
 `access` 与 `targets` 按下标对应。探测不公开路径、文件列表、命令、授权说明、镜像 ID 或凭据。`busy` 仅反映采样时状态。`reachable` 只证明信箱双向可达，无法判断模型登录、镜像或项目是否可用。
 
@@ -82,7 +112,7 @@ DSH 工具返回 `jobId` 后结束当前轮，在自动唤醒时用投递 `id` �
 - 初次信封的 `task` 编码为 `delegate:<grant>:<intent>`。自然语言目标放在 `context[0]`，随后是至多 7 段补充资料。调用工具时直接填写自然语言 `task` 和 `context`，无补充资料时填 `[]`。
 - 对 `input=git`，Host 从授权的 `ref` 取分支头。若要验收特定提交，传完整的 40 位小写十六进制 `revision`，信封为 `delegate:<grant>:<intent>:<revision>`。Host 只接受该分支头或可达祖先。回执含实际 `revision` 和 `tree`，补问与恢复沿用已固定的提交。分支更新不会改写原任务。
 - 对 `input=cell`，用 UTF-8 JSON 对象将脱敏的相对文件名映射到文件文本，原子写入 `out/bundle-<hash>.json`。原始字节的 SHA-256 小写十六进制摘要就是 `hash`，工具里传 `bundle`。初次信封改为 `delegate:<grant>:<intent>:<hash>`，相关补问和完成证据都含原 `bundle`。保留文件至全部复核结束。其他授权省略 `bundle`，严格模式可传空字符串。
-- Host 需要 Cell 补充事实时返回 `blocked / CELL_INPUT_REQUIRED`。读取 `cell_request`，只对原目标提供实际证据。工具参数 `id` 是当前投递编号，客户端把它转换为 `respond:<grant>:<parent_job>`，信封 `context` 仅含一段回复。每次提问只接受一次有效回复，最多两轮。沿用原意图、授权及快照，项目变化时停止。
+- Host 需要 Cell 补充事实时返回 `blocked / CELL_INPUT_REQUIRED`。读取 `cell_request`，只对原目标提供实际证据。工具参数 `id` 是当前投递编号，客户端把它转换为 `respond:<grant>:<parent_job>`，信封 `context` 仅含一段回复。每次提问只接受一次有效回复。旧客户端最多补问两轮，v6 归属明确的委托共享累计预算。沿用原意图、授权及快照，项目变化时停止。
 - 原投递更新为 `CELL_RESPONDED`，`continuation` 指向后续投递。查看后续结果，不再回复同一提问。若原会话缺少观察任务，可用 `handoff_status({id: continuation, watch: true})`。
 - 完成码 `AGENT_EXECUTED` 对应检查，`AGENT_DELIVERED` 对应本地交付。客户端将结构化结果解析为 `evidence`，包含 `target`、`grant`、`project`、`intent`、`runtime`、`snapshot`、`commands`、`trace`、`summary`。交付另有 `artifact` 摘要。补充请求使用同样的基本字段。摘要文字最多 1100 个 UTF-8 字节。
 - 原生 CLI 和离线 Linux 的普通完成、追问及部分结果使用 `cleanup=removed`，表示 Host 清理了临时工作区或容器。成功保留环境或窗口任务只返回部分结果时使用 `cleanup=workspace_removed`，不代表远端资源已回收。部署回收另查 `deployment`。只有 `share=cell` 的成功交付带有 `returned`，对应 `in/delivery-<job>.json` 的原始字节 SHA-256。客户端复核后给出 `returned_path`。文件缺失或不一致返回 `RETURN_UNVERIFIED`，禁止重发。
@@ -147,7 +177,7 @@ v5 的可选 `window_releases` 数组只列同目标同项目最近一次由用�
 
 自 0.9.1 起，Host 受管预览的 `deployment.resource_sha256` 为本次随机资源名称的 UTF-8 字节 SHA-256。客户端还检查观测路径、字节数和响应摘要是否与源码清单的对应文件一致。Host 可用同一算法关联服务商的删除复查，不暴露地址。旧报告及直接使用 CLI 的部署可以没有此字段。此值用于关联，不能单独证明已删除。
 
-`blocked / AGENT_INCOMPLETE` 表示已有真实步骤，工作仍未完成。读取 `partial_evidence.report`，报告必须标记 `partial=true`。它可能缺少成功验证或部署记录，没有已交付文件、成功退出码或自动重试权限。保留缺口，禁止当作验收通过。普通 `AGENT_BLOCKED` 也可能只有一段不可信说明。
+`blocked / AGENT_INCOMPLETE` 表示已有真实步骤，工作仍未完成。读取 `partial_evidence.report`，报告必须标记 `partial=true`。这类报告可能缺少成功验证或部署记录。只有 Host 独立检查过内容和摘要的部分附件才能返回。收到文件不代表成功或获得自动重试权限。保留缺口，禁止当作验收通过。普通 `AGENT_BLOCKED` 也可能只有一段不可信说明。
 
 从 0.11.1 起，`host-cli` 的 `deliver` 在 `share=cell` 时可随部分报告附上已通过预检且内容未变的观测文件。报告内的 `partial_returned` 绑定只读 JSON 文件的 SHA-256。新版客户端复核后给出 `report_summary.partial_returned` 和 `returned_path`。旧客户端仍可读取原报告。文件仅供复核，不能晋升为交付物，缺失或篡改返回 `RETURN_UNVERIFIED`。
 
@@ -186,7 +216,7 @@ v5 的可选 `window_releases` 数组只列同目标同项目最近一次由用�
 | `accepted`、`dispatching`、`running` | 已接收、准备调用、执行中。继续等待 |
 | `completed` | 核对模式、完成码和证据。`ANSWER` 只表示收到答复 |
 | `blocked` | 按上文处理提问或跟随后续投递。其余情况核对原因，停止等待 |
-| `needs_decision` | `HOST_AUTH_REQUIRED` 或 `ROADMAP_REQUIRED` 由 Host 本地处理，保留原投递 |
+| `needs_decision` | `HOST_AUTH_REQUIRED`、`ROADMAP_REQUIRED` 或 `BUDGET_REQUIRED` 由 Host 本地处理，保留原投递 |
 | `unknown` | 可能已经执行。Host 核实前禁止重发 |
 | `rejected`、`expired`、`failed`、`cancelled` | 核对 `code` 和 `next`，不自动重发 |
 
@@ -207,6 +237,8 @@ v5 的可选 `window_releases` 数组只列同目标同项目最近一次由用�
 
 ## 分层诊断
 
+v6 的阻塞、失败和未知回执可附加 `incident`。它列出最近记录的失败阶段、固定原因码、命令数、非零数和末次退出码。没有记录的字段保持空。先核对 `boundary`。 `not_dispatched` 表示没有找到派发记录，`recorded` 表示有可校验的运行回执，`unconfirmed` 要求先核实可能发生的操作。即使末次退出为 0，也不能据此签收或判断已经回收。
+
 支持执行报告的委托可在 `steps-v1` 报告中附带 `diagnostics`，不改变任务状态、验收判断或授权。客户端先校验回执绑定的报告摘要，再校验步骤、顺序及事件字段。旧版无此字段。主机私有的源码差异、异常提示和本机文件定位不进入这个字段。
 
 命令在标准输出逐行报告真实观测。例如某次请求经由服务访问上游，上游明确报告不可用，服务将状态转为 500，客户端收到 500。
@@ -219,4 +251,4 @@ TRACE {"op":1,"layer":"client","phase":"return","status":500,"expected":200}
 
 若只能观测客户端，记录最后一行就够了。禁止填补未观测到的环节。每次尝试使用独立的整数 `op`，同一轮内跨步骤关联。层名为 `client edge service upstream database tool build verify` 之一。每层可报一次开始 `start` 和一个终点。观察或转发用 `return`，本层明确产生错误用 `error`，跳过用 `skip`。故意测试拒绝时用 `return` 和该层的 `expected`。非 HTTP 操作无需状态，可用 `reason` 与 `line`。不写请求内容、标识符、凭据、原始响应或任意错误文本。
 
-`trace-v1` 只接受 [解析器](host/trace_events.py) 中的封闭字段。Host 附加从 1 开始的 `step`。每行 JSON 最多 384 字节，每步最多 128 条，报告最多 256 条，丢弃或截断时标记 `limited`。DSH 的 `report_summary.diagnostics` 列出最多六个异常信号，完整事件在报告内。事件为程序自报，摘要匹配也不表示业务验收通过。先核对同一操作的上下游和独立观测，缺证据时只申请必要的最小验证。不要重投原任务或自行重开窗口。
+`trace-v1` 只接受 [解析器](src/runtime/trace.rs) 中的封闭字段。Host 附加从 1 开始的 `step`。每行 JSON 最多 384 字节，每步最多 128 条，报告最多 256 条，丢弃或截断时标记 `limited`。DSH 的 `report_summary.diagnostics` 列出最多六个异常信号，完整事件在报告内。事件为程序自报，摘要匹配也不表示业务验收通过。先核对同一操作的上下游和独立观测，缺证据时只申请必要的最小验证。不要重投原任务或自行重开窗口。

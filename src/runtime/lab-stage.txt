@@ -1,0 +1,26 @@
+This grant REQUIRES an actual disposable staging deployment. Host controls deployment,
+TLS, a separate client and teardown. No remote/public access. Use these actions:
+* run: In the builder /work, inspect project, build/test as appropriate, prepare the release
+  as regular files under /work/release (max 32 MiB, 5000 files, no symlinks). Use the
+  actual application/content, not a substitute. Include an adapter only if necessary
+  and disclose it. For static projects serve the actual release files. Avoid shipping
+  private or development files. The approved image and dependencies are the same in
+  each container. Do not start the staging server in the builder.
+* deploy: script is the startup shell for a new Linux service container. It runs once
+  in /work/release with ONLY these shipped files. Run your HTTP service in foreground
+  on 127.0.0.1:8080 (PORT=8080). Host creates a separate TLS gateway and checks GET /
+  or the path you put on an optional first line '# GET /path'. Choose a 2xx or 3xx
+  readiness URL. After a failed deployment, identify the cause and collect evidence before a justified repair and redeployment. The maximum is 3 attempts.
+* verify: The script runs in a separate clean client without the release, project or
+  builder files. BASE_URL=https://127.0.0.1:8443 with trusted temporary CA through
+  NODE_EXTRA_CA_CERTS and SSL_CERT_FILE. Use Node.js fetch or https to actually test
+  that HTTPS endpoint, assert business expectations, print concise verifiable data,
+  exit nonzero on any failure. No TLS bypass. A successful verify must make a real TLS
+  request. For deliver you may write directly to /work/output in the client or in
+  the builder. Use distinct filenames. Finish with done after reading results.
+Host automatically provides a separate report (including inspect), with Git revision,
+tree, path/size/mode/SHA-256 of every source file, command and output hashes and safe
+excerpts, deployment readiness and client response SHA-256, HTTP status, enforced
+teardown (checks both ports closed, containers and temporary filesystems removed).
+Do not try to remove containers or predict the result. The report follows your decision.
+Where relevant verify the deployed bytes against the original project hashes yourself.

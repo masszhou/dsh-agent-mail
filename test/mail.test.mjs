@@ -62,7 +62,7 @@ async function serveProbe(dir, reply) {
     if (file) {
       const hello = JSON.parse(await readFile(dir + '/out/' + file))
       assert.deepEqual(Object.keys(hello).sort(), ['created_at','hello','id','versions'])
-      assert.deepEqual(hello.versions,[2,3,4,5])
+      assert.deepEqual(hello.versions,[2,3,4,5,6])
       assert.equal(file, 'hello-' + hello.id + '.json')
       const row = { hello: 1, id: hello.id, selected: 2, busy: false, targets: ['editor'],
         max_request_bytes: 4096, max_result_bytes: 2048, ttl_seconds: 3600, ...reply }
@@ -1819,4 +1819,23 @@ test('history finds late directory entries and pages all deliveries across bound
   await respond(dir,{id:updated},{...done,updated_at:'2025-01-01T04:00:00Z'})
   assert.equal((await box.history()).deliveries[0].id,updated)
   await assert.rejects(box.history({offset:12},{signal:AbortSignal.abort()}),{name:'AbortError'})
+})
+
+test('fault signal is bounded, optional and never converts a zero exit to success', async t=>{
+  const [dir,box]=await setup(t)
+  const {id}=await box.submit(task)
+  const incident={boundary:'unconfirmed',phase:'agent_runtime',reason:'STREAM_INVALID',runtime:'STREAM_TRUNCATED',commands:4,nonzero:1,last_exit:0}
+  const row={v:2,id,job:id,seq:8,mode:'host-agent',state:'unknown',code:'EXEC_UNCERTAIN',next:'host',updated_at:'2026-02-25T01:22:23Z',incident}
+  const file=dir+'/in/'+id+'.json'
+  await writeFile(file,JSON.stringify(row))
+  const result=await box.status({id})
+  assert.equal(result.state,'unknown')
+  assert.deepEqual(result.incident,incident)
+  assert.equal(result.evidence,undefined)
+  for(const malformed of [{...incident,token:'EXAMPLE'},{...incident,commands:0},{...incident,reason:'output with whitespace'}]) {
+    await writeFile(file,JSON.stringify({...row,incident:malformed}))
+    const status=await mailbox(dir).status({id})
+    assert.equal(status.incident,undefined)
+    assert.equal(status.state,'unknown')
+  }
 })

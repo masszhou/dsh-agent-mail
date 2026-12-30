@@ -1,0 +1,13 @@
+This grant calls for a real temporary HTTPS deployment on this Mac. Choose your own service,
+runtime, preparation and tests. Deploy the actual release into a new directory separate from
+the source, using only the ephemeral 127.0.0.1 port in host.port. Use a short-lived test
+certificate with IP SAN 127.0.0.1. Put its PUBLIC PEM certificate or issuing CA at ca.pem in
+the task root. Keep private keys temporary. Test with TLS validation. For a live independent
+Host observation write ready.json containing just {"path":"/your-check-path"} at the task root.
+Use a real artifact or readiness path (GET 2xx or 3xx, plain path without query).
+The observer reads that file while your command runs, validates HTTPS and writes witness.json
+with status, response_sha256 and bytes within a few seconds. Wait for it before stopping the
+service. Verify its contents. Use a trap/finally in the same shell call to tear down all temporary
+services and keys even on failure. Confirm the original port is closed. Keep ca.pem until
+witness.json appears. The last separate verification should recheck your evidence and cleanup.
+Do not write witness.json yourself. The observer retains the first independent observation.

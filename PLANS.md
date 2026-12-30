@@ -14,7 +14,7 @@ Host 决定哪些候选可以触发。每份计划绑定一个版本、一个动
 
 ## 发现和执行
 
-0.15.0 客户端通过 v5 同时发现项目授权和单次计划。v3、v4 客户端仍可使用单次计划，v2 客户端仅发现普通目标。任务和回执均使用 v2 信封。[协议详情](PROTOCOL.md#可选的单次计划)
+0.16.0 客户端通过 v6 同时发现项目授权和单次计划。v3、v4 客户端仍可使用单次计划，v2 客户端仅发现普通目标。任务和回执均使用 v2 信封。[协议详情](PROTOCOL.md#可选的单次计划)
 
 1. 在 `handoff_probe` 返回的 `plans` 中匹配项目、版本和用途。若只需检查，不能选择 `host-release`。没有合适的计划时保留原目标，说明缺少的条件。
 2. `handoff_run` 只发送对应的目标和计划 ID。需要 Cell 补测时，`handoff_status` 返回 `CELL_CHECK_REQUIRED`。核对测试别名并实际检查后，用 `handoff_report` 回报一次 `passed` 或 `failed`。项目委托中的 `handoff_respond` 不适用于这里。
@@ -27,19 +27,20 @@ Host 决定哪些候选可以触发。每份计划绑定一个版本、一个动
 
 ```sh
 umask 077
+cargo build --locked --bin agent-mail --example local_release
 demo=$(mktemp -d /private/tmp/mail-example.XXXXXXXX)
-python3 -EsB host/mail.py --root "$demo/mail" init
-python3 -EsB examples/local_release.py "$demo"
-python3 -EsB host/mail.py --root "$demo/mail" authorize sample
-python3 -EsB host/mail.py --root "$demo/mail" plans
-python3 -EsB host/mail.py --root "$demo/mail" serve
+./target/debug/agent-mail --root "$demo/mail" init
+./target/debug/examples/local_release "$demo"
+./target/debug/agent-mail --root "$demo/mail" authorize sample
+./target/debug/agent-mail --root "$demo/mail" plans
+./target/debug/agent-mail --root "$demo/mail" serve
 ```
 
 演练脚本生成一份 CSV 和一个 Mac 检查脚本。使用独立客户端或测试 Cell 连接演练信箱，按上述流程检查。结束后按 Ctrl-C 停止前台服务。
 
 ## 由可信构建流程登记候选
 
-可信的 Host 发布控制程序在信箱的 `private/approvals/NAME.json` 写入独立审查过的清单。目录权限 0700，文件权限 0600。NAME 用小写字母开头，可含数字和连字符。禁止从 Cell 或项目目录自动复制清单、指令或检查脚本。授权文件格式可参考 [local_release.py](examples/local_release.py)。业务逻辑留在 Host。
+可信的 Host 发布控制程序在信箱的 `private/approvals/NAME.json` 写入独立审查过的清单。目录权限 0700，文件权限 0600。NAME 用小写字母开头，可含数字和连字符。禁止从 Cell 或项目目录自动复制清单、指令或检查脚本。授权文件格式可参考 [local_release.rs](examples/local_release.rs)。业务逻辑留在 Host。
 
 | 字段 | 约束 |
 |---|---|
@@ -57,13 +58,13 @@ python3 -EsB host/mail.py --root "$demo/mail" serve
 
 ```sh
 cd "$HOME/Library/Application Support/AgentMailbox"
-python3 -EsB bin/mail.py authorize NAME
-python3 -EsB bin/mail.py advance NAME PREVIOUS_PLAN_ID
-python3 -EsB bin/mail.py plans
-python3 -EsB bin/mail.py status JOB_ID
-python3 -EsB bin/mail.py resolve JOB_ID SEQ
-python3 -EsB bin/mail.py cancel JOB_ID
-python3 -EsB bin/mail.py revoke TARGET PLAN_ID
+./bin/agent-mail authorize NAME
+./bin/agent-mail advance NAME PREVIOUS_PLAN_ID
+./bin/agent-mail plans
+./bin/agent-mail status JOB_ID
+./bin/agent-mail resolve JOB_ID SEQ
+./bin/agent-mail cancel JOB_ID
+./bin/agent-mail revoke TARGET PLAN_ID
 ```
 
 `advance` 仅接受同一项目、同一目标和同一操作的不同版本。上一计划必须已成功，发布目录也必须相同，清单中的 previous 必须指向上一计划。重复处理相同构建事件会返回原 ID，不会再次授权。旧事件、执行中或结果不明时拒绝切换。构建流程仍须独立确认每个候选，信箱与仓库都不能自行签发授权。
@@ -78,4 +79,4 @@ python3 -EsB bin/mail.py revoke TARGET PLAN_ID
 
 检查通过会记录制品摘要。摘要为按文件名排序的紧凑 JSON 对象的 SHA-256，对象的值是各文件的 SHA-256 小写十六进制摘要。发布时锁定目标目录，核对 previous，将新版本写入 `releases/PLAN_ID`，原子切换相对链接 `current`，读回并验证文件。验证失败会尝试恢复原指针。读者通过 `current/` 获取制品。历史版本保留。业务回退需 Host 对旧制品重新授权，并绑定当前发布版本。
 
-重启后，未派出的任务可以继续。中途断电时，Host 按私有日志和实际指针核对发布结果。无法证明的结果保留为 unknown，禁止自动重发。确认执行器已停止后，可在停服状态运行 `python3 -EsB bin/mail.py reconcile-stopped JOB_ID`。发布日志与磁盘不一致时拒绝强行结案。不要手动删除日志或替换 current。
+重启后，未派出的任务可以继续。中途断电时，Host 按私有日志和实际指针核对发布结果。无法证明的结果保留为 unknown，禁止自动重发。确认执行器已停止后，可在停服状态运行 `./bin/agent-mail reconcile-stopped JOB_ID`。发布日志与磁盘不一致时拒绝强行结案。不要手动删除日志或替换 current。

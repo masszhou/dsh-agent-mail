@@ -1,8 +1,8 @@
 {
   "name": "dsh-agent-mail",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "type": "module",
-  "description": "Delegate tasks from DSH and collect answers through a Host-controlled mailbox",
+  "description": "Delegate work between DSH and an independent Host operator, track follow-ups and verify results",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/masszhou/dsh-agent-mail.git"
