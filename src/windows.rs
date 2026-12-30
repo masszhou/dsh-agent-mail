@@ -299,15 +299,36 @@ pub fn resume_question(
     let Some(w) = lookup(db, prev)? else {
         return Ok(None);
     };
+    let closing = w["action"] == "close";
     ensure!(
         w["latest"] == prev
             && w["grant"] == token
-            && w["action"] != "close"
-            && matches!(w["state"].as_str(), Some("preparing" | "working")),
+            && matches!(
+                w["state"].as_str(),
+                Some("preparing" | "working" | "closing")
+            ),
         "STALE_QUESTION"
     );
-    if let Some(end) = w["expires_at"].as_str() {
-        ensure!(end > now().as_str(), "EXPIRED_WINDOW");
+    if closing
+        && db::exists(
+            db,
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='window_recovery_access'",
+            [],
+        )?
+    {
+        ensure!(
+            !db::exists(
+                db,
+                "SELECT 1 FROM window_recovery_access WHERE job=?",
+                [prev]
+            )?,
+            "STALE_QUESTION"
+        );
+    }
+    if !closing {
+        if let Some(end) = w["expires_at"].as_str() {
+            ensure!(end > now().as_str(), "EXPIRED_WINDOW");
+        }
     }
     let id = string(&w, "id")?;
     ensure!(

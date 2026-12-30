@@ -101,6 +101,7 @@ pub struct Session {
     granted: BTreeSet<String>,
     declined: BTreeSet<String>,
     observed_tools: BTreeSet<String>,
+    observed_exits: BTreeMap<String, i64>,
     verified: BTreeSet<String>,
     omitted_tools: BTreeSet<String>,
     failures: BTreeSet<String>,
@@ -219,6 +220,7 @@ impl Session {
             restricted,
             granted,
             observed_tools: BTreeSet::new(),
+            observed_exits: BTreeMap::new(),
             verified: BTreeSet::new(),
             omitted_tools: BTreeSet::new(),
             failures: BTreeSet::new(),
@@ -318,7 +320,11 @@ impl Session {
             } else {
                 self.audit(
                     "WINDOW_CLI_EVIDENCE",
-                    json!({"verified":self.verified,"observed":self.observed_tools}),
+                    json!({
+                        "verified": self.verified,
+                        "observed": self.observed_tools,
+                        "observed_exits": self.observed_exits,
+                    }),
                 )?;
             }
         }
@@ -334,10 +340,11 @@ impl Session {
             });
             // Pausing for budget must never be rewritten into blocked.
             // Non-completion communication (needs_cell / needs_decision / needs_auth)
-            // stays open on non-close turns unless authority itself ended, while
-            // still disclosing prior CLI uncertainty/denials in the summary.
+            // stays open across both open/continue and normal close turns unless
+            // authority itself ended or this is a one-off job-pinned recovery session,
+            // while still disclosing prior CLI uncertainty/denials in the summary.
             let keep_outcome = model_outcome == "needs_budget"
-                || (!closing
+                || (!self.recovery
                     && !authority_ended
                     && matches!(
                         model_outcome.as_str(),
@@ -964,12 +971,19 @@ impl Session {
         let status = s(&event["result"])?;
         let omitted = event["output_omitted"] == true;
         if omitted {
-            // A known process exit does not prove a resource's final state.
+            // A known process exit with withheld/omitted output never proves state.
             self.observed_tools.remove(a);
+            self.observed_exits.remove(a);
             self.omitted_tools.insert(a.to_owned());
-        } else if status == "OK" && event["exit"] == 0 {
-            self.observed_tools.insert(a.to_owned());
-            self.omitted_tools.remove(a);
+        } else if matches!(status, "OK" | "CLI_FAILED") {
+            if let Some(exit) = event["exit"].as_i64() {
+                // Witness CLIs commonly exit non-zero when confirming a deleted
+                // resource is absent. Record the exact observed exit code rather
+                // than conflating exit 0 with operational absence proof.
+                self.observed_tools.insert(a.to_owned());
+                self.observed_exits.insert(a.to_owned(), exit);
+                self.omitted_tools.remove(a);
+            }
         }
         if self.checks.contains(a) {
             if !omitted && event["verified"] == true {

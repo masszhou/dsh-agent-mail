@@ -659,7 +659,19 @@ pub fn dispatch(host: &Host, r: &Value) -> Result<()> {
         }
         .into();
     }
-    if close && status == "needs_cell" {
+    if close
+        && status == "needs_cell"
+        && db::exists(
+            db,
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='window_recovery_access'",
+            [],
+        )?
+        && db::exists(
+            db,
+            "SELECT 1 FROM window_recovery_access WHERE job=?",
+            [job],
+        )?
+    {
         status = "blocked".to_string();
     }
     let mut artifact = None;

@@ -110,7 +110,7 @@ fn review_interrupted(
                 let alias = s(&e["alias"])?.to_owned();
                 if e["output_omitted"] == true {
                     observed.remove(&alias);
-                } else if e["result"] == "OK" && e["exit"] == 0 {
+                } else if matches!(s(&e["result"])?, "OK" | "CLI_FAILED") && e["exit"].is_i64() {
                     observed.insert(alias.clone());
                 }
                 last.insert(alias, e.clone());

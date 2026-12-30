@@ -667,7 +667,7 @@ fn reconcile_preserves_needs_cell_and_pause_after_operational_failure_while_veto
 }
 
 #[test]
-fn reconcile_blocks_needs_cell_when_authority_ended_or_on_close() -> Result<()> {
+fn reconcile_blocks_needs_cell_when_authority_ended_and_allows_it_on_normal_close() -> Result<()> {
     for code in [
         "CANCELLED",
         "WINDOW_EXPIRED_UNKNOWN",
@@ -694,17 +694,104 @@ fn reconcile_blocks_needs_cell_when_authority_ended_or_on_close() -> Result<()> 
         assert_eq!(ev["final_outcome"], "blocked");
     }
 
+    // Normal close turns keep needs_cell open even after an operational CLI failure,
+    // disclosing the uncertainty in summary while still vetoing done.
     let (f, mut s, _b, _work) = closing("echo '{\"verified\":true}'", true)?;
     s.record(json!({"alias":"synthetic","result":"TIMEOUT_UNKNOWN","exit":null,"launched":true}))?;
     let mut ask = json!({
         "outcome": "needs_cell",
-        "summary": "Clarify cleanup check."
+        "summary": "Clarify unqueried sub-resource evidence scope."
     });
     s.reconcile(&mut ask)?;
-    assert_eq!(ask["outcome"], "blocked");
+    assert_eq!(ask["outcome"], "needs_cell");
+    let text = ask["summary"].as_str().unwrap();
+    assert!(text.contains("synthetic(TIMEOUT_UNKNOWN)"));
+    assert!(text.contains("Clarify unqueried sub-resource evidence scope"));
     let ev = last_reconcile_audit(&f)?;
-    assert_eq!(ev["code"], "RECONCILE_OVERRIDE");
+    assert_eq!(ev["code"], "RECONCILE_NOTE");
     assert_eq!(ev["model_outcome"], "needs_cell");
-    assert_eq!(ev["final_outcome"], "blocked");
+    assert_eq!(ev["final_outcome"], "needs_cell");
+
+    let mut done = json!({"outcome": "done", "summary": "Cleanup complete."});
+    s.reconcile(&mut done)?;
+    assert_eq!(done["outcome"], "blocked");
+    Ok(())
+}
+
+#[test]
+fn close_witness_nonzero_absence_exit_satisfies_observation_while_recording_exact_exit(
+) -> Result<()> {
+    let mut f = Fixture::new(true)?;
+    f.add_tool("checker", "login", "echo '{\"verified\":true}'")?;
+    f.add_tool(
+        "provider",
+        "login",
+        r#"
+if [ "$1" = absent ]; then echo 'resource not found (NOT_FOUND)' >&2; exit 1; fi
+if [ "$1" = hide ]; then echo 'Authorization: Bearer synthetic-token' >&2; exit 1; fi
+exit 0
+"#,
+    )?;
+    f.scope(&["checker", "provider"], &["checker"], &["provider"])?;
+    let p = f.ask("open")?;
+    f.cmd(&approve_window(&p))?;
+    assert_eq!(f.verify()?, Some(true));
+    f.run()?;
+    f.status("ready")?;
+    f.create("close")?;
+    assert_eq!(f.verify()?, Some(true));
+    f.run()?;
+    let work = f.root.join("work");
+    crate::mkdir(&work)?;
+    let mut s = f.session()?;
+    let mut b = s.broker(&work)?;
+
+    // Structured check passes (exit 0 + verified=true), witness not yet run -> blocked.
+    let pipe = Pipe::new(&work, "checker", ".", &["status"])?;
+    b.poll(&mut s, &mut |event| {
+        ensure!(event.is_empty());
+        Ok(())
+    })?;
+    assert_eq!(pipe.receive()?["exit"], 0);
+    assert_eq!(outcome(&s)?, "blocked");
+
+    // Witness queries deleted target and exits 1 with clean unwithheld absence output.
+    let pipe = Pipe::new(&work, "provider", ".", &["absent"])?;
+    b.poll(&mut s, &mut |event| {
+        ensure!(event.is_empty());
+        Ok(())
+    })?;
+    let reply = pipe.receive()?;
+    assert_eq!(reply["result"], "CLI_FAILED");
+    assert_eq!(reply["exit"], 1);
+    assert!(reply["stderr"].as_str().unwrap().contains("NOT_FOUND"));
+    let mut verdict = json!({"outcome": "done", "summary": "Target confirmed absent."});
+    s.reconcile(&mut verdict)?;
+    assert_eq!(verdict["outcome"], "done");
+
+    let path = f
+        .root
+        .join("private/desktop")
+        .join(format!("log-{}.jsonl", f.id()));
+    let evidence = fs::read_to_string(path)?
+        .lines()
+        .rev()
+        .map(|line| crate::decode(line.as_bytes()))
+        .find(|row| {
+            row.as_ref()
+                .is_ok_and(|v| v["code"] == "WINDOW_CLI_EVIDENCE")
+        })
+        .ok_or_else(|| anyhow!("missing WINDOW_CLI_EVIDENCE"))??;
+    assert_eq!(evidence["observed_exits"]["checker"], 0);
+    assert_eq!(evidence["observed_exits"]["provider"], 1);
+
+    // A subsequent withheld/sensitive witness call still invalidates observation.
+    let pipe = Pipe::new(&work, "provider", ".", &["hide"])?;
+    b.poll(&mut s, &mut |event| {
+        ensure!(event.is_empty());
+        Ok(())
+    })?;
+    assert_eq!(pipe.receive()?["exit"], 1);
+    assert_eq!(outcome(&s)?, "blocked");
     Ok(())
 }

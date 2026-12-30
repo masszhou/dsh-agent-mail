@@ -560,3 +560,60 @@ fn legacy_interrupted_open_only_offers_cleanup_from_its_own_detached_tree() -> R
     assert!(job(&f, &opening)?["state"] == "unknown");
     Ok(())
 }
+
+#[test]
+fn close_technical_reply_resumes_after_window_expiry_but_blocks_pinned_recovery() -> Result<()> {
+    let mut f = live()?;
+    let opening = f.id().to_owned();
+    // Move the window's live deadline into the past; close clarification must
+    // still be able to resume independently of the live window timer.
+    f.db.execute(
+        "UPDATE test_windows SET expires_at='2001-01-01T00:00:00Z' WHERE id=?",
+        [&opening],
+    )?;
+    let close = f.create("close")?;
+    assert_eq!(f.verify()?, Some(true));
+    f.run()?;
+    windows::transition(&f.db, &close, "blocked", "CELL_INPUT_REQUIRED")?;
+    assert_eq!(window(&f)?["state"], "closing");
+    let answer = crate::new_id();
+    let resumed = windows::resume_question(&f.db, &close, &answer, &f.token)?.unwrap();
+    assert_eq!(resumed["action"], "close");
+    assert_eq!(resumed["parent"], opening);
+    assert_eq!(windows::scope_choice(&f.db, &resumed, &answer)?, Some(true));
+    let proof = observation(&resumed);
+    windows::stage(&f.db, &answer, &proof)?;
+    windows::transition(&f.db, &answer, "completed", "AGENT_EXECUTED")?;
+    assert_eq!(window(&f)?["state"], "closed");
+    assert_eq!(window(&f)?["latest"], answer);
+
+    // A one-off pinned recovery job must never silently transfer across job IDs.
+    let mut rec = Fixture::new(true)?;
+    rec.add_tool("checker", "login", "echo '{\"verified\":true}'")?;
+    rec.scope(&["checker"], &["checker"], &[])?;
+    let open_id = rec.create("open")?;
+    rec.run()?;
+    rec.db.execute(
+        "INSERT INTO window_access VALUES(?,?,0)",
+        params![open_id, rec.token],
+    )?;
+    rec.db.execute(
+        "UPDATE test_windows SET state='failed',cleanup_due=0 WHERE id=?",
+        [&open_id],
+    )?;
+    let rp = rec.ask("close")?;
+    let rec_close = rec.id().to_owned();
+    assert_eq!(rp["scope_review"], "recovery");
+    rec.cmd(&approve_window(&rp))?;
+    assert_eq!(rec.verify()?, Some(true));
+    rec.run()?;
+    let mut rec_session = rec.session()?;
+    rec_session.record(
+        json!({"alias":"checker","result":"TIMEOUT_UNKNOWN","exit":null,"launched":true}),
+    )?;
+    let mut ask = json!({"outcome": "needs_cell", "summary": "Ask during recovery."});
+    rec_session.reconcile(&mut ask)?;
+    assert_eq!(ask["outcome"], "blocked");
+    assert!(windows::resume_question(&rec.db, &rec_close, &crate::new_id(), &rec.token).is_err());
+    Ok(())
+}

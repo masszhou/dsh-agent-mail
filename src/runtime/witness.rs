@@ -901,10 +901,18 @@ impl Witness {
         let mut proof;
         let withdrawn;
         if window.is_object() {
+            let close = window["action"] == "close";
             if verdict["outcome"] != "done" {
+                if close {
+                    // Even when a close turn is blocked or asks the Cell a question,
+                    // still capture the Host's independent read-only HTTPS withdrawal
+                    // observation for the report history without certifying closure.
+                    let path = window["proof"]["path"].as_str().unwrap_or("/");
+                    let result = get(&self.work, origin, path, false, notify);
+                    let _ = record_observation(db, string(req, "id")?, "withdrawal", path, &result);
+                }
                 return Ok(());
             }
-            let close = window["action"] == "close";
             withdrawn = close;
             let mut item = json!({"id":window["id"],"origin":origin,"action":window["action"],"expires_at":null});
             if window["action"] != "open" {
@@ -1515,6 +1523,41 @@ process.stdin.resume();process.stdin.on('end',()=>server.close());"#;
         assert_eq!(verdict["deployment"]["removed"], true);
         assert_eq!(verdict["deployment"]["ports_closed"], true);
         assert_eq!(verdict["deployment"]["tls_verified"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn blocked_close_still_records_independent_https_withdrawal_observation() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        let dir = profile::temp()?;
+        let id = crate::new_id();
+        let origin = "https://am-0123456789abcdef0123.example.invalid".to_owned();
+        let req = json!({
+            "id": id,
+            "config": {"staging": true, "preview_domain": "example.invalid"},
+            "window": {
+                "id": crate::new_id(),
+                "action": "close",
+                "origin": origin,
+                "parent": crate::new_id(),
+                "proof": {"path": "/health", "status": 200, "bytes": 2, "response_sha256": sha("ok")}
+            }
+        });
+        let w = Witness::new(dir.path(), &req, &mut json!({}))?;
+        let mut notify = |_: &str| Ok(());
+        with_test_witness(vec![(&origin, "/health", 404)], || -> Result<()> {
+            let mut verdict = json!({"outcome": "blocked", "summary": "Sub-resource unqueried."});
+            w.finish(&db, &req, &mut verdict, &mut notify)?;
+            assert_eq!(verdict["outcome"], "blocked");
+            assert!(verdict["deployment"].is_null());
+            Ok(())
+        })?;
+        let history = report_history(&db, &id)?;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["phase"], "withdrawal");
+        assert_eq!(history[0]["status"], 404);
+        assert_eq!(history[0]["reason"], "WITHDRAWN");
+        assert_eq!(history[0]["path_sha256"], sha("/health"));
         Ok(())
     }
 }
