@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdtemp, mkdir, writeFile, opendir, readdir, readFile, rename, rm, symlink, link } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { apply, mailbox } from '../index.mjs'
+import { apply, mailbox, registerMailbox } from '../index.mjs'
 import { isPaused } from '../client.mjs'
 
 const task = { target: 'host-codex', task: 'Summarize', context: ['Data'] }
@@ -13,6 +13,50 @@ async function setup(t) {
   for (const sub of ['in', 'out']) await mkdir(dir + '/' + sub)
   return [dir, mailbox(dir)]
 }
+for (const name of ['handoff_work', 'handoff_inbox']) {
+  test(name + ' discards an optional claim note before sending the strict control', async t => {
+    const [dir, box] = await setup(t)
+    const tools = new Map()
+    registerMailbox({ inject() {}, effect(f) { const clean = f(); if (typeof clean === 'function') t.after(clean) },
+      tools: { register(tool) { tools.set(tool.name, tool) } } }, box)
+    const exec = { agent: { id: 'successor' }, signal: new AbortController().signal }
+    const id = randomUUID(), note = '接管理由', updated_at = '2026-01-01T10:00:00Z'
+    const claim = extra => tools.get(name).execute({ id, action: 'claim', note, ...extra }, exec)
+    const work = { id, latest:id, owner:'cell', epoch:1, status:'review', budget_seconds:7200,
+      remaining_seconds:7160, recovery:'none', updated_at }
+    const save = () => name === 'handoff_work'
+      ? writeFile(dir+'/in/'+id+'.json', JSON.stringify({v:2,id,job:id,seq:4,mode:'text-only',state:'completed',
+          next:'none',code:'ANSWER',result:'Done',updated_at,work}))
+      : writeFile(dir+'/in/assignment-'+id+'.json', JSON.stringify({v:1,id,target:'example',sender:'host',
+          created_at:updated_at,task:'Read the sample.',owner:work.owner,epoch:work.epoch}))
+    await save()
+    for (const bad of [{authority:true}, {note:null}, {note:' '}, {note:'界'.repeat(501)}])
+      await assert.rejects(claim(bad), /INVALID_HANDOFF/)
+    assert.deepEqual(await readdir(dir+'/out'), [])
+    const acknowledge = async () => {
+      for (let n = 0; n < 100; n++) {
+        const file = (await readdir(dir+'/out')).find(f => f.startsWith('control-'))
+        if (!file) { await new Promise(resolve => setTimeout(resolve, 10)); continue }
+        const raw = JSON.parse(await readFile(dir+'/out/'+file))
+        assert.deepEqual(raw,{id:raw.id,action:'claim',work:id,latest:id,epoch:1,owner:hash(exec.agent.id)})
+        work.owner = raw.owner
+        work.epoch++
+        await save()
+        await writeFile(dir+'/in/.'+file,JSON.stringify({id:raw.id,ok:true,current:work}))
+        await rename(dir+'/in/.'+file,dir+'/in/'+file)
+        return
+      }
+      assert.fail('No claim control')
+    }
+    const [answer] = await Promise.all([claim(),acknowledge()])
+    assert.equal(answer.state, name === 'handoff_work' ? 'completed' : 'assigned')
+    assert.match(answer.claim_note, /discarded/i)
+    assert.ok(!JSON.stringify(answer).includes(note))
+    assert.equal((await claim({note:'api_key=synthetic'})).code, 'SENSITIVE_INPUT')
+    assert.equal((await readdir(dir+'/out')).length,1)
+  })
+}
+
 test('closed request contract and durable submission before acceptance', async t => {
   const [dir, box] = await setup(t)
   for (const extra of [{ target: '../x' }, { task: '' }, { context: [1] }, { context: ['界'.repeat(1800)] }, { approve: true },
@@ -1066,7 +1110,7 @@ test('shared receipt needs a valid digest and bounded UTF-8 data with safe relat
     unverified(await box.status({id}))
   }
   for (const bytes of ['bad JSON', '[]', '{}', '{"../note.txt":"private"}', '{"x.txt":1}', Buffer.from([255]),
-    JSON.stringify({'large.txt':'x'.repeat(4 * 1024 * 1024)})]) {
+    JSON.stringify({'result.txt':'output\r\n'}), JSON.stringify({'large.txt':'x'.repeat(4 * 1024 * 1024)})]) {
     await writeFile(path, bytes)
     await respond(dir, delivery, delivered(evidence, bytes))
     unverified(await mailbox(dir).status({id}))
@@ -1147,17 +1191,23 @@ test('only an explicit Cell grant accepts a candidate and Host grants retain the
 test('missing, corrupt or unsafe Cell bundles leave no delivery or parser details behind', async t => {
   const [dir, box] = await setup(t)
   const { peer, args } = cellOffer()
-  const reject = async bundle => {
+  const reject = async (bundle, issue) => {
     const failed = await exchange(dir, peer, box.delegate({...args,bundle}))
     assert.equal(failed.sent, false)
     assert.equal(failed.code, 'BUNDLE_UNAVAILABLE')
-    assert(!JSON.stringify(failed).includes('fixture-content'))
+    assert.match(failed.bundle_issue,/^[A-Z_]+$/)
+    if (issue) assert.equal(failed.bundle_issue, issue)
+    assert.doesNotMatch(JSON.stringify(failed), /fixture-content|sample\.txt|bundle-|\/out\//)
   }
-  await reject('0'.repeat(64))
+  await reject('0'.repeat(64), 'MISSING')
+  for (const invalid of ['a\rb', 'tail\r', 'a\r\r\n'])
+    await reject(await stageBundle(dir, JSON.stringify({'sample.txt':invalid})), 'LONE_CR')
+  await reject(await stageBundle(dir, JSON.stringify({'sample.txt':'ok\r\npassword=fixture-content\r\n'})), 'SENSITIVE_CONTENT')
+  await reject(await stageBundle(dir, JSON.stringify({'sample\r\nname':'fixture-content'})), 'FILE_NAME')
   const digest = await stageBundle(dir)
   const file = dir + '/out/bundle-' + digest + '.json'
   await writeFile(file, '{"other.txt":"fixture-content"}')
-  await reject(digest)
+  await reject(digest, 'DIGEST')
   await rename(file, file + '.old')
   await symlink(file + '.old', file)
   await reject(digest)
@@ -1648,6 +1698,14 @@ test('independent Cell clients open, continue after feedback, extend and close o
       assert.deepEqual(row.report_summary.window,window)
       assert.equal(row.parent,previous)
       assert.match(row.reason,/fresh handoff_probe/)
+    }
+    if (!previous) {
+      const legacy = await mailbox(dir).work({id, action:'claim'}, {owner:hash('another session')})
+      assert.equal(legacy.code,'NO_WORK_RECORD')
+      assert.match(legacy.reason,/current\.latest/)
+      assert.match(legacy.reason,/no claim/i)
+      assert.match(legacy.reason,/never resubmit/i)
+      assert.deepEqual(await readdir(dir+'/out'),[id+'.json'])
     }
     if (previous) {
       const file = dir+'/out/'+id+'.json'

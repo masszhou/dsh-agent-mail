@@ -579,6 +579,37 @@ fn cell_bundle_must_match_its_only_authorized_source() -> Result<()> {
 }
 
 #[test]
+fn bundle_keeps_crlf_through_staging_and_recheck() -> Result<()> {
+    let (temp, _) = fixtures()?;
+    let root = temp.path();
+    let mixed = "line\r\n第二行\nthird\r\n\r\nlast\r\n";
+    let raw = json!({"unix.txt":"plain\n","mixed.txt":mixed}).to_string();
+    let files = bundle(root, raw.as_bytes())?;
+    assert_eq!(files["mixed.txt"], mixed.as_bytes());
+    assert_eq!(
+        fingerprint(&files),
+        digest(&json!({"unix.txt":sha("plain\n"),"mixed.txt":sha(mixed)}))
+    );
+    let dir = root.join("stage");
+    stage(&dir, &files, &Value::Null)?;
+    assert_eq!(fs::read(dir.join("mixed.txt"))?, mixed.as_bytes());
+    assert_eq!(snapshot(&dir, false)?, files);
+    assert_eq!(candidate(root, &local(), Some(&sha(&raw)))?, files);
+    assert!(snapshot(&dir, true).is_err());
+    for bad in [
+        json!({"sample.txt":"lone\r"}),
+        json!({"sample.txt":"bad\r\r\n"}),
+        json!({"sample.txt":"\r\n \r\n"}),
+        json!({"sample.txt":"header\r\napi_key=synthetic\r\n"}),
+        json!({"bad\r\nname":"ok\r\n"}),
+        json!({"sample.txt":"header\r\n\x01"}),
+    ] {
+        assert!(bundle(root, bad.to_string().as_bytes()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn bundle_aliases_instructions_and_partial_paths_are_rejected() -> Result<()> {
     let (temp, _) = fixtures()?;
     let root = temp.path();

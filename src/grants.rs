@@ -498,6 +498,14 @@ fn path_check(name: &str, file: bool, seen: &mut BTreeMap<String, (String, bool)
     }
     Ok(())
 }
+// A CR is legal only as part of CRLF in an input file. This check never
+// changes the bytes used by sensitive(), the manifest, staging or rechecks.
+fn valid_file_text(data: &str, output: bool) -> bool {
+    if !output && data.contains('\r') {
+        return valid_text(&data.replace("\r\n", "\n"));
+    }
+    valid_text(data)
+}
 pub fn snapshot(dir: &Path, output: bool) -> Result<Files> {
     // Curated exports must not carry a local profile path or embedded account
     // even in source files; code merely mentioning field names remains valid.
@@ -534,7 +542,7 @@ pub fn snapshot(dir: &Path, output: bool) -> Result<Files> {
             remaining -= bytes.len();
             let data = std::str::from_utf8(&bytes)?;
             ensure!(
-                valid_text(data) && !PRIVATE_TEXT.is_match(data),
+                valid_file_text(data, output) && !PRIVATE_TEXT.is_match(data),
                 "PRIVATE_CONTENT"
             );
             let ext = path
@@ -591,7 +599,8 @@ pub fn candidate(root: &Path, c: &Value, bundle: Option<&str>) -> Result<Files> 
         path_check(p, true, &mut seen)?;
         ensure!(seen.len() <= 3000);
         let data = value.as_str().context("TEXT")?;
-        ensure!(valid_text(data) && !sensitive(data));
+        ensure!(valid_file_text(data, false), "INVALID_INPUT_TEXT");
+        ensure!(!sensitive(data), "SENSITIVE_INPUT");
         files.insert(p.clone(), data.as_bytes().to_owned());
     }
     Ok(files)

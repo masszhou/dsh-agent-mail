@@ -489,11 +489,18 @@ pub fn due(db: &Connection, grants: &Value, clock: &str) -> Result<Vec<Value>> {
         if digest(&grants[t]) != g {
             continue;
         }
-        let task = format!(
-            "delegate:{g}:inspect:{}:close:{latest}",
-            string(&w, "revision")?
-        );
-        let prior=db::rows(db,"SELECT state,source FROM jobs WHERE json_extract(request,'$.task')=? AND json_extract(request,'$.target')=?",[&task,t])?;
+        // A request for an evidence file is still the same close operation.
+        // Do not enqueue an independent Host copy behind a pending Cell one.
+        let revision = string(&w, "revision")?;
+        let task = format!("delegate:{g}:inspect:{revision}:close:{latest}");
+        let deliver = (grants[t]["config"]["scope"] == "deliver")
+            .then(|| format!("delegate:{g}:deliver:{revision}:close:{latest}"));
+        let prior = db::rows(
+            db,
+            "SELECT state,source FROM jobs WHERE json_extract(request,'$.target')=?
+                AND json_extract(request,'$.task') IN (?,?)",
+            params![t, task, deliver],
+        )?;
         if prior.iter().any(|r| {
             matches!(
                 r["state"].as_str(),
@@ -528,8 +535,37 @@ pub fn due(db: &Connection, grants: &Value, clock: &str) -> Result<Vec<Value>> {
     Ok(todo)
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    // Frozen detached Git source. No checkout, user repository or remote.
+    pub(crate) fn cached_revision(root: &Path, id: &str) -> Result<String> {
+        use flate2::{write::ZlibEncoder, Compression};
+        use sha1::Sha1;
+        let git = base(root, &json!({"id":id}))?.join("source");
+        crate::mkdir(&git.join("refs/heads"))?;
+        let object = |kind: &str, data: &[u8]| -> Result<String> {
+            let mut bytes = format!("{kind} {}\0", data.len()).into_bytes();
+            bytes.extend(data);
+            let oid = hex::encode(Sha1::digest(&bytes));
+            let dir = git.join("objects").join(&oid[..2]);
+            crate::mkdir(&dir)?;
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(&bytes)?;
+            crate::put(&dir.join(&oid[2..]), &encoder.finish()?)?;
+            Ok(oid)
+        };
+        let mut name = b"100644 note.txt\0".to_vec();
+        name.extend(hex::decode(object("blob", b"fixture\n")?)?);
+        let tree = object("tree", &name)?;
+        let author = "Test <fixture@example.invalid> 1700000000 +0000";
+        let revision = object(
+            "commit",
+            format!("tree {tree}\nauthor {author}\ncommitter {author}\n\nsynthetic\n").as_bytes(),
+        )?;
+        crate::put(&git.join("HEAD"), format!("{revision}\n").as_bytes())?;
+        Ok(revision)
+    }
+
     #[test]
     fn scope_recovery_and_clock() -> Result<()> {
         let tmp = scratch()?;

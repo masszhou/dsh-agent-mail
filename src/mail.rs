@@ -555,6 +555,9 @@ impl Host {
                         {
                             r["rework"] = offer;
                         }
+                        if let Ok(Some(record)) = workflow::recorded_block(db, id) {
+                            r["recorded_attempt"] = json!({"snapshot":record["snapshot"],"trace":record["trace"],"commands":record["commands"]});
+                        }
                     }
                     r["incident"] = signals;
                 }

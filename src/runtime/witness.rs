@@ -193,15 +193,20 @@ fn witness_fault(error: &anyhow::Error) -> &'static str {
 }
 
 /// Keep evidence independent of the model stream, including 404 vs no TLS.
-/// Only a body digest, byte count and status are journaled. Never store URL or body.
+/// The request journal stores only a path digest and whether it is the root.
+/// Pass the actual request path, so even transport failures have attribution.
 fn record_observation(
     db: &Connection,
     id: &str,
     phase: &str,
+    path: &str,
     result: &Result<Value>,
 ) -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS runtime_witness(job TEXT NOT NULL, seq INTEGER NOT NULL,
         phase TEXT NOT NULL, reason TEXT NOT NULL, status INTEGER, body_sha256 TEXT, bytes INTEGER, stamp TEXT NOT NULL,
+        PRIMARY KEY(job,seq));
+        CREATE TABLE IF NOT EXISTS runtime_witness_request(job TEXT NOT NULL, seq INTEGER NOT NULL,
+        path_sha256 TEXT NOT NULL, root INTEGER NOT NULL, kind TEXT NOT NULL,
         PRIMARY KEY(job,seq))")?;
     let (reason, observed) = match result {
         Ok(v)
@@ -224,10 +229,16 @@ fn record_observation(
     if seq > 128 {
         // Keep the first evidence and the latest sample. Never let a readiness
         // loop crowd out the final recheck or forensic withdrawal record.
-        tx.execute(
+        if tx.execute(
             "DELETE FROM runtime_witness WHERE job=?1 AND seq=?2 AND phase='readiness'",
             params![id, seq - 1],
-        )?;
+        )? == 1
+        {
+            tx.execute(
+                "DELETE FROM runtime_witness_request WHERE job=?1 AND seq=?2",
+                params![id, seq - 1],
+            )?;
+        }
     }
     tx.execute(
         "INSERT INTO runtime_witness VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -242,8 +253,109 @@ fn record_observation(
             crate::now()
         ],
     )?;
+    if allowed_path(path) {
+        tx.execute(
+            "INSERT INTO runtime_witness_request(job,seq,path_sha256,root,kind)
+             VALUES(?1,?2,?3,?4,'curl_get_v1')",
+            params![id, seq, sha(path), path == "/"],
+        )?;
+    }
     tx.commit()?;
     Ok(())
+}
+
+/// A pre-upgrade observation has no known request identity. Do not infer it
+/// from the current window or from another check with a similar response.
+pub(super) fn history(db: &Connection, id: &str) -> Result<Vec<Value>> {
+    const BASE: &str = "SELECT seq,phase,reason,status,body_sha256,bytes,stamp
+        FROM runtime_witness WHERE job=?1 ORDER BY seq";
+    const REQUESTS: &str = "SELECT w.seq,w.phase,w.reason,w.status,w.body_sha256,w.bytes,w.stamp,
+        r.path_sha256,r.root FROM runtime_witness w LEFT JOIN runtime_witness_request r
+        ON w.job=r.job AND w.seq=r.seq AND r.kind='curl_get_v1' WHERE w.job=?1 ORDER BY w.seq";
+    // Older databases and read-only copies may lack request columns.
+    if db.prepare(REQUESTS).is_err() {
+        if db.prepare(BASE).is_ok() {
+            return crate::db::rows(db, BASE, [id]);
+        }
+        // Early diagnostic snapshots may omit response digests and sizes.
+        return crate::db::rows(
+            db,
+            "SELECT seq,phase,reason,status FROM runtime_witness WHERE job=?1 ORDER BY seq",
+            [id],
+        );
+    }
+    let mut rows = crate::db::rows(db, REQUESTS, [id])?;
+    for row in &mut rows {
+        let valid = matches!(row["root"].as_i64(), Some(0 | 1))
+            && row["path_sha256"]
+                .as_str()
+                .is_some_and(|s| crate::hex_id(s, 64) && (s == sha("/")) == (row["root"] == 1));
+        if valid {
+            row["root"] = json!(row["root"] == 1);
+            row["client"] = json!("curl");
+            row["method"] = json!("GET");
+            row["follow_redirects"] = json!(false);
+        } else if let Some(fields) = row.as_object_mut() {
+            fields.remove("root");
+            fields.remove("path_sha256");
+        }
+    }
+    Ok(rows)
+}
+
+/// Only project the closed vocabulary into the attachment. No untyped notes,
+/// request headers, URL, raw path or body leave the Host through this channel.
+pub(super) fn report_history(db: &Connection, id: &str) -> Result<Vec<Value>> {
+    let mut rows = history(db, id)?;
+    rows.retain(|r| {
+        r["path_sha256"].is_string()
+            && r["seq"].as_u64().is_some()
+            && matches!(
+                r["phase"].as_str(),
+                Some(
+                    "propagation"
+                        | "readiness"
+                        | "handoff"
+                        | "pause"
+                        | "withdrawal"
+                        | "post_delete"
+                )
+            )
+            && matches!(
+                r["reason"].as_str(),
+                Some(
+                    "WITHDRAWN"
+                        | "WITHDRAWAL_UNVERIFIED"
+                        | "LIVE"
+                        | "HTTPS_STATUS"
+                        | "HTTPS_DNS"
+                        | "HTTPS_TLS"
+                        | "HTTPS_CONNECT"
+                        | "HTTPS_TIMEOUT"
+                        | "INVALID_CERT"
+                        | "HTTPS_TRANSPORT"
+                        | "HTTPS_LIMIT"
+                        | "CANCELLED"
+                        | "HTTPS_NO_EVIDENCE"
+                )
+            )
+            && (r["status"].is_null()
+                || r["status"]
+                    .as_u64()
+                    .is_some_and(|n| (100..=599).contains(&n)))
+            && (r["bytes"].is_null()
+                || r["bytes"]
+                    .as_u64()
+                    .is_some_and(|n| n <= MAX_RESPONSE as u64))
+            && (r["body_sha256"].is_null()
+                || r["body_sha256"]
+                    .as_str()
+                    .is_some_and(|s| crate::hex_id(s, 64)))
+            && r["stamp"]
+                .as_str()
+                .is_some_and(|s| crate::timestamp(s).is_ok())
+    });
+    Ok(rows)
 }
 
 pub(super) fn output_digest(dir: &Path) -> Result<String> {
@@ -413,7 +525,7 @@ impl Managed {
                 break;
             }
             let read = get(work, origin, first, false, notify);
-            record_observation(db, id, "propagation", &read)?;
+            record_observation(db, id, "propagation", first, &read)?;
             match read {
                 Ok(f) if f["status"] == 200 => {
                     ensure!(
@@ -482,7 +594,7 @@ impl Managed {
                 break;
             }
             let result = get(work, origin, path, false, notify);
-            record_observation(db, id, "withdrawal", &result)?;
+            record_observation(db, id, "withdrawal", path, &result)?;
             if let Ok(f) = result {
                 let status = f["status"].as_u64().unwrap_or(0);
                 if deleted(status) {
@@ -502,7 +614,7 @@ impl Managed {
                 break;
             }
             let result = get(work, origin, path, false, notify);
-            record_observation(db, id, "post_delete", &result)?;
+            record_observation(db, id, "post_delete", path, &result)?;
             let status = result
                 .ok()
                 .and_then(|f| f["status"].as_u64())
@@ -657,7 +769,7 @@ impl Witness {
             };
             self.readiness = attempt;
             let result = get(&self.work, origin, path, self.port.is_some(), notify);
-            record_observation(db, string(req, "id")?, "readiness", &result)?;
+            record_observation(db, string(req, "id")?, "readiness", path, &result)?;
             match result {
                 Ok(facts) if successful(&facts) => {
                     if window.is_object() {
@@ -748,8 +860,9 @@ impl Witness {
         if req["window"].is_object() {
             let origin = self.origin.as_deref().context("MISSING_WITNESS")?;
             let proof = self.proof.as_ref().context("MISSING_WITNESS")?;
-            let result = get(&self.work, origin, string(proof, "path")?, false, notify);
-            record_observation(db, string(req, "id")?, "pause", &result)?;
+            let path = string(proof, "path")?;
+            let result = get(&self.work, origin, path, false, notify);
+            record_observation(db, string(req, "id")?, "pause", path, &result)?;
             ensure!(
                 successful(&result?) && self.can_pause_verified(req),
                 "BUDGET_INTERRUPTION_UNVERIFIED"
@@ -801,7 +914,7 @@ impl Witness {
                 proof=window["proof"].as_object().map(|m|json!({"path":m["path"],"status":m["status"],"bytes":m["bytes"],"response_sha256":m["response_sha256"]})).unwrap_or_else(||json!({"path":"/","absence_only":true}));
                 let path = string(&proof, "path")?;
                 let result = get(&self.work, origin, path, false, notify);
-                record_observation(db, string(req, "id")?, "withdrawal", &result)?;
+                record_observation(db, string(req, "id")?, "withdrawal", path, &result)?;
                 let status = result?["status"].as_u64().context("HTTPS_STATUS")?;
                 ensure!(deleted(status), "HTTPS_WITHDRAWAL_UNVERIFIED");
                 proof["withdrawn_status"] = json!(status);
@@ -810,8 +923,9 @@ impl Witness {
                     .proof
                     .as_ref()
                     .context(self.last_fault.unwrap_or("LIVE_WITNESS_MISSING"))?;
-                let result = get(&self.work, origin, string(first, "path")?, false, notify);
-                record_observation(db, string(req, "id")?, "handoff", &result)?;
+                let path = string(first, "path")?;
+                let result = get(&self.work, origin, path, false, notify);
+                record_observation(db, string(req, "id")?, "handoff", path, &result)?;
                 proof = result?;
                 ensure!(successful(&proof), "WINDOW_NO_LONGER_LIVE");
                 item["expires_at"] = json!(expiry(window, &crate::now())?);
@@ -854,8 +968,9 @@ impl Witness {
             } else if self.port.is_some() {
                 proof["ports_closed"] = json!(true);
             } else {
-                let result = get(&self.work, origin, string(first, "path")?, false, notify);
-                record_observation(db, string(req, "id")?, "withdrawal", &result)?;
+                let path = string(first, "path")?;
+                let result = get(&self.work, origin, path, false, notify);
+                record_observation(db, string(req, "id")?, "withdrawal", path, &result)?;
                 let status = result?["status"].as_u64().context("HTTPS_STATUS")?;
                 ensure!(deleted(status), "HTTPS_WITHDRAWAL_UNVERIFIED");
                 proof["withdrawn_status"] = json!(status);
@@ -902,6 +1017,131 @@ fn expiry(window: &Value, now: &str) -> Result<String> {
 mod tests {
     use super::*;
     #[test]
+    fn same_status_and_body_distinguish_root_from_a_private_path() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        let id = crate::new_id();
+        db.execute_batch(
+            "CREATE TABLE jobs(id TEXT PRIMARY KEY,state TEXT,code TEXT);
+                          CREATE TABLE deliveries(id TEXT,job TEXT);
+                          CREATE TABLE events(job TEXT,seq INTEGER,code TEXT,stamp TEXT);",
+        )?;
+        db.execute(
+            "INSERT INTO jobs VALUES(?1,'blocked','AGENT_INCOMPLETE')",
+            [&id],
+        )?;
+        let private = "/confidential-route";
+        for path in ["/", private] {
+            let reply = json!({"status":404,"bytes":3,"response_sha256":sha("foo"),"body":"redacted-body","path":path});
+            record_observation(&db, &id, "readiness", path, &Ok(reply))?;
+        }
+        let report = super::super::evidence::inspect(&db, Some(&id))?;
+        let observations = &report["witness"];
+        assert_eq!(observations[0]["path_sha256"], sha("/"));
+        assert_eq!(observations[1]["path_sha256"], sha(private));
+        assert_eq!(observations[0]["root"], true);
+        assert_eq!(observations[1]["root"], false);
+        for row in observations.as_array().unwrap() {
+            assert_eq!(row["method"], "GET");
+            assert_eq!(row["status"], 404);
+            assert_eq!(row["follow_redirects"], false);
+            assert_eq!(row["body_sha256"], sha("foo"));
+        }
+        let raw = report.to_string();
+        assert!(!raw.contains(private) && !raw.contains("redacted-body"));
+        Ok(())
+    }
+    #[test]
+    fn read_only_legacy_journals_never_infer_request_identity() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE runtime_witness(job,seq,phase,reason,status,body_sha256,bytes,stamp);
+            INSERT INTO runtime_witness VALUES('old',1,'readiness','HTTPS_STATUS',404,NULL,0,'older');
+            PRAGMA query_only=ON;")?;
+        let old = history(&db, "old")?;
+        assert_eq!(old[0]["status"], 404);
+        assert!(old[0].get("path_sha256").is_none());
+        assert!(report_history(&db, "old")?.is_empty());
+        db.execute_batch(
+            "PRAGMA query_only=OFF;
+            CREATE TABLE runtime_witness_request(job,seq,root);
+            INSERT INTO runtime_witness_request VALUES('old',1,1);
+            PRAGMA query_only=ON;",
+        )?;
+        assert_eq!(history(&db, "old")?, old);
+        db.execute_batch(
+            "PRAGMA query_only=OFF;
+            ALTER TABLE runtime_witness DROP COLUMN body_sha256;
+            PRAGMA query_only=ON;",
+        )?;
+        assert_eq!(history(&db, "old")?[0]["status"], 404);
+        Ok(())
+    }
+
+    #[test]
+    fn partial_attachment_contains_only_host_request_metadata() -> Result<()> {
+        use super::super::evidence::{publish, Audit};
+        let root = crate::scratch()?;
+        let work = crate::scratch()?;
+        let db = crate::db::connect(root.path())?;
+        let id = crate::new_id();
+        let path = "/undisclosed";
+        let query = "/undisclosed?anything=private-value";
+        let reply = json!({"status":404,"bytes":3,"response_sha256":sha("foo"),"body":"redacted-body","path":query});
+        record_observation(&db, &id, "readiness", path, &Ok(reply))?;
+        record_observation(
+            &db,
+            &id,
+            "readiness",
+            "/",
+            &Err(anyhow::anyhow!("HTTPS_TLS")),
+        )?;
+        record_observation(
+            &db,
+            &id,
+            "readiness",
+            query,
+            &Err(anyhow::anyhow!("INVALID_WITNESS_PATH")),
+        )?;
+        let stored = crate::db::rows(&db, "SELECT * FROM runtime_witness_request", [])?;
+        assert_eq!(stored.len(), 2);
+        let shadow = Connection::open_in_memory()?;
+        shadow.execute_batch("CREATE TABLE jobs(id TEXT PRIMARY KEY,seq INTEGER)")?;
+        shadow.execute("INSERT INTO jobs VALUES(?1,1)", [&id])?;
+        let hash = sha("data");
+        let req = json!({"id":id,"manifest":[{"path":"unit","size":4,"sha256":hash,"mode":"100644"}],
+            "config":{"runtime":"host-cli","staging":true,"share":"cell"},"snapshot":digest(&json!({"unit":hash})),
+            "target":"sample","grant":sha("grant")});
+        let mut audit = Audit::new(&shadow, work.path(), &req)?;
+        audit.record(&shadow, "test -s unit", 1, "", false, 5)?;
+        let mut verdict = json!({"outcome":"blocked"});
+        audit.finish(&mut verdict);
+        let details = json!({"target":"sample","grant":req["grant"],"snapshot":req["snapshot"],"commands":1,"trace":verdict["trace"],"intent":"inspect"});
+        let digest = publish(root.path(), &req, &verdict, &details, None)?;
+        let bytes = crate::read_file(
+            &root.path().join(format!("in/report-{id}.json")),
+            1024 * 1024,
+        )?;
+        assert_eq!(digest, sha(&bytes));
+        let doc = crate::decode(&bytes)?;
+        assert_eq!(doc["partial"], true);
+        assert!(doc.get("deployment").is_none());
+        assert_eq!(doc["witness"][0]["path_sha256"], sha(path));
+        assert_eq!(doc["witness"][1]["reason"], "HTTPS_TLS");
+        assert_eq!(doc["witness"][1]["root"], true);
+        assert_eq!(doc["witness"].as_array().unwrap().len(), 2);
+        for raw in [
+            doc.to_string(),
+            json!(stored).to_string(),
+            json!(history(&db, &id)?).to_string(),
+        ] {
+            assert!(
+                !raw.contains(path)
+                    && !raw.contains("private-value")
+                    && !raw.contains("redacted-body")
+            );
+        }
+        Ok(())
+    }
+    #[test]
     fn bounded_window_no_implicit_extension() {
         let now = "2026-01-01T10:00:00Z";
         let mut w = json!({"action":"open","minutes":60,"expires_at":"2026-01-01T11:00:00Z","hard_end":"2026-01-01T11:30:00Z"});
@@ -917,9 +1157,16 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         let data = json!({"status":404,"bytes":3,"response_sha256":sha("foo"),"body":"sensitive","path":"/private"});
         for phase in ["readiness", "withdrawal"] {
-            record_observation(&db, "x", phase, &Ok(data.clone())).unwrap();
+            record_observation(&db, "x", phase, "/private", &Ok(data.clone())).unwrap();
         }
-        record_observation(&db, "x", "withdrawal", &Err(anyhow::anyhow!("HTTPS_TLS"))).unwrap();
+        record_observation(
+            &db,
+            "x",
+            "withdrawal",
+            "/private",
+            &Err(anyhow::anyhow!("HTTPS_TLS")),
+        )
+        .unwrap();
         let codes: String = db
             .query_row(
                 "SELECT group_concat(reason) FROM runtime_witness WHERE job='x' ORDER BY seq",

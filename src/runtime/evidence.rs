@@ -693,9 +693,24 @@ pub fn publish(
     details: &Value,
     partial_returned: Option<&str>,
 ) -> Result<String> {
-    let report = build(request, verdict, details, partial_returned)?;
+    let mut report = build(request, verdict, details, partial_returned)?;
     let id = string(request, "id")?;
-    let bytes = serde_json::to_vec(&report)?;
+    let mut bytes = serde_json::to_vec(&report)?;
+    // Optional Host-only measurements never decide success and never replace
+    // the required deployment proof. Preserve compatibility with older logs.
+    if request["config"]["runtime"] == "host-cli" && request["config"]["staging"] == true {
+        if let Ok(rows) =
+            crate::db::read(root).and_then(|db| super::witness::report_history(&db, id))
+        {
+            if !rows.is_empty() {
+                report["witness"] = Value::Array(rows);
+                let extended = serde_json::to_vec(&report)?;
+                if extended.len() <= MAX_REPORT {
+                    bytes = extended;
+                }
+            }
+        }
+    }
     let hash = sha(&bytes);
     crate::private(root)?;
     crate::private(&root.join("private"))?;
@@ -907,7 +922,7 @@ pub fn inspect(db: &Connection, prefix: Option<&str>) -> Result<Value> {
         vec![]
     };
     let witness = if table("runtime_witness") {
-        crate::db::rows(db,"SELECT seq,phase,reason,status,body_sha256,bytes,stamp FROM runtime_witness WHERE job=? ORDER BY seq",[&id])?
+        super::witness::history(db, &id)?
     } else {
         vec![]
     };

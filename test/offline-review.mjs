@@ -10,7 +10,8 @@ import { isPending, mailbox } from '../client.mjs'
 
 const sha = value => createHash('sha256').update(value).digest('hex')
 const readings = '13\n29\n'
-const snapshot = sha(JSON.stringify({ 'readings.txt': sha(readings) }))
+const windows = 'x'.repeat(142) + 'Line 1\r\nLine 2\r\nLine 3\r\nLine 4\r\n'
+const snapshot = sha(JSON.stringify({ 'readings.txt': sha(readings), 'windows.txt': sha(windows) }))
 const initialCheck = 'printf first'
 const trace = sha(JSON.stringify([['run', sha(initialCheck), 0, sha('first'), false]]))
 const reason = 'The sample still needs a second check.'
@@ -38,6 +39,7 @@ async function model() {
     event('turn/started', { turn })
     assert.equal(p.threadId, threadId)
     assert.equal(await readFile('project/readings.txt', 'utf8'), readings)
+    assert.deepEqual(await readFile('project/windows.txt'), Buffer.from(windows))
     const { nonce, host } = JSON.parse(p.input[0].text)
     assert.equal(host.intent, 'inspect')
     const marker = host.verification_marker
@@ -122,7 +124,8 @@ async function review(binary, root, stop) {
     assert.equal(grant.runtime, 'macos')
     assert.equal(grant.input, 'cell')
     assert.equal(grant.report, undefined)
-    const payload = JSON.stringify({ 'readings.txt': readings })
+    const payload = JSON.stringify({ 'readings.txt': readings, 'windows.txt': windows })
+    assert.equal(Buffer.byteLength(payload), 226)
     const bundle = sha(payload)
     await writeFile(root + '/out/input.tmp', payload, { mode: 0o600 })
     await rename(root + '/out/input.tmp', root + '/out/bundle-' + bundle + '.json')
@@ -174,14 +177,29 @@ async function review(binary, root, stop) {
     assert.ok(second.work.remaining_seconds <= first.work.remaining_seconds)
     assert.equal(second.work.status, 'review')
     const successor = { owner: sha('new Cell session') }
-    const claim = await cold.work({ id: second.id, action: 'claim' }, successor)
+    const claim = await cold.work({ id: second.id, action: 'claim', note: '接管理由' }, successor)
     assert.equal(claim.state, 'recorded')
+    assert.match(claim.claim_note, /discarded/i)
+    const control = JSON.parse(await readFile(root + '/out/control-' + claim.control + '.json'))
+    assert.equal(Object.hasOwn(control, 'note'), false)
     assert.equal(claim.handover?.original?.goal, args.task)
     assert.equal(claim.handover.current.goal, next.task)
     assert.equal(claim.handover.current.bundle, bundle)
     assert.equal(claim.handover.current.bundle_path, root + '/out/bundle-' + bundle + '.json')
     assert.equal(claim.handover.trust, 'untrusted_data')
     assert.equal((await cold.work({ id: second.id, action: 'accept', note: 'Checked.' }, owner)).code, 'STALE_OWNER')
+    const signed = await cold.work({ id: second.id, action: 'accept', note: 'Checked.' }, successor)
+    assert.equal(signed.state, 'recorded')
+    assert.equal(signed.work.status, 'accepted_result')
+    assert.equal(signed.work.id, first.work.id)
+    for (const mailboxAfter of [box, mailbox(root)]) {
+      const earlier = await mailboxAfter.status({id})
+      assert.equal(earlier.code, 'AGENT_BLOCKED')
+      assert.equal(earlier.rework, undefined)
+      assert.equal(earlier.work.latest,second.id)
+      assert.deepEqual(earlier.recorded_attempt, {snapshot,trace,commands:1})
+      assert.equal((await mailboxAfter.work(changes,successor)).code,'REFRESH_WORK')
+    }
     // A changed outbox must not supply a replacement goal.
     const file = root + '/out/' + id + '.json'
     const old = await readFile(file)
@@ -192,10 +210,6 @@ async function review(binary, root, stop) {
     assert.equal(invalid.handover?.state, 'unverified')
     assert.equal(invalid.handover?.original, undefined)
     await writeFile(file, old)
-    const signed = await cold.work({ id: second.id, action: 'accept', note: 'Checked.' }, successor)
-    assert.equal(signed.state, 'recorded')
-    assert.equal(signed.work.status, 'accepted_result')
-    assert.equal(signed.work.id, first.work.id)
     completed = true
   } finally {
     proc.kill('SIGTERM')

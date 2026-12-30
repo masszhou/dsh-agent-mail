@@ -10,6 +10,13 @@ use std::sync::{
 };
 use std::time::Duration;
 
+// Pick exactly one worker from immutable request data, including after a
+// restart or an App review. This is only routing. The delegation handler
+// still validates the grant, parent and revision and claims the window.
+fn is_close(task: &str) -> bool {
+    task.starts_with("delegate:") && task.split(':').nth(4) == Some("close")
+}
+
 impl Host {
     pub fn settings(&self, id: &str) -> Result<Value> {
         let mut settings = runtime::settings::defaults();
@@ -87,8 +94,8 @@ impl Host {
         let active = grants::active(&self.root, &self.route)?;
         for row in db::rows(db,"SELECT j.id,j.code,j.state,j.updated,j.request,j.seq,j.source,a.grant_id FROM jobs j LEFT JOIN agent_runs a ON j.id=a.job
     WHERE j.state='needs_decision' OR j.code IN ('CELL_INPUT_REQUIRED','CELL_CHECK_REQUIRED')",[])?{
-   if separate&&self.cleanup_only!=(row["source"]=="host"){continue}
    let id=string(&row,"id")?;let r=decode(string(&row,"request")?.as_bytes())?;
+   if separate&&self.cleanup_only!=(row["source"]=="host"||is_close(string(&r,"task")?)){continue}
    if !plans::available(self,id)?{continue}
    if self.cancelled(id)?{self.change(id,"cancelled","CANCELLED","none",None)?;continue}
    if let Some(grant)=row["grant_id"].as_str(){
@@ -186,7 +193,18 @@ impl Host {
     }
     pub(crate) fn schedule(&self, separate: bool) -> Result<bool> {
         self.scan(false)?;
-        if self.cleanup_only&&!db::exists(&self.db,"SELECT 1 FROM test_windows WHERE state NOT IN ('closed','released_unverified') LIMIT 1",[])?{return Ok(false)}
+        // A stale close must still receive a terminal receipt if the window
+        // finished while its request was queued.
+        if self.cleanup_only
+            && !db::exists(
+                &self.db,
+                "SELECT 1 FROM test_windows WHERE state NOT IN ('closed','released_unverified')
+             UNION ALL SELECT 1 FROM jobs WHERE state IN ('accepted','needs_decision') LIMIT 1",
+                [],
+            )?
+        {
+            return Ok(false);
+        }
         self.followups_for(separate)?;
         if !self.cleanup_only {
             self.purge()?;
@@ -200,12 +218,12 @@ impl Host {
         let calls:i64=self.db.query_row("SELECT count(*) FROM events WHERE state='dispatching' AND code='DISPATCHING' AND stamp>?",[after(&clock,-3600)?],|row|row.get(0))?;
         for row in db::rows(&self.db,"SELECT id,request,source,code FROM jobs WHERE state='accepted' ORDER BY source!='host',code='WAITING_CAPACITY',rowid",[])?{
    let id=string(&row,"id")?;
-   if separate&&self.cleanup_only!=(row["source"]=="host"){continue}
-   if self.stopped(){break}
-   if self.cancelled(id)?{self.change(id,"cancelled","CANCELLED","none",None)?;return Ok(true)}
    let mut r=decode(string(&row,"request")?.as_bytes())?;
    let task=string(&r,"task")?.to_owned();
-   let is_close=task.starts_with("delegate:")&&task.split(':').nth(4)==Some("close");
+   let is_close=is_close(&task);
+   if separate&&self.cleanup_only!=(row["source"]=="host"||is_close){continue}
+   if self.stopped(){break}
+   if self.cancelled(id)?{self.change(id,"cancelled","CANCELLED","none",None)?;return Ok(true)}
    if self.cleanup_only{ensure!(is_close,"INVALID_RECOVERY_TASK");}
    let settings=self.settings(id)?;
    // Only the Host's actual resume event starts a new review period. Derive
@@ -329,24 +347,31 @@ pub fn serve(root: &Path, args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn cleanup_survives_another_busy_job_and_exhausted_budget() -> Result<()> {
+    fn busy_host(
+        scope: &str,
+        with_snapshot: bool,
+    ) -> Result<(tempfile::TempDir, Host, String, String)> {
         let tmp = scratch()?;
         let root = tmp.path();
         init(root)?;
         let policy = json!({"binary":"/usr/bin/false","targets":{"local":{"handler":"text-only"}},"hourly_limit":1});
         write_json(&root.join("route.json"), &policy)?;
         mkdir(&root.join("private/approvals"))?;
-        let cfg = json!({"target":"ephemeral","project":"sample","runtime":"host-cli","scope":"inspect","input":"git",
+        let cfg = json!({"target":"ephemeral","project":"sample","runtime":"host-cli","scope":scope,"input":"git",
    "report":true,"ref":"refs/heads/main","repository":root.join("unavailable"),"staging":true,"preview_domain":"example.invalid",
    "window":{"minutes":60,"max_minutes":120},"brief":"Verify ephemeral resources.",
+   "window_brief":"Restore this isolated fixture only.",
    "desktop":{"review":"ask","mcp":false,"bindings":[]}});
         write_json(&root.join("private/approvals/t.json"), &cfg)?;
         let g = grants::issue(root, &policy, "t")?;
         let k = string(&g, "id")?;
-        let revision = "f".repeat(40);
         let host = Host::open(root, Default::default(), true)?;
         let id = new_id();
+        let revision = if with_snapshot {
+            windows::tests::cached_revision(root, &id)?
+        } else {
+            "f".repeat(40)
+        };
         let r = json!({"v":2,"id":id,"target":"ephemeral","task":format!("delegate:{k}:inspect:{revision}:open"),
     "context":["live"],"created_at":now(),"expires_at":after(&now(),3600)?});
         host.accept(&r, "cell")?;
@@ -371,6 +396,13 @@ mod tests {
         let other = new_id();
         host.accept(&json!({"v":2,"id":other,"target":"local","task":"unrelated wait","context":[],"created_at":now(),"expires_at":after(&now(),3600)?}),"cell")?;
         host.fence(&other, "text-only")?;
+        Ok((tmp, host, id, other))
+    }
+
+    #[test]
+    fn cleanup_survives_another_busy_job_and_exhausted_budget() -> Result<()> {
+        let (tmp, host, id, other) = busy_host("inspect", false)?;
+        let root = tmp.path();
         let cleanup = host.cleanup_worker()?;
         assert!(cleanup.schedule(true)?);
         let close = db::one(&host.db, "SELECT id,code FROM jobs WHERE source='host'", [])?.unwrap();
@@ -388,6 +420,246 @@ mod tests {
         );
         assert!(!cleanup.schedule(true)?);
         assert!(Host::open(root, Default::default(), true).is_err());
+        Ok(())
+    }
+
+    fn cell_close(host: &Host, opening: &str) -> Result<Value> {
+        let w = windows::lookup(&host.db, opening)?.unwrap();
+        let grant = string(&w, "grant")?;
+        let revision = string(&w, "revision")?;
+        Ok(json!({"v":2,"id":new_id(),"target":"ephemeral",
+            "task":format!("delegate:{grant}:inspect:{revision}:close:{opening}"),
+            "context":["Testing is complete. Close this window."],"created_at":now(),"expires_at":after(&now(),3600)?}))
+    }
+
+    #[test]
+    fn accepted_cell_close_owns_expiry_even_while_normal_worker_is_busy() -> Result<()> {
+        let (_tmp, host, opening, busy) = busy_host("inspect", false)?;
+        let req = cell_close(&host, &opening)?;
+        let id = string(&req, "id")?;
+        write_json(&host.root.join(format!("out/{id}.json")), &req)?;
+        host.scan(false)?;
+        assert!(db::exists(
+            &host.db,
+            "SELECT 1 FROM jobs WHERE id=? AND source='cell' AND state='accepted'",
+            [id]
+        )?);
+        let cleanup = host.cleanup_worker()?;
+        assert!(windows::due(
+            &cleanup.db,
+            &grants::active(&host.root, &host.route)?,
+            &now()
+        )?
+        .is_empty());
+        let ran = cleanup.schedule(true)?;
+        let job = db::one(
+            &host.db,
+            "SELECT state,code,source FROM jobs WHERE id=?",
+            [id],
+        )?
+        .unwrap();
+        assert!(ran, "explicit close after independent cleanup tick: {job}");
+        assert_eq!(
+            job,
+            json!({"state":"blocked","code":"PROJECT_UNAVAILABLE","source":"cell"})
+        );
+        assert!(db::exists(
+            &host.db,
+            "SELECT 1 FROM jobs WHERE id=? AND state='dispatching'",
+            [&busy]
+        )?);
+        assert!(!db::exists(
+            &host.db,
+            "SELECT 1 FROM jobs WHERE source='host'",
+            []
+        )?);
+        assert!(!cleanup.schedule(true)?);
+        Ok(())
+    }
+
+    #[test]
+    fn deliver_and_inspect_close_refer_to_one_expiry_operation() -> Result<()> {
+        let (_tmp, host, opening, _) = busy_host("deliver", false)?;
+        let mut req = cell_close(&host, &opening)?;
+        req["task"] = string(&req, "task")?
+            .replace(":inspect:", ":deliver:")
+            .into();
+        let id = string(&req, "id")?;
+        assert_eq!(host.accept(&req, "cell")?, "NEW");
+        let cleanup = host.cleanup_worker()?;
+        let due = windows::due(
+            &cleanup.db,
+            &grants::active(&host.root, &host.route)?,
+            &now(),
+        )?;
+        assert!(
+            due.is_empty(),
+            "additional Host requests for the same window: {}",
+            due.len()
+        );
+        assert!(cleanup.schedule(true)?);
+        assert!(db::exists(
+            &host.db,
+            "SELECT 1 FROM jobs WHERE id=? AND source='cell' AND code='PROJECT_UNAVAILABLE'",
+            [id]
+        )?);
+        assert!(!db::exists(
+            &host.db,
+            "SELECT 1 FROM jobs WHERE source='host'",
+            []
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn cell_close_uses_one_review_and_never_races_the_ordinary_worker() -> Result<()> {
+        let (_tmp, host, opening, _) = busy_host("inspect", true)?;
+        let req = cell_close(&host, &opening)?;
+        let id = string(&req, "id")?;
+        assert_eq!(host.accept(&req, "cell")?, "NEW");
+        let mut duplicate = req.clone();
+        duplicate["id"] = new_id().into();
+        assert_eq!(host.accept(&duplicate, "cell")?, "LINKED");
+        let cleanup = host.cleanup_worker()?;
+        assert!(!host.schedule(true)?);
+        assert!(cleanup.schedule(true)?);
+        assert!(!cleanup.schedule(true)?);
+        let pending = consent::pending(&host.root)?;
+        assert_eq!(pending.len(), 1);
+        let review = &pending[0];
+        assert_eq!(review["scope_review"], "recovery");
+        assert_eq!(review["job"], id);
+        assert_eq!(windows::lookup(&host.db, id)?.unwrap()["launched"], 0);
+        consent::command(
+            &host.root,
+            &json!({"action":"answer","id":review["id"],
+            "nonce":review["nonce"],"choice":"deny"}),
+            &host.route,
+        )?;
+        assert!(!host.schedule(true)?);
+        assert!(cleanup.schedule(true)?);
+        assert!(!cleanup.schedule(true)?);
+        assert!(consent::pending(&host.root)?.is_empty());
+        for r in [&req, &duplicate] {
+            let file = host.root.join(format!("in/{}.json", string(r, "id")?));
+            let receipt = read_json(&file, 16384)?;
+            assert_eq!(receipt["job"], id);
+            assert_eq!(receipt["code"], "APPROVAL_DENIED");
+        }
+        assert_eq!(windows::lookup(&host.db, id)?.unwrap()["state"], "failed");
+        assert!(!db::exists(
+            &host.db,
+            "SELECT 1 FROM events WHERE job=? AND state='dispatching'",
+            [id]
+        )?);
+        assert!(!db::exists(
+            &host.db,
+            "SELECT 1 FROM jobs WHERE source='host'",
+            []
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_close_cannot_start_again_even_after_the_prior_close_finishes() -> Result<()> {
+        let (_tmp, host, opening, _) = busy_host("inspect", false)?;
+        let req = cell_close(&host, &opening)?;
+        let id = string(&req, "id")?;
+        assert_eq!(host.accept(&req, "cell")?, "NEW");
+        let record = grants::active(&host.root, &host.route)?["ephemeral"].clone();
+        let window = windows::lookup(&host.db, &opening)?.unwrap();
+        windows::claim(
+            &host.db,
+            windows::Claim {
+                job: id,
+                config: &record["config"],
+                token: string(&window, "grant")?,
+                revision: string(&window, "revision")?,
+                action: "close",
+                parent: Some(&opening),
+            },
+        )?;
+        host.change(id, "dispatching", "DISPATCHING", "host", None)?;
+        let cleanup = host.cleanup_worker()?;
+        for completed in [false, true] {
+            let mut other = cell_close(&host, &opening)?;
+            other["context"] = json!([format!("Different request after completion={completed}")]);
+            assert_eq!(host.accept(&other, "cell")?, "NEW");
+            if completed {
+                host.change(id, "completed", "AGENT_EXECUTED", "none", None)?;
+            }
+            assert!(cleanup.schedule(true)?);
+            assert!(!cleanup.schedule(true)?);
+            assert!(db::exists(
+                &host.db,
+                "SELECT 1 FROM jobs WHERE id=? AND code='STALE_WINDOW'",
+                [string(&other, "id")?]
+            )?);
+            assert_eq!(windows::lookup(&host.db, &opening)?.unwrap()["latest"], id);
+        }
+        assert_eq!(
+            db::rows(
+                &host.db,
+                "SELECT job FROM window_turns WHERE action='close'",
+                []
+            )?
+            .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn close_before_deadline_still_honors_expiry_cancel_and_grant() -> Result<()> {
+        let (_tmp, host, opening, _) = busy_host("inspect", false)?;
+        host.db.execute(
+            "UPDATE test_windows SET expires_at=?,hard_end=?",
+            params![after(&now(), 600)?, after(&now(), 3600)?],
+        )?;
+        runtime::settings::save(&host.root, &json!({"global":{"queue":1},"projects":{}}))?;
+        let cleanup = host.cleanup_worker()?;
+        for expected in [
+            "EXPIRED",
+            "CANCELLED",
+            "GRANT_UNAVAILABLE",
+            "PROJECT_UNAVAILABLE",
+        ] {
+            let mut req = cell_close(&host, &opening)?;
+            req["context"] = json!([format!("Close case {expected}")]);
+            if expected == "EXPIRED" {
+                req["created_at"] = after(&now(), -120)?.into();
+                req["expires_at"] = after(&now(), 120)?.into();
+            } else if expected == "GRANT_UNAVAILABLE" {
+                let grant = windows::lookup(&host.db, &opening)?.unwrap();
+                req["task"] = string(&req, "task")?
+                    .replace(string(&grant, "grant")?, &sha("unrelated"))
+                    .into();
+            }
+            assert_eq!(host.accept(&req, "cell")?, "NEW");
+            let id = string(&req, "id")?;
+            if expected == "CANCELLED" {
+                host.db.execute("INSERT INTO cancel VALUES(?)", [id])?;
+            }
+            assert!(cleanup.schedule(true)?);
+            assert!(db::exists(
+                &host.db,
+                "SELECT 1 FROM jobs WHERE id=? AND code=?",
+                [id, expected]
+            )?);
+            assert!(!db::exists(
+                &host.db,
+                "SELECT 1 FROM events WHERE job=? AND state='dispatching'",
+                [id]
+            )?);
+            if expected != "PROJECT_UNAVAILABLE" {
+                assert!(windows::lookup(&host.db, id)?.is_none());
+            }
+        }
+        assert!(!db::exists(
+            &host.db,
+            "SELECT 1 FROM jobs WHERE source='host'",
+            []
+        )?);
         Ok(())
     }
 }

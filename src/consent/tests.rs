@@ -1198,3 +1198,36 @@ fn active_recovery_session_must_still_match_its_reviewed_reader() -> Result<()> 
     }
     Ok(())
 }
+#[test]
+fn replacing_a_witness_requires_fresh_approval_and_verified_status_even_with_saved_access(
+) -> Result<()> {
+    let mut f = failed_open(true)?;
+    let root = f.id().to_owned();
+    let key = window_key(&f.token, &json!({"id":root}));
+    for item in ["task", "cli-witness"] {
+        remember(&f.root, &key, item, Some(true))?;
+    }
+    let mut offer = add_reader(&f)?;
+    offer["bindings"][0]["alias"] = json!("witness");
+    put(&f.root.join("private/recovery-tools/ops.json"), &offer)?;
+    let prompt = f.ask("close")?;
+    assert_eq!(prompt["scope_review"], "recovery");
+    assert_eq!(prompt["recovery_review"]["digest"], digest(&offer));
+    f.cmd(&approve_window(&prompt))?;
+    assert_eq!(f.verify()?, Some(true));
+    f.run()?;
+    let mut session = f.session()?;
+    assert!(session.readers.contains("witness"));
+    assert!(session.checks.contains("checker"));
+    assert!(session.witnesses.contains("witness"));
+    session.record(
+        json!({"alias":"checker","result":"OK","exit":0,"verified":true,"status_check":true}),
+    )?;
+    for (verified, expected) in [(false, "blocked"), (true, "done"), (false, "blocked")] {
+        session.record(json!({"alias":"witness","result":"OK","exit":0,"verified":verified,"status_check":true}))?;
+        let mut result = json!({"outcome":"done"});
+        session.reconcile(&mut result)?;
+        assert_eq!(result["outcome"], expected);
+    }
+    Ok(())
+}

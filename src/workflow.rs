@@ -212,29 +212,39 @@ pub(crate) fn offline_revision(
     route: &Value,
     id: &str,
 ) -> Result<Option<Value>> {
+    let Some(row) = recorded_block(db, id)? else {
+        return Ok(None);
+    };
+    if !db::exists(db,"SELECT 1 FROM work_items WHERE latest=? AND status IN ('blocked','changes_requested') AND recovery='none'",[id])? {return Ok(None)}
+    let grant = grants::active(root, route)?;
+    let record = &grant[string(&row, "target")?];
+    let cfg = &record["config"];
+    if cfg["runtime"] != "macos"
+        || cfg.get("window").is_some()
+        || cfg["report"] == true
+        || digest(record) != row["grant"]
+    {
+        return Ok(None);
+    }
+    Ok(Some(row))
+}
+
+/// A historical action record is never an offer to perform another action.
+/// Its hashes remain checkable even after the job is superseded or revoked.
+pub(crate) fn recorded_block(db: &Connection, id: &str) -> Result<Option<Value>> {
     let Some(row) = db::one(
         db,
         "SELECT j.result,a.grant_id,a.snapshot,a.trace,a.calls,a.intent,w.target,w.id AS work
-        FROM jobs j JOIN agent_runs a ON j.id=a.job JOIN work_items w ON w.latest=j.id
+        FROM jobs j JOIN agent_runs a ON j.id=a.job JOIN work_jobs x ON x.job=j.id
+        JOIN work_items w ON w.id=x.work_id
         WHERE j.id=? AND j.state='blocked' AND j.code='AGENT_BLOCKED' AND a.calls>0
-        AND w.status IN ('blocked','changes_requested') AND w.recovery='none'
         AND NOT EXISTS(SELECT 1 FROM window_turns WHERE job=j.id)",
         [id],
     )?
     else {
         return Ok(None);
     };
-    let grant = grants::active(root, route)?;
     let t = string(&row, "target")?;
-    let record = &grant[t];
-    let cfg = &record["config"];
-    if cfg["runtime"] != "macos"
-        || cfg.get("window").is_some()
-        || cfg["report"] == true
-        || digest(record) != row["grant_id"]
-    {
-        return Ok(None);
-    }
     let state = runtime::attempt(db, id)?;
     let c = &state["checkpoint"];
     if state["phase"] != "settled"

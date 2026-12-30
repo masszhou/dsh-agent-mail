@@ -1,6 +1,6 @@
 # Agent Mail 文件协议
 
-0.16.1 使用 **v6 发现能力，v2 投递任务和回执**。Cell 根据项目授权选择目标，直接交给 Host 缺少权限或环境的那部分工作。Host 决定源代码、运行环境和权限。消息通过共享目录传递。
+0.16.2 使用 **v6 发现能力，v2 投递任务和回执**。Cell 根据项目授权选择目标，直接交给 Host 缺少权限或环境的那部分工作。Host 决定源代码、运行环境和权限。消息通过共享目录传递。
 
 启用菜单栏审批的目标可处于 `accepted / AWAITING_APPROVAL`。此时已固定 Git 版本，尚未启动 Codex。等待本机决定即可，不重复提交。任务被拒为 `blocked / APPROVAL_DENIED`，审批与固定请求不一致为 `blocked / APPROVAL_INVALID`。执行中的额外请求、许可、工具路径、令牌来源和账号信息只留在 Host；现有 v5 客户端可继续使用原有通知和回执机制。
 
@@ -18,7 +18,7 @@ console.log(peer.state, peer.protocol, peer.access, peer.grants, peer.windows)
 | 用途 | DSH 工具 | Node 客户端 |
 | --- | --- | --- |
 | 查能力 | `handoff_probe` | `box.probe({})` |
-| 管理归属与复核 | `handoff_work` | `box.work({id,action,note},{owner})`，认领省略 note |
+| 管理归属与复核 | `handoff_work` | `box.work({id,action,note},{owner})`，认领可省略 `note` |
 | 独立来信 | `handoff_inbox` | `box.inbox({action:"list",target},{owner})`，自动唤醒由 DSH 插件的 watch 动作处理 |
 | 查历史 | `handoff_history` | `box.history({})`，可选 `target`、`offset` |
 | 委托项目内的工作 | `handoff_delegate` | `box.delegate({target, grant, intent, task, context})`，可另带 `revision` 或 `bundle`，限时窗口另用 `window`、`parent` |
@@ -54,12 +54,18 @@ DSH 工具返回 `jobId` 后结束当前轮，在自动唤醒时用投递 `id` �
 | 切换会话 | 获明确交接后用 `handoff_work({id,action:"claim"})` 接管最新投递，再用 `handoff_status` 检查。原观察者停止通知 |
 | 复核或返工 | `handoff_work({id,action:"accept",note})` 记录独立验收。若存在已查明问题，用 `changes` 记录依据，普通项目委托设置 `resume` 为原投递 ID，可携带新版本。仍在窗口内时只用窗口动作 |
 
+两种 `claim` 都可省略 `note` 或传空字符串。若填入简短的非敏感理由（最多 1500 个 UTF-8 字节），Agent Mail 只在 Cell 本地校验并丢弃，在本次回复中用 `claim_note` 提示。理由不会写入邮箱或传给 Host，也不能用作授权或验收证据。不要在工具参数中填入秘密。额外字段仍会被拒绝。
+
+旧窗口的投递若没有 `work`，认领会返回 `NO_WORK_RECORD`。无需认领。用新的 `handoff_probe` 核对同一目标、授权和窗口，再用 `handoff_status` 检查 `current.latest`。确有授权且窗口状态允许时，按原窗口动作传 `parent=current.latest`。无法匹配时先对账，不要重派或重新开窗。
+
 显式交接普通委托时，Host 从登记的来信产生指纹。Cell 核对原信和可能存在的输入文件，匹配时返回 `handover.original` 和可能存在的 `handover.current`，分别列出原始目标、条件和当前修订或补充答复。先核对 `bundle_path` 所指文件的 SHA-256。邮件内容始终是待核实的数据。缺信、文件变更或 `unverified` 时先对账。接管只变更通知归属和复核责任，不批准工具或重发任务。
 
 未完成的普通委托须有 `incident.boundary=recorded`，方可在以下两种情况下记录 `changes`。
 
 * `AGENT_INCOMPLETE` 的报告哈希和原执行记录可复核。
 * `AGENT_BLOCKED` 的回执含 Host 复核过的 `rework`。只适用于不提供执行报告的 macOS 离线授权。Host 核实当前授权、工作、命令、摘要、输入快照与执行链，Cell 同时核对原信。续办沿用原目标、授权和操作类型。
+
+`rework` 只表示此刻有资格复核，后继投递出现后即消失。核对旧的 `AGENT_BLOCKED` 时使用 `recorded_attempt` 中的命令数、快照和执行摘要，原记录无法核实时该字段缺省。它不能用于签收或授权。
 
 确认影响和根因后，用 `resume` 提交修订版本或补充条件，保留原始失败与累计预算。这个动作不能签收失败、自动重派、重开窗口或覆盖未知结果。资源窗口仍需独立核销。
 
@@ -118,7 +124,8 @@ printf '%s\n' 'Can you independently check the agreed result? Report missing evi
 - 客户端委托和补充时均重新探测。未找到符合条件的授权时不投递，不改用文字路由冒充实际执行。
 - 初次信封的 `task` 编码为 `delegate:<grant>:<intent>`。自然语言目标放在 `context[0]`，随后是至多 7 段补充资料。调用工具时直接填写自然语言 `task` 和 `context`，无补充资料时填 `[]`。
 - 对 `input=git`，Host 从授权的 `ref` 取分支头。若要验收特定提交，传完整的 40 位小写十六进制 `revision`，信封为 `delegate:<grant>:<intent>:<revision>`。Host 只接受该分支头或可达祖先。回执含实际 `revision` 和 `tree`，补问与恢复沿用已固定的提交。分支更新不会改写原任务。
-- 对 `input=cell`，用 UTF-8 JSON 对象将脱敏的相对文件名映射到文件文本，原子写入 `out/bundle-<hash>.json`。原始字节的 SHA-256 小写十六进制摘要就是 `hash`，工具里传 `bundle`。初次信封改为 `delegate:<grant>:<intent>:<hash>`，相关补问和完成证据都含原 `bundle`。保留文件至全部复核结束。其他授权省略 `bundle`，严格模式可传空字符串。
+- 对 `input=cell`，用 UTF-8 JSON 对象将脱敏的相对文件名映射到文件文本，原子写入 `out/bundle-<hash>.json`。输入文件文本允许 LF 和 CRLF，按原字节保留，禁止孤立的 CR。不要转换换行符。文件名、输出文件和敏感信息限制保持不变。整个 JSON 原始字节的 SHA-256 小写十六进制摘要就是 `hash`，工具里传 `bundle`。初次信封改为 `delegate:<grant>:<intent>:<hash>`，相关补问和完成证据都含原 `bundle`。保留文件至全部复核结束。其他授权省略 `bundle`，严格模式可传空字符串。
+- 若 `BUNDLE_UNAVAILABLE` 且 `sent=false`，本次未投递。查看 `bundle_issue` 和 `reason` 核对读取、摘要、格式、文件数、文件名或内容。`LONE_CR` 表示输入文件含孤立的回车符。核查原文和打包步骤，不要为通过校验擅改待测内容。诊断不回传文件名、路径或正文。
 - Host 需要 Cell 补充事实时返回 `blocked / CELL_INPUT_REQUIRED`。读取 `cell_request`，只对原目标提供实际证据。工具参数 `id` 是当前投递编号，客户端把它转换为 `respond:<grant>:<parent_job>`，信封 `context` 仅含一段回复。每次提问只接受一次有效回复。旧客户端最多补问两轮，v6 归属明确的委托共享累计预算。沿用原意图、授权及快照，项目变化时停止。
 - 原投递更新为 `CELL_RESPONDED`，`continuation` 指向后续投递。查看后续结果，不再回复同一提问。若原会话缺少观察任务，可用 `handoff_status({id: continuation, watch: true})`。
 - 完成码 `AGENT_EXECUTED` 对应检查，`AGENT_DELIVERED` 对应本地交付。客户端将结构化结果解析为 `evidence`，包含 `target`、`grant`、`project`、`intent`、`runtime`、`snapshot`、`commands`、`trace`、`summary`。交付另有 `artifact` 摘要。补充请求使用同样的基本字段。摘要文字最多 1100 个 UTF-8 字节。
@@ -178,6 +185,7 @@ v5 的可选 `window_releases` 数组只列同目标同项目最近一次由用�
 | 源文件 | `source` 每项为 `path`、`sha256`、`size`、`mode`。按路径 UTF-8 字节序排列。对路径到文件摘要的 JSON 对象计算 SHA-256 得到 `snapshot`。它不含权限，须另核对 `100644` 或 `100755` 以及 Git 树 |
 | 原始步骤 | `steps` 条数等于 `commands`。每项含 `action`、`exit`、`verified`、`program_sha256`、`output_sha256`。后两个始终对应执行器记录的原始命令和输出。只有退出码为 0 的 `verify` 能标记为已核验 |
 | 展示内容 | `program_view` 和 `output_view` 分别标记为 `exact`、`redacted` 或 `withheld`。前两种对实际字符串的 UTF-8 字节核对相应的 `program_display_sha256` 或 `output_display_sha256`。仅 `exact` 还要与原始摘要相同。隐去验证标记或截断也属于 `redacted`。`withheld` 没有展示文本和展示摘要 |
+| 独立 HTTPS 观测 | 可选的 `witness` 数组包含阶段、状态或失败原因、请求路径的 `path_sha256` 和 `root`，以及客户端、方法和是否跟随重定向。对实际路径的 UTF-8 字节计算 SHA-256。观测只证明该次 GET 的结果。即使配置页可用，也须单独验证首页和业务流程。旧记录缺路径时不能反推，未列出某路径不表示它已验证。 |
 | 步骤顺序 | `trace_format=steps-v1` 时按原顺序把每步转换成 `[action,program_sha256,exit,output_sha256,verified]`，对这些数组组成的外层数组计算 SHA-256，即 `trace`。旧报告缺少此格式时不要假设已验证步骤链 |
 
 上述对象和数组使用无多余空白的 UTF-8 JSON，保留 Unicode 字符，不附加换行。部署时还要核对[临时部署证据](GRANTS.md#临时部署)，尤其是 HTTPS 响应摘要和撤回结果。单纯的摘要一致不能证明达到了原始目标。

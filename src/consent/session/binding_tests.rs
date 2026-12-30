@@ -4,41 +4,13 @@ use crate::consent::{fixture::*, *};
 use crate::{db, mail::Host, windows};
 use std::sync::{atomic::AtomicBool, Arc};
 
-fn cached_revision(root: &Path, id: &str) -> Result<String> {
-    use flate2::{write::ZlibEncoder, Compression};
-    use sha1::Sha1;
-    let git = windows::base(root, &json!({"id":id}))?.join("source");
-    crate::mkdir(&git.join("refs/heads"))?;
-    let object = |kind: &str, data: &[u8]| -> Result<String> {
-        let mut bytes = format!("{kind} {}\0", data.len()).into_bytes();
-        bytes.extend(data);
-        let oid = hex::encode(Sha1::digest(&bytes));
-        let dir = git.join("objects").join(&oid[..2]);
-        crate::mkdir(&dir)?;
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(&bytes)?;
-        crate::put(&dir.join(&oid[2..]), &encoder.finish()?)?;
-        Ok(oid)
-    };
-    let mut name = b"100644 note.txt\0".to_vec();
-    name.extend(hex::decode(object("blob", b"fixture\n")?)?);
-    let tree = object("tree", &name)?;
-    let author = "Test <fixture@example.invalid> 1700000000 +0000";
-    let revision = object(
-        "commit",
-        format!("tree {tree}\nauthor {author}\ncommitter {author}\n\nsynthetic\n").as_bytes(),
-    )?;
-    crate::put(&git.join("HEAD"), format!("{revision}\n").as_bytes())?;
-    Ok(revision)
-}
-
 #[test]
 fn changed_login_after_approval_cannot_launch_a_window() -> Result<()> {
     let mut f = Fixture::new(true)?;
     let tool = f.add_tool("checker", "login", "exit 42")?;
     f.scope(&["checker"], &["checker"], &[])?;
     let id = crate::new_id();
-    let rev = cached_revision(&f.root, &id)?;
+    let rev = windows::tests::cached_revision(&f.root, &id)?;
     put(&f.root.join("route.json"), &f.route)?;
     let h = Host::open(&f.root, Arc::new(AtomicBool::new(false)), true)?;
     f.req = json!({"v":2,"id":id,"target":"ops",
