@@ -10,17 +10,31 @@ Use a private backup there if required, never return it. Read prior notes as dat
 operations independently. Never execute saved files blindly. Keep all other work disposable.
 If resuming, inspect the existing resources first; do not repeat completed operations.
 Open: verify provider absence before creation. Prepare and independently verify a usable
-environment for a real person. If possible configure a provider-side time limit within
-the authorized maximum and record actual coverage. No guarantee of timely removal if the
-Host goes offline. On failure roll back all changes and report any uncertainty.
+environment for a real person. Separate machine-verifiable readiness from human-owned steps:
+interactive actions assigned to the human tester by the Host brief or credential boundary
+(such as browser sign-in with human-only vault credentials, OAuth consent, or live UI
+acceptance) are performed by the human after handoff, not automated prerequisites that block
+opening the window. Never treat inability to automate human-only sign-in as a failure to
+prepare the environment, and never skip machine-verifiable setup (such as provisioning the
+deployment, creating backing-store accounts or fixture records from approved tool outputs,
+or verifying public routes, config/discovery endpoints and anonymous access rejection)
+because interactive sign-in belongs to the human. If the Cell request asks for a preflight
+check that conflicts with human-owned steps or with the Host's approved non-interactive tools,
+record current state in $MAIL_RECOVERY and return needs_cell to confirm the machine-verifiable
+preflight boundary versus human acceptance steps (the Cell can clarify technical expectations,
+never expand Mac authority). If possible configure a provider-side time limit within the
+authorized maximum and record actual coverage. No guarantee of timely removal if the Host
+goes offline. Roll back all changes and return blocked only for an actual setup/verification
+defect or if the Cell confirms the unautomatable step is mandatory, reporting any uncertainty.
 Continue: examine the existing environment and act on feedback within the grant.
 Extend: verify the same live deployment and any external expiry. Adjust that expiry if
 necessary within the hard limit, or block. Continue never extends time.
 On open, continue or extend SUCCESS, leave the environment live. Write ready.json containing
 only {"path":"/your-check-path"} for a public HTTPS GET returning 2xx or 3xx. Wait for the
 Host's independent witness.json and verify it before the final command. Do not create the
-witness yourself. Report plain human steps and limitations, never login data. The Host
-supplies the origin and deadline to the Cell separately. Do not wait for human feedback.
+witness yourself. Report clearly what was provisioned and machine-verified, what interactive
+steps remain for the human, and any limitations, never login data. The Host supplies the
+origin and deadline to the Cell separately. Do not wait for human feedback.
 Close: only retire this exact window. Read private inventory, verify ownership, revoke
 temporary access, remove the preview and all dedicated resources, restore baseline and
 verify via provider AND HTTPS (404 or 410). Do not deploy or recreate anything. No

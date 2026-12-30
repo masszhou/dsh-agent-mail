@@ -588,3 +588,123 @@ echo '{"verified":true}'
     assert!(text.contains("Deleted preview worker"));
     Ok(())
 }
+
+fn last_reconcile_audit(f: &Fixture) -> Result<Value> {
+    let path = f
+        .root
+        .join("private/desktop")
+        .join(format!("log-{}.jsonl", f.id()));
+    fs::read_to_string(path)?
+        .lines()
+        .rev()
+        .map(|line| crate::decode(line.as_bytes()))
+        .find(|row| {
+            row.as_ref().is_ok_and(|v| {
+                matches!(
+                    v["code"].as_str(),
+                    Some("RECONCILE_OVERRIDE" | "RECONCILE_NOTE")
+                )
+            })
+        })
+        .ok_or_else(|| anyhow!("no reconcile audit row"))?
+}
+
+#[test]
+fn reconcile_preserves_needs_cell_and_pause_after_operational_failure_while_vetoing_done(
+) -> Result<()> {
+    let mut f = Fixture::new(true)?;
+    f.add_tool("checker", "login", "echo '{\"verified\":true}'")?;
+    f.add_tool("deploy", "login", "exit 0")?;
+    f.scope(&["checker", "deploy"], &["checker"], &["deploy"])?;
+    let p = f.ask("open")?;
+    f.cmd(&approve_window(&p))?;
+    assert_eq!(f.verify()?, Some(true));
+    f.run()?;
+    let mut s = f.session()?;
+    s.record(json!({"alias":"deploy","result":"TIMEOUT_UNKNOWN","exit":null,"launched":true}))?;
+    s.record(
+        json!({"alias":"checker","result":"OK","exit":0,"status_check":true,"verified":true}),
+    )?;
+
+    // Technical follow-up to Cell must survive an earlier operational CLI failure
+    // while explicitly disclosing the prior uncertainty in the question summary.
+    let mut ask = json!({
+        "outcome": "needs_cell",
+        "summary": "Confirm whether interactive sign-in is human-owned after backing-store seeding."
+    });
+    s.reconcile(&mut ask)?;
+    assert_eq!(ask["outcome"], "needs_cell");
+    let text = ask["summary"].as_str().unwrap();
+    assert!(text.len() <= 1100);
+    assert!(text.contains("deploy(TIMEOUT_UNKNOWN)"));
+    assert!(text.contains("verified=checker"));
+    assert!(text.contains("interactive sign-in is human-owned"));
+    let ev = last_reconcile_audit(&f)?;
+    assert_eq!(ev["code"], "RECONCILE_NOTE");
+    assert_eq!(ev["model_outcome"], "needs_cell");
+    assert_eq!(ev["final_outcome"], "needs_cell");
+
+    // Budget pause must remain needs_budget so pause settlement never fails.
+    let mut pause = json!({
+        "outcome": "needs_budget",
+        "summary": "Pausing after preflight step."
+    });
+    s.reconcile(&mut pause)?;
+    assert_eq!(pause["outcome"], "needs_budget");
+
+    // Claiming completion must still be unconditionally vetoed and audited.
+    let mut done = json!({
+        "outcome": "done",
+        "summary": "Environment ready."
+    });
+    s.reconcile(&mut done)?;
+    assert_eq!(done["outcome"], "blocked");
+    let ev = last_reconcile_audit(&f)?;
+    assert_eq!(ev["code"], "RECONCILE_OVERRIDE");
+    assert_eq!(ev["model_outcome"], "done");
+    assert_eq!(ev["final_outcome"], "blocked");
+    Ok(())
+}
+
+#[test]
+fn reconcile_blocks_needs_cell_when_authority_ended_or_on_close() -> Result<()> {
+    for code in [
+        "CANCELLED",
+        "WINDOW_EXPIRED_UNKNOWN",
+        "PERMIT_REVOKED_UNKNOWN",
+    ] {
+        let mut f = Fixture::new(true)?;
+        f.add_tool("deploy", "login", "exit 0")?;
+        f.scope(&["deploy"], &[], &["deploy"])?;
+        let p = f.ask("open")?;
+        f.cmd(&approve_window(&p))?;
+        assert_eq!(f.verify()?, Some(true));
+        f.run()?;
+        let mut s = f.session()?;
+        s.record(json!({"alias":"deploy","result":code,"exit":null,"launched":true}))?;
+        let mut ask = json!({
+            "outcome": "needs_cell",
+            "summary": "Clarify preflight boundary."
+        });
+        s.reconcile(&mut ask)?;
+        assert_eq!(ask["outcome"], "blocked", "{code}");
+        let ev = last_reconcile_audit(&f)?;
+        assert_eq!(ev["code"], "RECONCILE_OVERRIDE");
+        assert_eq!(ev["model_outcome"], "needs_cell");
+        assert_eq!(ev["final_outcome"], "blocked");
+    }
+
+    let (f, mut s, _b, _work) = closing("echo '{\"verified\":true}'", true)?;
+    s.record(json!({"alias":"synthetic","result":"TIMEOUT_UNKNOWN","exit":null,"launched":true}))?;
+    let mut ask = json!({
+        "outcome": "needs_cell",
+        "summary": "Clarify cleanup check."
+    });
+    s.reconcile(&mut ask)?;
+    assert_eq!(ask["outcome"], "blocked");
+    let ev = last_reconcile_audit(&f)?;
+    assert_eq!(ev["code"], "RECONCILE_OVERRIDE");
+    assert_eq!(ev["model_outcome"], "needs_cell");
+    assert_eq!(ev["final_outcome"], "blocked");
+    Ok(())
+}

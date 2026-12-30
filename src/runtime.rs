@@ -615,6 +615,8 @@ fn run_with(
         }
         cleanup?;
         let mut v = verdict?;
+        let model_outcome = v["outcome"].as_str().map(str::to_owned);
+        let mut overridden_by: Option<&'static str> = None;
         let pausing = v["outcome"] == "needs_budget";
         phase = "reconcile";
         if pausing {
@@ -623,7 +625,11 @@ fn run_with(
             ctl.check()?
         }
         if let Some(s) = ctl.session.as_ref() {
+            let before = v["outcome"].clone();
             s.reconcile(&mut v)?;
+            if v["outcome"] != before {
+                overridden_by = Some("reconcile");
+            }
         }
         phase = "https_witness";
         if pausing {
@@ -636,14 +642,25 @@ fn run_with(
                 .confirm_pause(db, request, &mut v, ctl.notify)?;
             v["pause"]["confirmed"] = json!(true);
         } else {
+            let before = v["outcome"].clone();
             invocation.witness.finish(db, request, &mut v, ctl.notify)?;
+            if v["outcome"] != before {
+                overridden_by = Some("https_witness");
+            }
         }
         if !native && v["outcome"] == "done" {
             let output = work.join("output").read_dir()?.next().is_some();
             if output != (request["data"]["intent"] == "deliver") {
                 v["outcome"] = json!("blocked");
                 v["summary"] = json!("Artifact requirement not met.");
+                overridden_by = Some("artifact");
             }
+        }
+        if let Some(raw) = model_outcome {
+            v["model_outcome"] = json!(raw);
+        }
+        if let Some(by) = overridden_by {
+            v["overridden_by"] = json!(by);
         }
         phase = "settlement";
         invocation.audit.finish(&mut v);

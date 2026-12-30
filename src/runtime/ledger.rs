@@ -385,6 +385,12 @@ impl<'a> Ledger<'a> {
             .is_some_and(|s| s["verified"] == true);
         let mut checkpoint = json!({"outcome":verdict["outcome"],"summary":verdict["summary"],
             "commands":count,"trace":trace,"snapshot":self.snapshot,"verified":verified});
+        if let Some(raw) = verdict["model_outcome"].as_str() {
+            checkpoint["model_outcome"] = json!(raw);
+        }
+        if let Some(by) = verdict["overridden_by"].as_str() {
+            checkpoint["overridden_by"] = json!(by);
+        }
         if verdict["outcome"] == "needs_budget" {
             let pause = &verdict["pause"];
             ensure!(
@@ -642,5 +648,35 @@ mod tests {
         assert!(r.thread.is_none());
         assert_eq!(r.context()["prior_receipt"]["summary"], "inspect");
         r.arm("restored").unwrap();
+    }
+
+    #[test]
+    fn settle_records_raw_model_outcome_and_override_phase() {
+        let db = Connection::open_in_memory().unwrap();
+        let mut l = Ledger::load(&db, &req("a"), false, "ask").unwrap();
+        l.arm("thread").unwrap();
+        l.settle(
+            &json!({
+                "outcome": "blocked",
+                "model_outcome": "needs_cell",
+                "overridden_by": "reconcile",
+                "summary": "CLI result uncertain. Agent summary: Clarify boundary."
+            }),
+            &json!({"total": 1}),
+        )
+        .unwrap();
+        let state = attempt(&db, "a").unwrap();
+        assert_eq!(state["reconciliation_required"], false);
+        assert_eq!(state["checkpoint"]["outcome"], "blocked");
+        assert_eq!(state["checkpoint"]["model_outcome"], "needs_cell");
+        assert_eq!(state["checkpoint"]["overridden_by"], "reconcile");
+        db.execute(
+            "UPDATE runtime_receipts SET receipt=replace(receipt,'needs_cell','blocked') WHERE job='a'",
+            [],
+        )
+        .unwrap();
+        let tampered = attempt(&db, "a").unwrap();
+        assert_eq!(tampered["reconciliation_required"], true);
+        assert_eq!(tampered["reason"], "PRIOR_EVIDENCE_UNVERIFIED");
     }
 }

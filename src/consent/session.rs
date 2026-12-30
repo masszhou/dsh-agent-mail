@@ -278,9 +278,11 @@ impl Session {
     }
     pub fn reconcile(&self, result: &mut Value) -> Result<()> {
         require(result.is_object())?;
+        let model_outcome = result["outcome"].as_str().unwrap_or("").to_owned();
         let agent_summary = result["summary"].as_str().map(str::to_owned);
+        let closing = self.elevated && self.scope["action"] == "close";
         let mut notes = Vec::new();
-        if self.elevated && self.scope["action"] == "close" && result["outcome"] == "done" {
+        if closing && result["outcome"] == "done" {
             let missing = self
                 .checks
                 .difference(&self.verified)
@@ -321,12 +323,34 @@ impl Session {
             }
         }
         if !self.failures.is_empty() {
+            let authority_ended = self.failures.iter().any(|e| {
+                matches!(
+                    e.as_str(),
+                    "CANCELLED"
+                        | "WINDOW_EXPIRED"
+                        | "WINDOW_EXPIRED_UNKNOWN"
+                        | "PERMIT_REVOKED_UNKNOWN"
+                )
+            });
+            // Pausing for budget must never be rewritten into blocked.
+            // Non-completion communication (needs_cell / needs_decision / needs_auth)
+            // stays open on non-close turns unless authority itself ended, while
+            // still disclosing prior CLI uncertainty/denials in the summary.
+            let keep_outcome = model_outcome == "needs_budget"
+                || (!closing
+                    && !authority_ended
+                    && matches!(
+                        model_outcome.as_str(),
+                        "needs_cell" | "needs_decision" | "needs_auth"
+                    ));
             if self
                 .failures
                 .iter()
                 .any(|e| e.ends_with("_UNKNOWN") || e == "CANCELLED")
             {
-                result["outcome"] = json!("blocked");
+                if !keep_outcome {
+                    result["outcome"] = json!("blocked");
+                }
                 let mut note = if self.uncertain_tools.is_empty() {
                     let codes = self
                         .failures
@@ -378,7 +402,9 @@ impl Session {
                 .iter()
                 .all(|e| matches!(e.as_str(), "AUTH_REQUIRED" | "KEYCHAIN_UNAVAILABLE"))
             {
-                result["outcome"] = json!("needs_auth");
+                if !keep_outcome {
+                    result["outcome"] = json!("needs_auth");
+                }
                 let mut note = String::from("A Host CLI sign-in or credential was unavailable");
                 if !self.auth_tools.is_empty() {
                     note.push_str(&format!(
@@ -393,7 +419,9 @@ impl Session {
                 note.push('.');
                 notes.push(note);
             } else if result["outcome"] != "blocked" {
-                result["outcome"] = json!("blocked");
+                if !keep_outcome {
+                    result["outcome"] = json!("blocked");
+                }
                 let mut note = String::from("A required action was denied or unavailable");
                 if !self.denied_tools.is_empty() {
                     note.push_str(&format!(" ({})", format_tool_map(&self.denied_tools)));
@@ -402,9 +430,27 @@ impl Session {
                 notes.push(note);
             }
         }
+        let final_outcome = result["outcome"].as_str().unwrap_or("").to_owned();
         if !notes.is_empty() {
             let prefix = notes.join(" ");
             result["summary"] = json!(merge_summary(&prefix, agent_summary.as_deref()));
+            let code = if final_outcome != model_outcome {
+                "RECONCILE_OVERRIDE"
+            } else {
+                "RECONCILE_NOTE"
+            };
+            self.audit(
+                code,
+                json!({
+                    "model_outcome": model_outcome,
+                    "final_outcome": final_outcome,
+                    "failures": self.failures,
+                    "uncertain_tools": self.uncertain_tools,
+                    "verified": self.verified,
+                    "observed": self.observed_tools,
+                    "omitted": self.omitted_tools,
+                }),
+            )?;
         }
         Ok(())
     }
