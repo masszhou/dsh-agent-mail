@@ -141,8 +141,11 @@ private struct WindowReviewTests {
                 return
             }
             guard snapshot.pending.count==1,let r=snapshot.pending.first,
-                  let g=snapshot.grants.first(where:{$0.target==r.target && $0.id==r.grant}),
-                  case .required=WindowReview(r,grant:g) else {throw CocoaError(.fileReadCorruptFile)}
+                  let g=snapshot.grants.first(where:{$0.target==r.target && $0.id==r.grant}) else {throw CocoaError(.fileReadCorruptFile)}
+            switch WindowReview(r,grant:g) {
+            case .required, .production: break
+            default: throw CocoaError(.fileReadCorruptFile)
+            }
             let result=try press(r,g,approvalAvailable:true,deny:args[2]=="deny",snapshot:snapshot)
             FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject:result,options:.sortedKeys))
         } catch {
@@ -271,6 +274,33 @@ private struct WindowReviewTests {
         _=try press(r,evidence,approvalAvailable:true)
         _=try press(r,decode(changed(grant,["window_checks":["missing"]])),approvalAvailable:false,deny:true)
         _=try press(r,decode(changed(grant,["window_witnesses":["missing"]])),approvalAvailable:false,deny:true)
-        print("Window review passed: opening, recovery, denial, presets, unverified release, cancel and stale evidence.")
+
+        // Controlled production review card: indivisible approval, denial and malformed rejection.
+        let prodGrantObj:Object=["project":"sample","target":"sample-prod","id":"prod-grant","runtime":"host-cli",
+                                 "brief":"Controlled production backup, migration, deploy and rollback.",
+                                 "scope":"deliver","domain":"","review":"ask","managed":false,"remember":false,
+                                 "production":true,"bindings":bindings]
+        let prodReqObj:Object=["id":"prod-review","nonce":"prod-nonce","job":"prod-job","target":"sample-prod",
+                               "grant":"prod-grant","kind":"task","title":"审阅生产变更委托","body":"Deploy exact commit",
+                               "alias":"","expires":"2099-01-01T00:00:00Z","choices":["deny","task"],
+                               "allow_tools":true,"scope_review":"production","required_tools":tools]
+        let pg:Grant=try decode(prodGrantObj)
+        let pr:Request=try decode(prodReqObj)
+        let prodExpected:Object=["id":"prod-review","nonce":"prod-nonce","action":"answer","choice":"task",
+                                 "authorize_production":true,"confirm":true,"tools":tools]
+        let prodRejected:Object=["id":"prod-review","nonce":"prod-nonce","action":"answer","choice":"deny"]
+        let prodApproved=try press(pr,pg,approvalAvailable:true)
+        let prodDenied=try press(pr,pg,approvalAvailable:true,deny:true)
+        precondition(NSDictionary(dictionary:prodApproved).isEqual(to:prodExpected))
+        precondition(NSDictionary(dictionary:prodDenied).isEqual(to:prodRejected))
+        for badProd:Object in [["choices":["deny","task","project"]],["allow_tools":false],
+                               ["required_tools":["deploy"]],["scope_review":NSNull()],["window":initial]] {
+            let invalidProd:Request=try decode(changed(prodReqObj,badProd))
+            let res=try press(invalidProd,pg,approvalAvailable:false,deny:true)
+            precondition(NSDictionary(dictionary:res).isEqual(to:prodRejected))
+        }
+        let nonProd:Grant=try decode(changed(prodGrantObj,["production":false]))
+        _=try press(pr,nonProd,approvalAvailable:false,deny:true)
+        print("Window review passed: opening, recovery, production, denial, presets, unverified release, cancel and stale evidence.")
     }
 }

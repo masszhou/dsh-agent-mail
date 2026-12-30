@@ -147,6 +147,40 @@ fn selection(item: &Value, reply: &Value, cfg: &Value) -> Result<Value> {
         fresh(!extra.is_null() && reply["choice"] == "window")?;
     }
     let mut selection = json!({});
+    if review == "production" || (cfg["production"] == true && item["kind"] == "task") {
+        let required = production_tools(cfg);
+        fresh(
+            cfg["production"] == true
+                && scope.is_null()
+                && extra.is_null()
+                && review == "production"
+                && item["choices"] == json!(["deny", "task"])
+                && item["kind"] == "task"
+                && item["alias"] == ""
+                && item["allow_tools"] == true
+                && item["id"] == task_key(uid)
+                && item["required_tools"] == json!(required),
+        )?;
+        fresh(reply.get("activate_window").is_none() && reply.get("recovery_digest").is_none())?;
+        if reply["choice"] == "deny" {
+            fresh(!has(reply, &["authorize_production", "tools", "confirm"]))?;
+            return Ok(selection);
+        }
+        let tools = reply.get("tools").cloned().unwrap_or(json!([]));
+        fresh(
+            reply["choice"] == "task"
+                && reply["confirm"] == true
+                && reply["authorize_production"] == true
+                && arr(&tools)?.len() == required.len()
+                && names(&tools)? == names(&item["required_tools"])?,
+        )?;
+        selection = json!({"confirm":true,"authorize_production":true});
+        if reply.get("tools").is_some() {
+            selection["tools"] = tools;
+        }
+        return Ok(selection);
+    }
+    fresh(reply.get("authorize_production").is_none())?;
     if !review.is_null() || (cfg.get("window_brief").is_some() && item["allow_tools"] == true) {
         fresh(
             cfg.get("window_brief").is_some()
@@ -386,10 +420,39 @@ pub fn preflight(
     if !scope.is_null() {
         fresh(window["revision"] == meta["revision"])?;
     }
-    let can_select = scope["action"] == "open" && window["launched"] == 0;
+    let production = cfg["production"] == true;
+    let can_select = !production && scope["action"] == "open" && window["launched"] == 0;
     let mut review = None;
     let mut extra = Value::Null;
-    if cfg.get("window_brief").is_some() {
+    if production {
+        review = Some("production");
+        let last_unknown: Option<String> = db
+            .query_row(
+                "SELECT j.id FROM jobs j JOIN agent_runs a ON a.job=j.id
+                 WHERE j.id<>?1 AND json_extract(j.request,'$.target')=?2
+                 ORDER BY j.rowid DESC LIMIT 1",
+                params![uid, t],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .filter(|prev_id| {
+                db.query_row(
+                    "SELECT state='unknown' FROM jobs WHERE id=?",
+                    [prev_id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false)
+            });
+        if let Some(prev_id) = last_unknown {
+            let short = &prev_id[..8.min(prev_id.len())];
+            body.insert_str(
+                0,
+                &format!(
+                    "警告：此生产目标上一笔委托（{short}）执行结果不明（unknown）。请先核对线上现状与本机备份，再决定是否批准本次变更。\n\n"
+                ),
+            );
+        }
+    } else if cfg.get("window_brief").is_some() {
         if can_select {
             review = Some("open");
         } else if scope["action"] == "close" {
@@ -418,25 +481,27 @@ pub fn preflight(
         }
     }
     if let Some(kind) = review {
-        choices = vec!["deny", "window"];
-        binding["scope_review"] = json!(kind);
-        binding["required_tools"] = json!(required_tools(cfg));
-        binding["window"] = scope.clone();
-        binding["allow_tools"] = json!(true);
+        if kind == "production" {
+            choices = vec!["deny", "task"];
+            binding["scope_review"] = json!(kind);
+            binding["required_tools"] = json!(production_tools(cfg));
+            binding["allow_tools"] = json!(true);
+        } else {
+            choices = vec!["deny", "window"];
+            binding["scope_review"] = json!(kind);
+            binding["required_tools"] = json!(required_tools(cfg));
+            binding["window"] = scope.clone();
+            binding["allow_tools"] = json!(true);
+        }
     } else if can_select {
         choices.retain(|c| *c != "project");
     }
-    let mut expected = packet(
-        uid,
-        token,
-        t,
-        "task",
-        "审阅本次委托",
-        &body,
-        &expires,
-        &choices,
-        "",
-    )?;
+    let title = if review == Some("production") {
+        "审阅生产变更委托"
+    } else {
+        "审阅本次委托"
+    };
+    let mut expected = packet(uid, token, t, "task", title, &body, &expires, &choices, "")?;
     if !scope.is_null() {
         expected["window"] = scope.clone();
     }
@@ -490,7 +555,23 @@ pub fn preflight(
                 json!({"grant":token,"window":uid,"revision":revision}),
             )?;
         }
-        if review == Some("recovery") {
+        if review == Some("production") {
+            let approved_tools = json!(production_tools(cfg));
+            db.execute(
+                "INSERT OR REPLACE INTO production_approvals VALUES(?,?,?,?,?)",
+                params![uid, token, revision, approved_tools.to_string(), stamp()],
+            )?;
+            let resources = tools
+                .iter()
+                .map(|t| Ok(format!("cli-{}", s(t)?)))
+                .collect::<Result<Vec<_>>>()?;
+            audit(
+                root,
+                uid,
+                "PRODUCTION_CHANGE_APPROVED",
+                json!({"grant":token,"revision":revision,"resources":resources}),
+            )?;
+        } else if review == Some("recovery") {
             db.execute(
                 "INSERT INTO window_recovery_access VALUES(?,?,?)",
                 params![uid, s(&scope["id"])?, token],
@@ -560,14 +641,24 @@ pub fn preflight(
     }
     expected["binding"] = json!(digest(&binding));
     put(&path, &expected)?;
-    if review.is_some() {
-        audit(
-            root,
-            uid,
-            "WINDOW_REVIEW_OFFERED",
-            json!({"grant":token,"window":scope["id"],"revision":meta["revision"],
-            "review":review,"tools":expected["required_tools"],"digest":digest(&expected)}),
-        )?;
+    if let Some(kind) = review {
+        if kind == "production" {
+            audit(
+                root,
+                uid,
+                "PRODUCTION_REVIEW_OFFERED",
+                json!({"grant":token,"revision":meta["revision"],"review":kind,
+                "tools":expected["required_tools"],"digest":digest(&expected)}),
+            )?;
+        } else {
+            audit(
+                root,
+                uid,
+                "WINDOW_REVIEW_OFFERED",
+                json!({"grant":token,"window":scope["id"],"revision":meta["revision"],
+                "review":kind,"tools":expected["required_tools"],"digest":digest(&expected)}),
+            )?;
+        }
     }
     Ok(None)
 }

@@ -1,0 +1,8 @@
+This grant authorizes controlled production operations ONLY within host.brief for the exact pinned Git source.revision.
+Never touch any production account, project, database, worker, domain, secret or service outside host.brief.
+Verify target identity, live state and exact source revision before any mutating command.
+Before applying any schema migration, data change, or production deployment, create a verifiable backup and rollback metadata inside $MAIL_BACKUPS (host.backup_directory).
+$MAIL_BACKUPS is retained privately on this Mac across jobs. Never copy raw backups, credentials, private data or connection strings into output/, reports or summaries; refer only to relative filenames and SHA-256 digests.
+After applying changes, run independent post-change verification and emit OBSERVE checks with actual live values.
+If any preflight, backup, migration, deployment or verification step fails, stop forward rollout immediately. Execute an authorized rollback only when explicitly within host.brief and backed by verified live state and backup evidence; otherwise stop and report exact observed state, backup verification digests and remaining risk so the owner or Cell can decide.
+Never push Git commits, alter the Cell, leak secrets, weaken checks or declare unverified changes complete.

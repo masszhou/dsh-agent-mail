@@ -1915,3 +1915,38 @@ test('preflight distinguishes a changed executable from an unavailable credentia
     assert.equal(result.rework,undefined)
   }
 })
+
+test('production grants advertise explicitly and require an exact 40-char Git revision', async t=>{
+  const [dir,box]=await setup(t)
+  const prodGrant={ target:'sample-prod', id:hash('prod-grant'), project:'sample', scope:'deliver',
+    runtime:'host-cli', input:'git', ref:'refs/heads/main', report:true, share:'cell', production:true }
+  const peer={ selected:6, busy:false, targets:['sample-prod'], access:['host-agent'], grants:[prodGrant],
+    work:{ version:1, bidirectional:true, ownership:'epoch', default_budget_seconds:7200 },
+    max_request_bytes:4096, max_result_bytes:2048, ttl_seconds:3600 }
+  const probed=await exchange(dir,peer,box.probe({}))
+  assert.equal(probed.grants[0].production,true)
+  // Invalid combinations must be rejected on probe.
+  for (const bad of [
+    { ...prodGrant, staging:true },
+    { ...prodGrant, staging:true, remote:true },
+    { ...prodGrant, runtime:'macos', input:'cell', ref:undefined, report:undefined },
+  ]) {
+    const cleanBad=Object.fromEntries(Object.entries(bad).filter(([,v])=>v!==undefined))
+    await assert.rejects(exchange(dir,{ ...peer, grants:[cleanBad] },box.probe({})), /INVALID_HANDOFF/)
+  }
+  // Missing revision on a production grant is rejected locally before delivery.
+  const noPin=await exchange(dir,peer,box.delegate({
+    target:'sample-prod', grant:prodGrant.id, intent:'deliver',
+    task:'Deploy production update', context:[]
+  }))
+  assert.equal(noPin.sent,false)
+  assert.equal(noPin.code,'REVISION_REQUIRED')
+  // Exact 40-char revision submits cleanly.
+  const rev='c'.repeat(40)
+  const sent=await exchange(dir,peer,box.delegate({
+    target:'sample-prod', grant:prodGrant.id, intent:'deliver', revision:rev,
+    task:'Deploy pinned production update', context:[]
+  }))
+  assert.equal(sent.state,'submitted')
+  assert.ok(sent.id)
+})

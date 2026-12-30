@@ -131,11 +131,14 @@ pub fn connect(root: &Path) -> Result<Connection> {
         tx.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS one_window ON test_windows(target) WHERE state NOT IN ('closed','released_unverified');")?;
         tx.commit()?;
     }
-    // Dispatch receipts are strictly additive across upgrades.
+    // Dispatch receipts and per-job production approvals are strictly additive across upgrades.
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS dispatch_records(
    job TEXT PRIMARY KEY,epoch INTEGER NOT NULL,kind TEXT NOT NULL,heartbeat INTEGER NOT NULL,
-   completion TEXT,digest TEXT);",
+   completion TEXT,digest TEXT);
+   CREATE TABLE IF NOT EXISTS production_approvals(
+   job TEXT PRIMARY KEY,grant_id TEXT NOT NULL,revision TEXT NOT NULL,
+   tools TEXT NOT NULL,stamp TEXT NOT NULL);",
     )?;
     Ok(db)
 }

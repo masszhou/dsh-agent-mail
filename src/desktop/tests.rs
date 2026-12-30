@@ -586,6 +586,54 @@ fn swift_approval_and_denial_round_trip() -> Result<()> {
         .iter()
         .any(|e| e["code"] == "WINDOW_RELEASED_UNVERIFIED"));
     let _ = open_id;
+
+    // Round-trip a production change approval and denial through the real SwiftUI card.
+    for (action, expected) in [("deny", false), ("approve", true)] {
+        let p = crate::consent::fixture::Fixture::new(false)?;
+        crate::write_json(&p.root.join("route.json"), &p.route)?;
+        let repo = p.root.join("prod-repo");
+        fs::create_dir_all(&repo)?;
+        p.cmd(&json!({
+            "action":"register","confirm":true,"name":"prod-ops","project":"sample",
+            "ref":"refs/heads/main","repository":repo,"tracking":false,"share":true,
+            "scope":"deliver","level":"production","review":"ask",
+            "brief":"Controlled production maintenance."
+        }))?;
+        let mut token = crate::digest(&crate::grants::records(&p.root, &p.route)?["prod-ops"]);
+        let cli = p.root.join("prod-cli");
+        crate::consent::fixture::script(&cli, "exit 0")?;
+        p.cmd(&json!({
+            "action":"attach","target":"prod-ops","grant":token,"confirm":true,
+            "binding":{"alias":"deploy","source":"login","variable":"","reference":"","executable":cli}
+        }))?;
+        let record = crate::grants::records(&p.root, &p.route)?["prod-ops"].clone();
+        token = crate::digest(&record);
+        let cfg = record["config"].clone();
+        let job_id = crate::new_id();
+        let rev = p.meta["revision"].as_str().unwrap();
+        let req = json!({
+            "v":2,"id":job_id,"target":"prod-ops",
+            "task":format!("delegate:{token}:deliver:{rev}"),
+            "context":["Deploy pinned production commit"],
+            "created_at":crate::now(),"expires_at":crate::after(&crate::now(), 600)?
+        });
+        p.db.execute(
+            "INSERT INTO jobs(id,source,request,state,code,seq,updated) VALUES(?,'cell',?,'accepted','AWAITING_APPROVAL',1,?)",
+            rusqlite::params![job_id, req.to_string(), crate::now()],
+        )?;
+        let data = json!({"intent":"deliver","task":"Deploy pinned production commit","context":[]});
+        assert_eq!(
+            crate::consent::preflight(&p.root, &p.db, &req, &token, &cfg, &data, &p.meta)?,
+            None
+        );
+        let snap = bridge::wire(&p.root, br#"{"action":"snapshot"}"#.as_slice())?;
+        let bytes = swift(&p.root, &snap, action)?;
+        bridge::wire(&p.root, bytes.as_slice())?;
+        assert_eq!(
+            crate::consent::preflight(&p.root, &p.db, &req, &token, &cfg, &data, &p.meta)?,
+            Some(expected)
+        );
+    }
     Ok(())
 }
 

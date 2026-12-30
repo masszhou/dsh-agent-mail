@@ -1380,3 +1380,147 @@ fn replacing_a_witness_requires_fresh_approval_and_verified_status_even_with_sav
     }
     Ok(())
 }
+
+#[test]
+fn production_grant_requires_indivisible_per_job_approval_and_never_remembers() -> Result<()> {
+    let f = Fixture::new(false)?;
+    let repo = f.root.join("prod-repo");
+    fs::create_dir_all(&repo)?;
+    // Register a production grant through the desktop command path.
+    f.cmd(&json!({
+        "action":"register","confirm":true,"name":"prod-ops","project":"sample",
+        "ref":"refs/heads/main","repository":repo,"tracking":false,"share":true,
+        "scope":"deliver","level":"production","review":"ask",
+        "brief":"Authorized production backup, migration, worker deploy and rollback for sample."
+    }))?;
+    let records = crate::grants::records(&f.root, &f.route)?;
+    let mut prod_grant = digest(&records["prod-ops"]);
+    assert_eq!(records["prod-ops"]["config"]["production"], true);
+    assert!(records["prod-ops"]["config"].get("staging").is_none());
+    assert!(records["prod-ops"]["config"].get("window").is_none());
+    // Legacy mode and windows are rejected on production grants.
+    assert!(f
+        .cmd(&json!({
+            "action":"configure","target":"prod-ops","grant":prod_grant,
+            "review":"legacy","confirm":true
+        }))
+        .is_err());
+    assert!(f
+        .cmd(&json!({
+            "action":"configure","target":"prod-ops","grant":prod_grant,
+            "review":"ask","confirm":true,"window":{"minutes":60,"max_minutes":120}
+        }))
+        .is_err());
+
+    // Attach one login tool and one 1Password tool.
+    f.set_provider("echo read >> \"$HOME/prod-op-reads\"; printf prod-token")?;
+    let login_bin = f.root.join("prod-cli");
+    script(&login_bin, "exit 0")?;
+    f.cmd(&json!({
+        "action":"attach","target":"prod-ops","grant":prod_grant,"confirm":true,
+        "binding":{"alias":"deploy","source":"login","variable":"","reference":"","executable":login_bin}
+    }))?;
+    prod_grant = digest(&crate::grants::records(&f.root, &f.route)?["prod-ops"]);
+    let op_bin = f.root.join("prod-db");
+    script(&op_bin, "exit 0")?;
+    f.cmd(&json!({
+        "action":"attach","target":"prod-ops","grant":prod_grant,"confirm":true,
+        "binding":{"alias":"psql","source":"op","variable":"PGPASSWORD","reference":"op://Prod/DB/pass","executable":op_bin}
+    }))?;
+    let record = crate::grants::records(&f.root, &f.route)?["prod-ops"].clone();
+    prod_grant = digest(&record);
+    let cfg = record["config"].clone();
+
+    // Even if a stray permit file exists on disk, production public() and preflight() ignore it.
+    remember(&f.root, &prod_grant, "task", Some(true))?;
+    remember(&f.root, &prod_grant, "cli-deploy", Some(true))?;
+    let pub_view = public(&f.root, "prod-ops", &prod_grant)?;
+    assert_eq!(pub_view["remember"], false);
+    assert!(arr(&pub_view["bindings"])?.iter().all(|b| b["trusted"] == false));
+
+    let rev = s(&f.meta["revision"])?.to_owned();
+    let enqueue = |db: &Connection, id: &str| -> Result<Value> {
+        let req = json!({
+            "v":2,"id":id,"target":"prod-ops",
+            "task":format!("delegate:{prod_grant}:deliver:{rev}"),
+            "context":["Run production backup, migration and deploy"],
+            "created_at":stamp(),"expires_at":future(15)
+        });
+        db.execute(
+            "INSERT INTO jobs(id,source,request,state,code,seq,updated) VALUES(?,'cell',?,'accepted','AWAITING_APPROVAL',1,?)",
+            params![id, req.to_string(), stamp()],
+        )?;
+        db.execute(
+            "INSERT INTO agent_runs(job,grant_id,depth,intent) VALUES(?,?,0,'deliver')",
+            params![id, prod_grant],
+        )?;
+        Ok(req)
+    };
+
+    let job1 = crate::new_id();
+    let req1 = enqueue(&f.db, &job1)?;
+    let data = json!({"intent":"deliver","task":"Run production backup, migration and deploy","context":[]});
+    assert_eq!(
+        preflight(&f.root, &f.db, &req1, &prod_grant, &cfg, &data, &f.meta)?,
+        None
+    );
+    let card = pending(&f.root)?
+        .into_iter()
+        .find(|p| p["job"] == job1)
+        .ok_or_else(|| anyhow!("MISSING_PROD_CARD"))?;
+    assert_eq!(card["scope_review"], "production");
+    assert_eq!(card["choices"], json!(["deny", "task"]));
+    assert_eq!(card["allow_tools"], true);
+    assert_eq!(card["required_tools"], json!(["deploy", "psql"]));
+
+    // Reject partial / project / unconfirmed / wrong-tool answers.
+    for bad in [
+        answer_for(&card, "task"),
+        answer_for(&card, "project"),
+        json!({"action":"answer","id":card["id"],"nonce":card["nonce"],"choice":"task","confirm":true,"authorize_production":true,"tools":["deploy"]}),
+        json!({"action":"answer","id":card["id"],"nonce":card["nonce"],"choice":"task","confirm":true,"activate_window":true,"tools":["deploy","psql"]}),
+    ] {
+        assert!(f.cmd(&bad).is_err());
+    }
+
+    // Valid indivisible production approval.
+    f.cmd(&json!({
+        "action":"answer","id":card["id"],"nonce":card["nonce"],"choice":"task",
+        "confirm":true,"authorize_production":true,"tools":["deploy","psql"]
+    }))?;
+    assert_eq!(
+        preflight(&f.root, &f.db, &req1, &prod_grant, &cfg, &data, &f.meta)?,
+        Some(true)
+    );
+    f.db.execute("UPDATE jobs SET state='running',code='OPERATOR_STARTED' WHERE id=?", [&job1])?;
+
+    // Session loads approved tools for THIS job only and runs 1Password preflight.
+    let mut session = Session::new(&f.root, &job1, &prod_grant, &cfg)?;
+    assert!(session.check_open_credentials(&|| false)?);
+    assert_eq!(fs::read_to_string(f.root.join("prod-op-reads"))?, "read\n");
+    for b in arr(&cfg["desktop"]["bindings"])? {
+        assert!(session.authorize(
+            b,
+            &json!({"args":["status"],"cwd":"."}),
+            &mut |_| panic!("unexpected tool prompt after production approval")
+        )?);
+    }
+
+    // If job1 ends in `unknown`, job2 still requires a fresh review card AND displays an unknown warning.
+    f.db.execute("UPDATE jobs SET state='unknown',code='EXEC_UNCERTAIN' WHERE id=?", [&job1])?;
+    let job2 = crate::new_id();
+    let req2 = enqueue(&f.db, &job2)?;
+    assert_eq!(
+        preflight(&f.root, &f.db, &req2, &prod_grant, &cfg, &data, &f.meta)?,
+        None
+    );
+    let card2 = pending(&f.root)?
+        .into_iter()
+        .find(|p| p["job"] == job2)
+        .ok_or_else(|| anyhow!("MISSING_PROD_CARD_2"))?;
+    assert!(s(&card2["body"])?.contains(&job1[..8]));
+    assert!(s(&card2["body"])?.contains("unknown"));
+    // Without approval for job2, Session::new must fail.
+    assert!(Session::new(&f.root, &job2, &prod_grant, &cfg).is_err());
+    Ok(())
+}

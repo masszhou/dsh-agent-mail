@@ -266,7 +266,7 @@ struct WindowPermissions:View {
 }
 
 // Render a single Host offer. Never let the operator accidentally choose
-// a lesser scope for a task that requires dedicated window permissions.
+// a lesser scope for a task that requires dedicated window or production permissions.
 struct WindowConsent:View {
     let r:Request
     let review:WindowReview
@@ -276,8 +276,10 @@ struct WindowConsent:View {
         VStack(alignment:.leading,spacing:12) {
             if case .required(let a)=review {
                 summary(a)
+            } else if case .production(let p)=review {
+                productionSummary(p)
             } else {
-                Caution(text:"无法核对本窗口的授权范围、工具或请求版本。请刷新并核对 App 与 Host 版本，仍不匹配时可拒绝本次请求。")
+                Caution(text:"无法核对本次授权范围、工具或请求版本。请刷新并核对 App 与 Host 版本，仍不匹配时可拒绝本次请求。")
             }
             HStack {
                 Button("拒绝",role:.destructive){send(r.answer("deny"))}.tint(.gray)
@@ -286,8 +288,35 @@ struct WindowConsent:View {
                     Button(a.title){
                         send(a.payload)
                     }.tint(.sea)
+                } else if case .production(let p)=review {
+                    Button(p.title){
+                        send(p.payload)
+                    }.tint(.amber)
                 }
             }.controlSize(.large)
+        }
+    }
+
+    private func productionSummary(_ p:WindowReview.ProductionAuthorization)->some View {
+        VStack(alignment:.leading,spacing:10) {
+            Label("生产变更审批 · 仅限本次委托",systemImage:"exclamationmark.shield.fill")
+                .font(.headline).foregroundStyle(Color.amber)
+            Text("批准后，Host 将在本次委托内自主执行预检、备份、变更、核验或授权范围内的回滚。本许可仅对这一次委托有效，不记住长期权限，结束后自动失效。")
+            WindowAuthority(g:p.grant,elevated:false,heading:"生产授权范围")
+            Text(p.tools.isEmpty ? "本次不预先批准工具" : "本次一并批准的工具（\(p.tools.count)）").font(.headline)
+            ForEach(p.tools){b in
+                VStack(alignment:.leading,spacing:2) {
+                    Text(verbatim:b.alias+" · "+b.credentialLabel).textSelection(.enabled)
+                    Text(verbatim:b.executable).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+            }
+            if p.tools.contains(where: {$0.source=="op"}) {
+                Text("批准后先检查上述 1Password 字段能否读取。需要处理时会在启动 Codex 前暂停，不保存检查值。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            Text("备份保存在 Mac 私有目录（$MAIL_BACKUPS），不随任务结束删除，也不回传给 DSH。工具可使用不同参数及绑定账号的实际权限。")
+                .font(.callout).foregroundStyle(.secondary)
+            Caution(text:"此操作面向生产目标。请确认上方精确 Git 提交、变更目标与生产授权范围一致。结果不明时不会自动重试。")
         }
     }
 

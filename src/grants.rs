@@ -49,11 +49,13 @@ pub fn validate(c: &Value, route: &Value) -> Result<()> {
             && target(string(c, "project")?)
             && route["targets"].get(target_id).is_none()
     );
+    let production = c.get("production").is_some();
     ensure!(
         matches!(string(c, "scope")?, "inspect" | "deliver")
             && valid_text(brief)
-            && brief.len() <= 1024
+            && brief.len() <= if production { 2048 } else { 1024 }
             && !sensitive(brief)
+            && (!production || !consent::sensitive(brief))
     );
     let mut opt = Vec::new();
     match runtime {
@@ -67,6 +69,17 @@ pub fn validate(c: &Value, route: &Value) -> Result<()> {
             if let Some(desktop) = c.get("desktop") {
                 opt.push("desktop");
                 consent::check_options(desktop)?;
+            }
+            if c.get("production").is_some() {
+                opt.push("production");
+                ensure!(
+                    c["production"] == true
+                        && c.get("desktop").is_some()
+                        && c.get("staging").is_none()
+                        && c.get("preview_domain").is_none()
+                        && c.get("window").is_none()
+                        && c.get("preview_driver").is_none()
+                );
             }
             if let Some(dom) = c.get("preview_domain") {
                 opt.push("preview_domain");
@@ -222,7 +235,16 @@ pub fn public(r: &Value) -> Value {
     let mut v = json!({"id":digest(r)});
     let c = &r["config"];
     for k in [
-        "target", "project", "scope", "runtime", "input", "share", "ref", "report", "staging",
+        "target",
+        "project",
+        "scope",
+        "runtime",
+        "input",
+        "share",
+        "ref",
+        "report",
+        "staging",
+        "production",
     ] {
         if let Some(value) = c.get(k) {
             v[k] = value.clone()

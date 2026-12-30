@@ -95,6 +95,7 @@ pub struct Session {
     pub readers: BTreeSet<String>,
     pub recovery_note: Option<String>,
     approval: i64,
+    production: bool,
     recovery: bool,
     recovery_pin: Option<String>,
     restricted: BTreeSet<String>,
@@ -184,7 +185,23 @@ impl Session {
         } else {
             BTreeSet::new()
         };
-        let granted = if recovery {
+        let production = cfg["production"] == true;
+        let granted = if production {
+            let db = db_at(root, false)?;
+            fresh(has_table(&db, "production_approvals")?)?;
+            let approved_tools: String = db
+                .query_row(
+                    "SELECT tools FROM production_approvals WHERE job=? AND grant_id=?",
+                    params![id, token],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| anyhow!("STALE"))?;
+            let parsed = crate::decode(approved_tools.as_bytes())?;
+            let expected = json!(production_tools(cfg));
+            fresh(names(&parsed)? == names(&expected)?)?;
+            names(&expected)?
+        } else if recovery {
             names(&json!(required_tools(cfg)))?
         } else {
             BTreeSet::new()
@@ -214,6 +231,7 @@ impl Session {
             readers,
             recovery_note,
             approval,
+            production,
             recovery,
             recovery_pin,
             declined: restricted.clone(),
@@ -742,7 +760,9 @@ impl Session {
             let _lock = locked(&self.root)?;
             let task_only = self.granted.contains(a);
             if task_only
-                || (!self.window_only.contains(a) && remember(&self.root, &self.token, &key, None)?)
+                || (!self.production
+                    && !self.window_only.contains(a)
+                    && remember(&self.root, &self.token, &key, None)?)
             {
                 if !task_only {
                     self.tool_permit = Some((self.token.clone(), key));
@@ -753,7 +773,7 @@ impl Session {
                 )?;
                 return Ok(true);
             }
-            if !self.scope.is_null() && !self.recovery {
+            if !self.scope.is_null() && !self.recovery && !self.production {
                 if remember(
                     &self.root,
                     &window_key(&self.token, &self.scope),
@@ -769,7 +789,7 @@ impl Session {
                 }
                 choices.push("window");
             }
-            if !self.window_only.contains(a) && !self.recovery {
+            if !self.window_only.contains(a) && !self.recovery && !self.production {
                 choices.push("project");
             }
         }
@@ -855,12 +875,18 @@ impl Session {
         })
     }
     pub fn check_open_credentials_with(&mut self, notify: &mut Notify<'_>) -> Result<bool> {
-        if self.scope["action"] != "open" || !self.elevated {
+        let window_open = self.scope["action"] == "open" && self.elevated;
+        if !window_open && !self.production {
             return Ok(true);
         }
         let mut seen = BTreeSet::new();
-        let k = window_key(&self.token, &self.scope);
-        for name in required_tools(&self.config) {
+        let k = window_open.then(|| window_key(&self.token, &self.scope));
+        let names_list: Vec<Value> = if self.production {
+            production_tools(&self.config)
+        } else {
+            required_tools(&self.config).to_vec()
+        };
+        for name in &names_list {
             let a = s(name)?;
             let binding = arr(&self.settings["bindings"])?
                 .iter()
@@ -876,19 +902,26 @@ impl Session {
             let resource = format!("cli-{a}");
             loop {
                 notify("")?;
-                if !self.current() || !remember(&self.root, &k, &resource, None)? {
+                if !self.current()
+                    || k.as_deref()
+                        .is_some_and(|wk| !remember(&self.root, wk, &resource, None).unwrap_or(false))
+                {
                     return Ok(false);
                 }
                 // A broken op launcher config is also detected while validating
                 // the binding. Route it through the same recoverable App request.
                 let probe = self.check_program(binding).and_then(|_| {
                     vault::probe_field(reference, notify, &mut || {
-                        self.launch_guard(Some((&k, &resource)))
+                        self.launch_guard(k.as_deref().map(|wk| (wk, resource.as_str())))
                     })
                 });
                 match probe {
                     Ok(()) => {
-                        if !self.current() || !remember(&self.root, &k, &resource, None)? {
+                        if !self.current()
+                            || k.as_deref().is_some_and(|wk| {
+                                !remember(&self.root, wk, &resource, None).unwrap_or(false)
+                            })
+                        {
                             return Ok(false);
                         }
                         self.audit("OP_FIELD_READY", json!({"alias":a}))?;
@@ -903,7 +936,12 @@ impl Session {
                             return Err(e);
                         };
                         self.audit(&code, json!({"alias":a}))?;
-                        let hint=format!("{message}\n开窗前检查。尚未启动 Codex 或执行部署。继续后会在原任务中重新检查。");
+                        let prefix = if self.production {
+                            "生产变更前检查。尚未启动 Codex 或执行变更。继续后会在原任务中重新检查。"
+                        } else {
+                            "开窗前检查。尚未启动 Codex 或执行部署。继续后会在原任务中重新检查。"
+                        };
+                        let hint = format!("{message}\n{prefix}");
                         let (choice, _) = self.request(
                             "credential",
                             &format!("请检查 1Password · {a}"),

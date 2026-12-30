@@ -1,6 +1,6 @@
 # Agent Mail 文件协议
 
-0.16.6 使用 **v6 发现能力，v2 投递任务和回执**。Cell 根据项目授权选择目标，直接交给 Host 缺少权限或环境的那部分工作。Host 决定源代码、运行环境和权限。消息通过共享目录传递。
+0.17.0 使用 **v6 发现能力，v2 投递任务和回执**。Cell 根据项目授权选择目标，直接交给 Host 缺少权限或环境的那部分工作。Host 决定源代码、运行环境和权限。消息通过共享目录传递。
 
 启用菜单栏审批的目标可处于 `accepted / AWAITING_APPROVAL`。此时已固定 Git 版本，尚未启动 Codex。等待本机决定即可，不重复提交。任务被拒为 `blocked / APPROVAL_DENIED`，审批与固定请求不一致为 `blocked / APPROVAL_INVALID`。执行中的额外请求、许可、工具路径、令牌来源和账号信息只留在 Host；现有 v5 客户端可继续使用原有通知和回执机制。
 
@@ -117,10 +117,10 @@ printf '%s\n' 'Can you independently check the agreed result? Report missing evi
 
 ## 项目委托
 
-每项授权公开 `target`、`id`、`project`、`scope`、`runtime`，另按能力公开 `input`、`ref`、`share`、`report`、`staging`、`remote`。把当次授权的 `id` 填入 `grant`。它是 64 个小写十六进制字符，标识授权版本，不能鉴别发送者。一个授权可接受不同目标。撤销或更换授权后，旧 ID 不能启动新执行。
+每项授权公开 `target`、`id`、`project`、`scope`、`runtime`，另按能力公开 `input`、`ref`、`share`、`report`、`staging`、`remote`、`production`。把当次授权的 `id` 填入 `grant`。它是 64 个小写十六进制字符，标识授权版本，不能鉴别发送者。一个授权可接受不同目标。撤销或更换授权后，旧 ID 不能启动新执行。
 
 - 匹配项目与[运行环境](GRANTS.md)。`host-cli` 由 Mac 原生 Codex CLI 运行，`macos` 只允许受限检查，`isolated-linux` 使用离线容器。意图 `inspect` 只需要检查结果。`deliver` 还要求 Host 保存数据文件，须有 `scope=deliver`。该授权也能执行 `inspect`。
-- 只有原目标要求部署时才选 `staging=true`。原生远程预览还须 `remote=true`。项目授权均不允许生产发布。Cell 不得在请求中指定仓库地址、工具目录、运行环境或预览域名。
+- 只有原目标要求部署时才选 `staging=true`。原生远程预览还须 `remote=true`。普通项目授权均不允许生产发布；只有显式启用 `production=true` 的独立 `host-cli` 授权（与 `staging`/`window` 互斥）允许受控生产运维，且每次委托必须传完整 40 位 Git `revision`、在 Mac 菜单栏逐次总卡确认，同目标串行执行，备份保存在 Host 私有 `$MAIL_BACKUPS`。Cell 不得在请求中指定仓库地址、工具目录、运行环境或预览域名。
 - 客户端委托和补充时均重新探测。未找到符合条件的授权时不投递，不改用文字路由冒充实际执行。
 - 初次信封的 `task` 编码为 `delegate:<grant>:<intent>`。自然语言目标放在 `context[0]`，随后是至多 7 段补充资料。调用工具时直接填写自然语言 `task` 和 `context`，无补充资料时填 `[]`。
 - 对 `input=git`，Host 从授权的 `ref` 取分支头。若要验收特定提交，传完整的 40 位小写十六进制 `revision`，信封为 `delegate:<grant>:<intent>:<revision>`。Host 只接受该分支头或可达祖先。回执含实际 `revision` 和 `tree`，补问与恢复沿用已固定的提交。分支更新不会改写原任务。

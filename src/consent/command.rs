@@ -65,7 +65,11 @@ fn ensure_new(root: &Path, records: &Value, route: &Value, name: &str) -> Result
 fn register(root: &Path, r: &Value, route: &Value) -> Result<()> {
     let name = s(&r["name"])?;
     let level = s(&r["level"])?;
-    require(r["confirm"] == true && target(name) && matches!(level, "local" | "build" | "remote"))?;
+    require(
+        r["confirm"] == true
+            && target(name)
+            && matches!(level, "local" | "build" | "remote" | "production"),
+    )?;
     let mut cfg = json!({"target":name,"project":r["project"],"runtime":"host-cli","input":"git","report":true,
         "repository":r["repository"],"ref":r["ref"],"scope":r["scope"],"brief":r["brief"],
         "desktop":{"review":r["review"],"mcp":false,"bindings":[]}});
@@ -75,13 +79,18 @@ fn register(root: &Path, r: &Value, route: &Value) -> Result<()> {
     if r["share"] == true {
         cfg["share"] = json!("cell");
     }
-    if level != "build" {
-        cfg["staging"] = json!(true);
+    if level == "production" {
+        cfg["production"] = json!(true);
+        require(r.get("window").is_none() || r["window"].is_null())?;
+    } else {
+        if level != "build" {
+            cfg["staging"] = json!(true);
+        }
+        if level == "remote" {
+            cfg["preview_domain"] = r["domain"].clone();
+        }
+        set_window(&mut cfg, r)?;
     }
-    if level == "remote" {
-        cfg["preview_domain"] = r["domain"].clone();
-    }
-    set_window(&mut cfg, r)?;
     crate::grants::validate(&cfg, route)?;
     let _lock = locked(root)?;
     let records = crate::grants::records(root, route)?;
@@ -162,7 +171,9 @@ fn window_permit(root: &Path, r: &Value, route: &Value) -> Result<()> {
 
 pub fn command(root: &Path, r: &Value, route: &Value) -> Result<Value> {
     let action = s(&r["action"])?;
-    require(action == "answer" || !has(r, &["activate_window", "recovery_digest"]))?;
+    require(
+        action == "answer" || !has(r, &["activate_window", "authorize_production", "recovery_digest"]),
+    )?;
     require(
         action == "configure"
             || !has(
@@ -246,7 +257,7 @@ fn forget_project(root: &Path, token: &str, keys: &[String], settings: &Value) -
 }
 fn configure(cfg: &mut Value, settings: &mut Value, r: &Value) -> Result<()> {
     if r["review"] == "legacy" {
-        require(arr(&settings["bindings"])?.is_empty())?;
+        require(cfg["production"] != true && arr(&settings["bindings"])?.is_empty())?;
         for field in [
             "desktop",
             "window",
@@ -266,6 +277,10 @@ fn configure(cfg: &mut Value, settings: &mut Value, r: &Value) -> Result<()> {
     if let Some(brief) = r.get("brief") {
         require(r["confirm"] == true)?;
         cfg["brief"] = brief.clone();
+    }
+    if cfg["production"] == true {
+        require(r.get("window").is_none() || r["window"].is_null())?;
+        return Ok(());
     }
     set_window(cfg, r)?;
     if cfg.get("window").is_none() || r["window_brief"] == "" {
@@ -341,6 +356,7 @@ fn edit(root: &Path, r: &Value, route: &Value, action: &str) -> Result<()> {
                 "preview_driver",
                 "preview_recovery",
                 "preview_domain",
+                "production",
                 "staging",
                 "tools",
                 "window",

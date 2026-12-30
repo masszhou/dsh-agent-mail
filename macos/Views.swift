@@ -341,16 +341,21 @@ struct JobView:View {
                 let matched=model.snapshot.grants.first{$0.target==j.target && $0.id==grantID}
                 let elevated=detail?.window_elevated ?? (window?.grant==grantID && window?.latest==j.id ? window?.elevated:nil)
                 let recovery=detail?.events.contains{$0.code=="WINDOW_RECOVERY_APPROVED"}==true
-                let unapproved=elevated != true && detail?.events.contains{$0.code=="WINDOW_REVIEW_OFFERED"}==true
-                let inactiveTitle=j.code=="AWAITING_APPROVAL" ? "窗口授权待确认" : "窗口授权未生效"
+                let prodApproved=detail?.events.contains{$0.code=="PRODUCTION_CHANGE_APPROVED"}==true
+                let prodUnapproved=matched?.isProduction==true && !prodApproved && detail?.events.contains{$0.code=="PRODUCTION_REVIEW_OFFERED"}==true
+                let unapproved=prodUnapproved || (elevated != true && detail?.events.contains{$0.code=="WINDOW_REVIEW_OFFERED"}==true)
+                let inactiveTitle=prodUnapproved ? (j.code=="AWAITING_APPROVAL" ? "生产授权待确认" : "生产授权未生效")
+                    : (j.code=="AWAITING_APPROVAL" ? "窗口授权待确认" : "窗口授权未生效")
                 let title=matched == nil ? "非当前授权" : unapproved ? inactiveTitle :
-                    recovery ? "仅核验与回收" : elevated==true ? "窗口专用授权" : "项目默认授权"
+                    prodApproved ? "生产变更授权" : recovery ? "仅核验与回收" : elevated==true ? "窗口专用授权" : "项目默认授权"
                 DisclosureGroup {
                     Text(verbatim:grantID).font(.caption.monospaced()).textSelection(.enabled)
                     if unapproved {
-                        Text("本次申请尚无生效的窗口授权记录。").font(.callout)
+                        Text(prodUnapproved ? "本次生产委托尚无生效的变更授权记录。" : "本次申请尚无生效的窗口授权记录。").font(.callout)
                     } else if let grant=matched {
-                        if recovery {
+                        if prodApproved {
+                            Text("本次生产变更授权仅对该笔委托生效，结束后自动失效。").font(.callout)
+                        } else if recovery {
                             Text("本次只批准以下范围中核验与回收的操作，未重新开放窗口。").font(.callout)
                         }
                         Text(verbatim:grant.authority(elevated:elevated==true)).font(.callout).textSelection(.enabled)

@@ -207,7 +207,8 @@ struct GrantCard:View {
                 Text(verbatim:g.target).font(.system(size:16,weight:.semibold)).textSelection(.enabled)
                 Text(verbatim:g.project).foregroundStyle(.secondary)
                 Spacer()
-                if g.remember {Badge(title:"自动接收",color:.blue)}
+                if g.isProduction {Badge(title:"生产 · 逐次审批",color:.amber)}
+                else if g.remember {Badge(title:"自动接收",color:.blue)}
                 else if g.window_task==true {Badge(title:"窗口内自动接收",color:.blue)}
                 Badge(title:g.runtime=="host-cli" ? modeName(g.review):g.runtime,color:interactive ? .sea:.secondary)
             }
@@ -260,6 +261,8 @@ struct GrantCard:View {
                         Spacer()
                         if g.windowOnly(b.alias) && !elevated {
                             Badge(title:"仅限窗口专用授权",color:.secondary)
+                        } else if g.isProduction {
+                            Badge(title:"随生产委托逐次确认",color:.amber)
                         } else {
                             Badge(title:b.permission,color:b.trusted==true || b.window_tool==true ? .sea:.secondary)
                         }
@@ -283,7 +286,7 @@ struct GrantCard:View {
                     Button(interactive ? "审阅设置":"接入审批"){editor = .configure}
                     if interactive {
                         Button("添加 CLI"){editor = .attach}
-                        if g.hasPermits {Button("撤销记住的许可"){change("forget")}}
+                        if !g.isProduction && g.hasPermits {Button("撤销记住的许可"){change("forget")}}
                     }
                     Spacer()
                     Button("新建云端目标"){editor = .create}
@@ -337,7 +340,7 @@ struct GrantEditor:View {
             if mode=="legacy" && g.hasWindowBrief {return false}
             if authority.problem(for:g,enabled:mode != "legacy" && window.enabled) != nil {return false}
         }
-        return mode=="legacy" || (!brief.isEmpty && brief.utf8.count<=1024 && window.valid)
+        return mode=="legacy" || (!brief.isEmpty && brief.utf8.count<=(g.isProduction ? 2048:1024) && window.valid)
     }
     func save(){
         var req:[String:Any]=["action":kind.rawValue,"target":g.target,"grant":g.id]
@@ -401,18 +404,23 @@ struct GrantEditor:View {
                 Picker("额外权限",selection:$mode){
                     Text("Ask me").tag("ask")
                     Text("Approve for me").tag("auto")
-                    if kind == .configure && g.bindings.isEmpty && g.review != "legacy" {Text("原有后台").tag("legacy")}
+                    if kind == .configure && !g.isProduction && g.bindings.isEmpty && g.review != "legacy" {Text("原有后台").tag("legacy")}
                 }.pickerStyle(.segmented)
                 if mode != "legacy" {
                     if canConfigureWindow {Text("项目默认授权").font(.headline)}
-                    TextField("授权说明，写明可用的测试账号、项目和资源边界。勿填密钥。",text:$brief,axis:.vertical).lineLimit(2...4)
+                    else if g.isProduction {Text("生产授权说明（最多 2048 字节）").font(.headline)}
+                    TextField(g.isProduction
+                              ? "写明允许操作的生产项目、数据库、Worker、备份与回滚要求及禁止项。勿填密钥。"
+                              : "授权说明，写明可用的测试账号、项目和资源边界。勿填密钥。",text:$brief,axis:.vertical).lineLimit(2...5)
                     if kind == .create || (g.remote==true && !g.managed) {
                         WindowEditor(draft:$window)
                         if canConfigureWindow && (window.enabled || !authority.brief.isEmpty || g.hasWindowBrief || !authority.only.isEmpty) {
                             WindowAuthorityEditor(g:g,enabled:window.enabled,draft:$authority)
                         }
                     }
-                    Text(mode=="auto" ? "由 Codex 的自动审阅器决定额外权限。新任务和已绑定的 CLI 仍会单独请求许可，除非你选择记住。" :
+                    Text(g.isProduction
+                         ? "生产目标不提供长期自动许可。每次委托须指定精确 Git 提交，并在菜单栏确认一次后自主执行整轮变更与回滚。"
+                         : mode=="auto" ? "由 Codex 的自动审阅器决定额外权限。新任务和已绑定的 CLI 仍会单独请求许可，除非你选择记住。" :
                          "首个任务与额外权限交给你决定。工作目录内的命令与联网默认可用。可按任务或项目允许 CLI。")
                     if kind == .configure {
                         Toggle("启用本机 Codex 已配置的 MCP 服务",isOn:$mcp)
@@ -485,6 +493,7 @@ struct ProjectForm:View {
     @State private var confirm=false
     var valid:Bool {
         !project.isEmpty && !target.isEmpty && !repo.isEmpty && !branch.isEmpty && !brief.isEmpty &&
+        brief.utf8.count <= (level=="production" ? 2048 : 1024) &&
         (level != "remote" || (!domain.isEmpty && window.valid)) && confirm
     }
     func save(){
@@ -522,23 +531,31 @@ struct ProjectForm:View {
             }
             Text("私有仓库请选本机 Git 或 Host 已授权的 SSH。GitHub 地址须以 .git 结尾。").font(.caption).foregroundStyle(.secondary)
             Divider()
-            Picker("测试范围",selection:$level){
+            Picker("授权范围",selection:$level){
                 Text("检查与构建").tag("build")
                 Text("本机 HTTPS").tag("local")
                 Text("云端 HTTPS").tag("remote")
+                Text("生产运维").tag("production")
             }.pickerStyle(.segmented)
             if level=="remote" {
                 TextField("非生产预览域名，不含 https:// 或 *.",text:$domain)
                 WindowEditor(draft:$window)
             }
-            TextField("允许操作的测试资源、用途和边界（不要填写任何密钥）",text:$brief,axis:.vertical).lineLimit(3...5)
+            if level=="production" {
+                Caution(text:"生产目标禁用长期自动允许，每次委托必须指定完整 40 位 Git 提交并在菜单栏逐次确认。备份保存在本机私有目录，不回传 Cell。")
+            }
+            TextField(level=="production"
+                      ? "允许操作的生产资源、备份/迁移/部署/回滚边界与禁止项（不要填写任何密钥）"
+                      : "允许操作的测试资源、用途和边界（不要填写任何密钥）",text:$brief,axis:.vertical).lineLimit(3...5)
             Picker("Codex 额外权限",selection:$review){
                 Text("Ask me").tag("ask")
                 Text("Approve for me").tag("auto")
             }.pickerStyle(.segmented)
             Toggle("允许把文本制品副本交给整个 Cell",isOn:$share)
             Caution(text:"Host 会联网并执行该项目代码。文件清单、摘要和经筛选的命令报告会返回 DSH。此处的项目说明不会缩小云账号本身的权限。")
-            Toggle("已检查来源与访问范围，仅授权非生产用途",isOn:$confirm)
+            Toggle(level=="production"
+                   ? "已核对来源与生产边界，知悉每次生产变更均须在菜单栏单独确认"
+                   : "已检查来源与访问范围，仅授权非生产用途",isOn:$confirm)
             if !model.problem.isEmpty {Text(verbatim:model.problem).foregroundStyle(Color.amber)}
             HStack{
                 Spacer()

@@ -370,6 +370,7 @@ pub fn public(root: &Path, t: &str, token: &str) -> Result<Value> {
         return Ok(json!({}));
     }
     check_options(settings)?;
+    let production = cfg["production"] == true;
     let mut bindings = vec![];
     for b in arr(&settings["bindings"])? {
         let mut v = unpin(b);
@@ -377,13 +378,14 @@ pub fn public(root: &Path, t: &str, token: &str) -> Result<Value> {
             v["reference"] = json!("");
         }
         v["trusted"] = json!(
-            !entries(&cfg["window_only"]).contains(&b["alias"])
+            !production
+                && !entries(&cfg["window_only"]).contains(&b["alias"])
                 && remember(root, token, &format!("cli-{}", s(&b["alias"])?), None)?
         );
         bindings.push(v);
     }
     Ok(
-        json!({"review":settings["review"],"mcp":settings["mcp"],"bindings":bindings,"remember":remember(root,token,"task",None)?}),
+        json!({"review":settings["review"],"mcp":settings["mcp"],"bindings":bindings,"remember":!production && remember(root,token,"task",None)?}),
     )
 }
 fn audit(root: &Path, id: &str, code: &str, fields: Value) -> Result<()> {
@@ -428,7 +430,10 @@ pub fn history(root: &Path, id: &str) -> Result<Vec<Value>> {
         let mut item = json!({"stamp":s(&r["stamp"])?,"code":code});
         if matches!(
             code,
-            "TASK_WINDOW_TOOLS" | "WINDOW_PERMIT" | "WINDOW_RECOVERY_APPROVED"
+            "TASK_WINDOW_TOOLS"
+                | "WINDOW_PERMIT"
+                | "WINDOW_RECOVERY_APPROVED"
+                | "PRODUCTION_CHANGE_APPROVED"
         ) {
             let aliases = entries(&r["resources"])
                 .iter()
@@ -519,6 +524,12 @@ fn expiry(w: &Value, limit: &str) -> String {
 }
 fn required_tools(c: &Value) -> &[Value] {
     entries(c.get("window_tools").unwrap_or(&c["window_only"]))
+}
+fn production_tools(c: &Value) -> Vec<Value> {
+    entries(&c["desktop"]["bindings"])
+        .iter()
+        .filter_map(|b| b.get("alias").cloned())
+        .collect()
 }
 fn permit(root: &Path, w: &Value, task: bool, tools: &[Value], code: &str) -> Result<()> {
     let token = s(&w["grant"])?;

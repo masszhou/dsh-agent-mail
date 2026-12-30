@@ -107,6 +107,12 @@ fn envelope(
         if let Some(b) = broker {
             host["approved_clis"] = json!(b.instructions());
         }
+        if cfg["production"] == true {
+            host["production"] = json!(true);
+            if req["backup_dir"].is_string() {
+                host["backup_directory"] = req["backup_dir"].clone();
+            }
+        }
     }
     for k in ["resolved", "product_choice", "source"] {
         if data.get(k).is_some() {

@@ -139,6 +139,13 @@ fn bind(host: &Host, r: &Value, q: &Request, c: &Value) -> Result<Value> {
         operation = string(&parent, "intent")?.to_owned();
         snapshot = Some(string(&parent, "snapshot")?.to_owned());
     } else {
+        if c["production"] == true {
+            ensure!(
+                q.pin.is_some_and(|s| hex_id(s, 40)),
+                "REVISION_REQUIRED"
+            );
+            ensure!(q.action.is_none(), "DELEGATION_DENIED");
+        }
         ensure!(
             match c["input"].as_str() {
                 Some("git") => q.pin.is_none_or(|s| hex_id(s, 40)),
@@ -223,6 +230,20 @@ fn bind(host: &Host, r: &Value, q: &Request, c: &Value) -> Result<Value> {
         }
     }
     let tx = db::write(db)?;
+    if c["production"] == true {
+        ensure!(
+            !db::exists(
+                &tx,
+                "SELECT 1 FROM jobs j JOIN agent_runs a ON a.job=j.id
+                 WHERE j.id<>?1 AND (?2 IS NULL OR j.id<>?2)
+                   AND json_extract(j.request,'$.target')=?3
+                   AND (j.state IN ('accepted','dispatching','running','needs_decision')
+                        OR j.code IN ('CELL_INPUT_REQUIRED','CELL_CHECK_REQUIRED'))",
+                params![id, reply_to, dest],
+            )?,
+            "PRODUCTION_BUSY"
+        );
+    }
     if let Some(action) = q.action {
         windows::claim_within(
             &tx,
@@ -361,6 +382,14 @@ fn home(root: &Path, c: &Value, token: &str) -> Result<PathBuf> {
     }
     for part in ["tools", "skills", "experience"] {
         mkdir(&dir.join(part))?;
+    }
+    Ok(dir)
+}
+fn backup_dir(root: &Path, c: &Value) -> Result<PathBuf> {
+    let mut dir = root.join("private");
+    for part in ["backups", string(c, "project")?, string(c, "target")?] {
+        dir = dir.join(part);
+        mkdir(&dir)?;
     }
     Ok(dir)
 }
@@ -590,6 +619,9 @@ pub fn dispatch(host: &Host, r: &Value) -> Result<()> {
     }
     if c["runtime"] == "host-cli" {
         req["agent_home"] = json!(home(root, c, q.token)?);
+        if c["production"] == true {
+            req["backup_dir"] = json!(backup_dir(root, c)?);
+        }
     }
     host.phase("start_agent");
     host.fence(job, "host-agent")?;
@@ -801,5 +833,96 @@ mod tests {
         assert!(parse(&format!("delegate:{grant}:run")).is_err());
         assert!(parse(&format!("delegate:{grant}:inspect:{commit}:open")).is_ok());
         assert!(parse(&format!("respond:{grant}:{}", new_id())).is_ok());
+    }
+
+    #[test]
+    fn production_bind_requires_exact_revision_and_serializes_active_jobs() -> Result<()> {
+        let tmp = scratch()?;
+        let root = tmp.path();
+        init(root)?;
+        let repo = root.join("repo");
+        mkdir(&repo)?;
+        let route = json!({"binary":"/bin/true","hourly_limit":12,"targets":{}});
+        write_json(&root.join("route.json"), &route)?;
+        let cfg = json!({
+            "target":"prod-ops","project":"sample","runtime":"host-cli","input":"git",
+            "repository":repo,"ref":"refs/heads/main","scope":"deliver","report":true,
+            "share":"cell","production":true,"brief":"Production backup, migration and deploy.",
+            "desktop":{"review":"ask","mcp":false,"bindings":[]}
+        });
+        let record = json!({"generation":"0".repeat(64),"config":cfg});
+        mkdir(&root.join("private/grants"))?;
+        write_json(&root.join("private/grants/prod-ops.json"), &record)?;
+        let token = digest(&record);
+        let h = Host::open(root, Default::default(), true)?;
+        let commit = "a".repeat(40);
+
+        // Missing revision must fail with REVISION_REQUIRED.
+        let no_rev_id = new_id();
+        let no_rev = json!({
+            "v":2,"id":no_rev_id,"target":"prod-ops",
+            "task":format!("delegate:{token}:deliver"),
+            "context":["Deploy without pin"],"created_at":now(),"expires_at":after(&now(), 600)?
+        });
+        h.db.execute(
+            "INSERT INTO jobs(id,source,request,state,code,seq,updated) VALUES(?,'cell',?,'accepted','ACCEPTED',1,?)",
+            params![no_rev_id, no_rev.to_string(), now()],
+        )?;
+        let err = bind(&h, &no_rev, &parse(string(&no_rev, "task")?)?, &cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("REVISION_REQUIRED"), "got {err}");
+
+        // First pinned production job binds cleanly.
+        let j1 = new_id();
+        let r1 = json!({
+            "v":2,"id":j1,"target":"prod-ops",
+            "task":format!("delegate:{token}:deliver:{commit}"),
+            "context":["Deploy v0.2.5"],"created_at":now(),"expires_at":after(&now(), 600)?
+        });
+        h.db.execute(
+            "INSERT INTO jobs(id,source,request,state,code,seq,updated) VALUES(?,'cell',?,'accepted','ACCEPTED',1,?)",
+            params![j1, r1.to_string(), now()],
+        )?;
+        bind(&h, &r1, &parse(string(&r1, "task")?)?, &cfg)?;
+
+        // Concurrent second production job on the same target must fail with PRODUCTION_BUSY.
+        let j2 = new_id();
+        let r2 = json!({
+            "v":2,"id":j2,"target":"prod-ops",
+            "task":format!("delegate:{token}:deliver:{commit}"),
+            "context":["Concurrent deploy"],"created_at":now(),"expires_at":after(&now(), 600)?
+        });
+        h.db.execute(
+            "INSERT INTO jobs(id,source,request,state,code,seq,updated) VALUES(?,'cell',?,'accepted','ACCEPTED',1,?)",
+            params![j2, r2.to_string(), now()],
+        )?;
+        let busy = bind(&h, &r2, &parse(string(&r2, "task")?)?, &cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(busy.contains("PRODUCTION_BUSY"), "got {busy}");
+
+        // A technical CELL_INPUT_REQUIRED reply to j1 is allowed while j1 waits on Cell.
+        h.db.execute(
+            "UPDATE jobs SET state='blocked',code='CELL_INPUT_REQUIRED' WHERE id=?",
+            [&j1],
+        )?;
+        h.db.execute(
+            "UPDATE agent_runs SET snapshot=? WHERE job=?",
+            [&"b".repeat(64), &j1],
+        )?;
+        let reply_id = new_id();
+        let reply = json!({
+            "v":2,"id":reply_id,"target":"prod-ops",
+            "task":format!("respond:{token}:{j1}"),
+            "context":["Confirmed backup digest"],"created_at":now(),"expires_at":after(&now(), 600)?
+        });
+        h.db.execute(
+            "INSERT INTO jobs(id,source,request,state,code,seq,updated) VALUES(?,'cell',?,'accepted','ACCEPTED',1,?)",
+            params![reply_id, reply.to_string(), now()],
+        )?;
+        bind(&h, &reply, &parse(string(&reply, "task")?)?, &cfg)?;
+        assert!(backup_dir(root, &cfg)?.is_dir());
+        Ok(())
     }
 }

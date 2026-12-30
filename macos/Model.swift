@@ -102,6 +102,7 @@ struct Entry: Decodable {
          "TASK_WINDOW_TOOLS":"已允许本窗口委托和所选工具","WINDOW_PERMIT":"已补充本窗口许可","TASK_WINDOW":"已允许此窗口的后续委托","TASK_WINDOW_ALLOWED":"沿用窗口许可","TOOL_WINDOW":"已允许此窗口调用工具",
          "WINDOW_SCOPE_ENABLED":"已启用窗口专用授权","WINDOW_SCOPE_DEFAULT":"本窗口使用项目默认授权",
          "WINDOW_REVIEW_OFFERED":"待确认窗口操作范围与工具","WINDOW_RECOVERY_APPROVED":"已批准本次核验与回收",
+         "PRODUCTION_REVIEW_OFFERED":"待确认生产变更范围与工具","PRODUCTION_CHANGE_APPROVED":"已批准本次生产变更与所选工具",
          "WINDOW_EVIDENCE_MISSING":"缺少工具核验记录，回收待确认","WINDOW_CLI_EVIDENCE":"已取得回收所需的工具核验记录",
          "WINDOW_RELEASED_UNVERIFIED":"已保留未核实记录，解除本机占用",
          "CREDENTIAL_REVIEW":"请检查 1Password","CREDENTIAL_ONCE":"已确认凭证处理","CREDENTIAL_DENY":"未继续处理凭证",
@@ -202,7 +203,7 @@ struct Grant: Decodable, Identifiable {
     let id, project, target, runtime, scope, brief, domain, review: String
     let managed, remember: Bool
     let inactive_reason: String?
-    let staging, remote, report, mcp: Bool?
+    let staging, remote, production, report, mcp: Bool?
     let ref, repository, tracking, share: String?
     let bindings: [ToolBinding]
     let candidate: ToolCandidate?
@@ -229,20 +230,22 @@ struct Grant: Decodable, Identifiable {
         elevated ? (window_brief ?? "未获取到本窗口的授权说明，请核对 Host 配置。") : brief
     }
     struct Policy:Decodable {let minutes,max_minutes:Int}
+    var isProduction:Bool {production==true}
     var hasPermits:Bool {
         remember || window_task==true || bindings.contains{$0.trusted==true || $0.window_tool==true}
     }
     var environment: String {
         if inactive_reason != nil {return "工具待迁移"}
+        if production==true { return "生产运维（逐次审批）" }
         if managed { return "受管静态预览" }
         if remote==true { return "独立远程预览" }
         return staging==true ? "本机 HTTPS" : "检查与构建"
     }
 }
-// A scoped window is an indivisible decision. Never reinterpret an incomplete
-// packet as an ordinary task or as a window with fewer permissions.
+// A scoped window or production change is an indivisible decision. Never
+// reinterpret an incomplete packet as an ordinary task or fewer permissions.
 enum WindowReview {
-    case ordinary, unavailable, required(Authorization)
+    case ordinary, unavailable, required(Authorization), production(ProductionAuthorization)
     struct Authorization {
         let scope:Request.Scope
         let recovery:Bool
@@ -263,8 +266,36 @@ enum WindowReview {
             return answer
         }
     }
+    struct ProductionAuthorization {
+        let grant:Grant
+        let tools:[ToolBinding]
+        fileprivate let request:Request
+        var title:String {"批准本次生产变更"}
+        var payload:[String:Any] {
+            var answer=request.answer("task")
+            answer["authorize_production"]=true
+            answer["confirm"]=true
+            if !tools.isEmpty {answer["tools"]=tools.map(\.alias)}
+            return answer
+        }
+    }
 
     init(_ r:Request,grant g:Grant?) {
+        let productionTask=r.scope_review=="production" || (r.kind=="task" && g?.production==true)
+        if productionTask {
+            guard let g, g.production==true, g.id==r.grant, g.target==r.target,
+                  r.kind=="task", r.alias.isEmpty, r.allow_tools==true, r.window==nil,
+                  r.recovery_review==nil, r.scope_review=="production", r.choices==["deny","task"],
+                  let names=r.required_tools, Set(names).count==names.count,
+                  names.count==g.bindings.count, Set(names)==Set(g.bindings.map(\.alias)) else {
+                self = .unavailable
+                return
+            }
+            let tools=names.compactMap {name in g.bindings.first{$0.alias==name}}
+            guard tools.count==names.count else {self = .unavailable;return}
+            self = .production(ProductionAuthorization(grant:g,tools:tools,request:r))
+            return
+        }
         let openTask=r.kind=="task" && r.window?.action=="open"
         guard openTask || r.allow_tools==true || r.scope_review != nil || r.required_tools != nil || r.recovery_review != nil
                 || r.choices==["deny","window"] else {

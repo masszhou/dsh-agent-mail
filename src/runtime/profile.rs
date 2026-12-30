@@ -231,12 +231,17 @@ impl Profile {
         for path in ["/private/tmp", "/private/var/folders", "/Users", "/Volumes"] {
             filesystem.insert(path.into(), "deny".into());
         }
+        let production = direct && cfg["production"] == true;
         let mut instructions = if direct {
-            include_str!("host.txt")
+            let base = include_str!("host.txt");
+            if production {
+                base.replace("operate production, ", "")
+            } else {
+                base.to_owned()
+            }
         } else {
-            include_str!("inspect.txt")
-        }
-        .to_owned();
+            include_str!("inspect.txt").to_owned()
+        };
         if direct {
             filesystem.insert(cwd.clone(), "write".into());
             for path in [
@@ -309,6 +314,19 @@ impl Profile {
                     filesystem.insert(s.into(), "write".into());
                     shell.insert(key.into(), s.into());
                 }
+            }
+            if production {
+                let p = Path::new(field(req, "backup_dir")?);
+                crate::private(p)?;
+                let dir = directory(p)?;
+                ensure!(
+                    !work.starts_with(p) && !p.starts_with(work),
+                    "STORAGE_OVERLAP"
+                );
+                filesystem.insert(dir.into(), "write".into());
+                shell.insert("MAIL_BACKUPS".into(), dir.into());
+                instructions.push('\n');
+                instructions.push_str(include_str!("production.txt"));
             }
             if req["window"].is_object() {
                 let p = Path::new(field(&req["window"], "recovery_path")?);
@@ -711,5 +729,33 @@ mod tests {
             assert!(env.contains(key));
         }
         assert!(env.contains(&format!("\"PATH\"=\"{SHELL_PATH}\"")));
+    }
+    #[test]
+    fn production_profile_mounts_backups_and_isolates_instructions() {
+        let d = temp().unwrap();
+        let backups = temp().unwrap();
+        let non_prod =
+            Profile::build(&request(), d.path(), &json!({}), None, &caps(), "ask", false).unwrap();
+        assert!(non_prod.instructions.contains("operate production"));
+        assert!(!non_prod.instructions.contains("$MAIL_BACKUPS"));
+
+        let mut req = request();
+        req["config"]["production"] = json!(true);
+        req["backup_dir"] = json!(backups.path());
+        let prod = Profile::build(&req, d.path(), &json!({}), None, &caps(), "ask", false).unwrap();
+        assert!(!prod.instructions.contains("operate production"));
+        assert!(prod.instructions.contains("$MAIL_BACKUPS"));
+        let env = prod
+            .args
+            .iter()
+            .find(|s| s.starts_with("shell_environment_policy.set="))
+            .unwrap();
+        assert!(env.contains("MAIL_BACKUPS"));
+        let fs = prod
+            .args
+            .iter()
+            .find(|s| s.starts_with("permissions.mail.filesystem="))
+            .unwrap();
+        assert!(fs.contains(&backups.path().canonicalize().unwrap().to_string_lossy().to_string()));
     }
 }
