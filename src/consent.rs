@@ -345,10 +345,13 @@ pub fn remember(root: &Path, grant: &str, resource: &str, mode: Option<bool>) ->
         Some(false) => unlink(&p)?,
         None => {}
     }
-    if !exists(&p)? {
+    permit_at(&p, grant, resource)
+}
+fn permit_at(p: &Path, grant: &str, resource: &str) -> Result<bool> {
+    if !exists(p)? {
         return Ok(false);
     }
-    let doc = read(&p)?;
+    let doc = read(p)?;
     Ok(doc["grant"] == grant && doc["resource"] == resource)
 }
 fn grant_record(root: &Path, t: &str, token: &str) -> Result<Value> {

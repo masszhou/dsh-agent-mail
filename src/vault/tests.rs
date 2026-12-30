@@ -179,16 +179,21 @@ fn simultaneous_stream_filtering_blocks_raw_encoded_and_split_credentials() {
         "op://Test/example/token".into(),
         "Basic ab".into(),
     ] {
-        let (out, err) = safe(raw.as_bytes(), b"diagnostic", Some(marker));
-        assert!(out.is_empty() && err.contains("withheld"), "failed mask");
+        let raw_bytes = raw.as_bytes();
+        assert!(
+            safe(raw_bytes, b"diagnostic", Some(marker)).is_none(),
+            "failed mask"
+        );
     }
-    let (a, b) = safe(b"Synthetic Field ", b"564!", Some(marker));
-    assert!(a.is_empty() && b.contains("withheld"));
+    assert!(safe(b"Synthetic Field ", b"564!", Some(marker)).is_none());
     let public = format!(
         "{}\nhttps://testing-worker-78b41230122ab5.example.invalid\n",
         "-".repeat(72)
     );
-    assert_eq!(safe(public.as_bytes(), b"", None), (public, String::new()));
+    assert_eq!(
+        safe(public.as_bytes(), b"", None),
+        Some((public, String::new()))
+    );
 }
 #[test]
 fn legacy_json_and_uri_component_spellings_are_also_withheld() {
@@ -202,12 +207,7 @@ fn legacy_json_and_uri_component_spellings_are_also_withheld() {
         .iter()
         .enumerate()
         .filter_map(|(index, (token, spelling))| {
-            let (out, err) = safe(spelling.as_bytes(), b"diagnostic", Some(token));
-            if out.is_empty() && err.contains("withheld") {
-                None
-            } else {
-                Some(index)
-            }
+            safe(spelling.as_bytes(), b"diagnostic", Some(token)).map(|_| index)
         })
         .collect();
     assert!(missed.is_empty(), "unfiltered encodings: {missed:?}");
@@ -771,3 +771,6 @@ echo '{"verified":true}'"#,
     assert_eq!(fs::read_to_string(work.join("calls"))?, "call\ncall\n");
     Ok(())
 }
+
+#[path = "bounded_tests.rs"]
+mod bounded_tests;

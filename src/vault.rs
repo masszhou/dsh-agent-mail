@@ -32,7 +32,8 @@ pub use keychain::{forget, keychain_cli, save};
 const PATH: &str =
     "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 const MAX_TOKEN: usize = 8192;
-const CLI_LIMIT: usize = 128 * 1024;
+const CLI_LIMIT: usize = 4 * 1024 * 1024;
+const MAX_REPLY: usize = 32 * 1024 * 1024;
 const MAX_ARGS: usize = 32768;
 pub type Notify<'a> = dyn FnMut(&str) -> Result<()> + 'a;
 type Secret = Zeroizing<String>;
@@ -321,20 +322,82 @@ fn nonblocking(f: &impl AsRawFd) -> Result<()> {
     );
     Ok(())
 }
-fn drain(pipe: &mut (impl Read + AsRawFd), data: &mut Vec<u8>, limit: usize) -> Result<bool> {
+/// For ordinary tools the bound limits retained output, not how much output a
+/// process may produce. Count bytes without logging raw contents or their hash.
+/// A stopped or interrupted run can still leave useful partial metadata.
+#[derive(Default)]
+struct ToolCapture {
+    launched: bool,
+    stdout_bytes: u64,
+    stderr_bytes: u64,
+    omitted: bool,
+    streams_complete: bool,
+    observed_exit: Option<i32>,
+    signal: Option<i32>,
+}
+
+enum Capture<'a> {
+    // Credential readers must never accept a partial, oversized field.
+    Strict(usize),
+    Tool(
+        usize,
+        &'a mut ToolCapture,
+        &'a mut dyn FnMut() -> Result<()>,
+    ),
+}
+
+#[derive(PartialEq, Eq)]
+enum Drain {
+    Eof,
+    Idle,
+    More,
+}
+
+fn drain(
+    pipe: &mut impl Read,
+    raw: &mut Captured,
+    stderr: bool,
+    mode: &mut Capture<'_>,
+) -> Result<Drain> {
     let mut buf = Zeroizing::new([0u8; 16384]);
-    loop {
+    // Always return to the other stream, the deadline and the revocation
+    // checks, even if a writer can fill this pipe faster than we can drain it.
+    for pass in 0..4 {
         match pipe.read(&mut buf[..]) {
-            Ok(0) => return Ok(true),
+            Ok(0) => return Ok(Drain::Eof),
             Ok(n) => {
-                ensure!(data.len() + n <= limit, "OUTPUT_LIMIT_UNKNOWN");
-                data.extend_from_slice(&buf[..n]);
+                let total = raw.out.len() + raw.err.len() + n;
+                match mode {
+                    Capture::Strict(limit) => ensure!(total <= *limit, "OUTPUT_LIMIT_UNKNOWN"),
+                    Capture::Tool(limit, stats, _) => {
+                        if stderr {
+                            stats.stderr_bytes += n as u64;
+                        } else {
+                            stats.stdout_bytes += n as u64;
+                        }
+                        if stats.omitted {
+                            continue;
+                        }
+                        if total > *limit {
+                            // Never expose a prefix, tail or just the smaller stream.
+                            // The secret filter requires both complete byte streams.
+                            raw.out = Zeroizing::new(Vec::new());
+                            raw.err = Zeroizing::new(Vec::new());
+                            stats.omitted = true;
+                            continue;
+                        }
+                    }
+                }
+                if stderr { &mut raw.err } else { &mut raw.out }.extend_from_slice(&buf[..n]);
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                return Ok(if pass == 0 { Drain::Idle } else { Drain::More })
+            }
             Err(_) => bail!("EXECUTION_UNKNOWN"),
         }
     }
+    Ok(Drain::More)
 }
 #[cfg(test)]
 fn run(
@@ -348,8 +411,54 @@ fn run(
 }
 type BeforeSpawn<'a> = dyn FnMut() -> Result<Option<File>> + 'a;
 fn run_checked(
-    mut command: Command,
+    command: Command,
     limit: usize,
+    seconds: u64,
+    input: Option<&[u8]>,
+    notify: &mut Notify<'_>,
+    before: &mut BeforeSpawn<'_>,
+) -> Result<Captured> {
+    capture(
+        command,
+        Capture::Strict(limit),
+        seconds,
+        input,
+        notify,
+        before,
+    )
+}
+fn run_cli_checked(
+    command: Command,
+    limit: usize,
+    seconds: u64,
+    notify: &mut Notify<'_>,
+    before: &mut BeforeSpawn<'_>,
+    active: &mut dyn FnMut() -> Result<()>,
+    stats: &mut ToolCapture,
+) -> Result<Captured> {
+    capture(
+        command,
+        Capture::Tool(limit, stats, active),
+        seconds,
+        None,
+        notify,
+        before,
+    )
+}
+fn recheck_tool(check: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+    // The command already started. Losing its authority is never a clean
+    // pre-launch denial. Keep the uncertain result until separately verified.
+    check().map_err(|e| match e.to_string().as_str() {
+        "DENIED" => anyhow!("PERMIT_REVOKED_UNKNOWN"),
+        "WINDOW_EXPIRED" => anyhow!("WINDOW_EXPIRED_UNKNOWN"),
+        "CLI_CHANGED" => anyhow!("CLI_CHANGED_UNKNOWN"),
+        "CANCELLED" => anyhow!("CANCELLED"),
+        _ => anyhow!("EXECUTION_UNKNOWN"),
+    })
+}
+fn capture(
+    mut command: Command,
+    mut mode: Capture<'_>,
     seconds: u64,
     input: Option<&[u8]>,
     notify: &mut Notify<'_>,
@@ -373,6 +482,9 @@ fn run_checked(
     );
     drop(guard);
     drop(command);
+    if let Capture::Tool(_, stats, _) = &mut mode {
+        stats.launched = true;
+    }
     let mut stdout = child
         .0
         .stdout
@@ -395,9 +507,21 @@ fn run_checked(
     if let Some(pipe) = &stdin {
         nonblocking(pipe)?;
     }
+    let mut heartbeat = Instant::now();
+    let mut next_check = Instant::now() + Duration::from_millis(250);
     loop {
-        ensure!(Instant::now() < end, "TIMEOUT_UNKNOWN");
-        notify("").map_err(|_| anyhow!("CANCELLED"))?;
+        let now = Instant::now();
+        ensure!(now < end, "TIMEOUT_UNKNOWN");
+        if now >= heartbeat {
+            notify("").map_err(|_| anyhow!("CANCELLED"))?;
+            heartbeat = now + Duration::from_millis(12);
+        }
+        if now >= next_check {
+            if let Capture::Tool(_, _, active) = &mut mode {
+                recheck_tool(*active)?;
+            }
+            next_check = Instant::now() + Duration::from_millis(250);
+        }
         if let Some(pipe) = &mut stdin {
             match pipe.write(pending) {
                 Ok(n) => pending = &pending[n..],
@@ -412,15 +536,26 @@ fn run_checked(
                 stdin.take();
             }
         }
-        let a = drain(&mut stdout, &mut raw.out, limit - raw.err.len())?;
-        let b = drain(&mut stderr, &mut raw.err, limit - raw.out.len())?;
-        if a && b {
+        let a = drain(&mut stdout, &mut raw, false, &mut mode)?;
+        let b = drain(&mut stderr, &mut raw, true, &mut mode)?;
+        if a == Drain::Eof && b == Drain::Eof {
+            if let Capture::Tool(_, stats, _) = &mut mode {
+                stats.streams_complete = true;
+            }
             if let Some(exit) = child.0.try_wait()? {
+                if let Capture::Tool(_, stats, active) = &mut mode {
+                    stats.observed_exit = exit.code();
+                    stats.signal = exit.signal();
+                    ensure!(stats.observed_exit.is_some(), "SIGNAL_UNKNOWN");
+                    recheck_tool(*active)?;
+                }
                 raw.code = exit.code().unwrap_or_else(|| -exit.signal().unwrap_or(1));
                 return Ok(raw);
             }
         }
-        std::thread::sleep(Duration::from_millis(12));
+        if a != Drain::More && b != Drain::More {
+            std::thread::sleep(Duration::from_millis(12));
+        }
     }
 }
 fn read_op(reference: &str, notify: &mut Notify<'_>) -> Result<Secret> {
@@ -485,7 +620,7 @@ fn compact(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 /// Apply conservative whole-stream filtering before output reaches an agent.
-fn safe(out: &[u8], err: &[u8], token: Option<&str>) -> (String, String) {
+fn safe(out: &[u8], err: &[u8], token: Option<&str>) -> Option<(String, String)> {
     let plain = |data: &[u8]| {
         ANSI.replace_all(&String::from_utf8_lossy(data), "")
             .into_owned()
@@ -528,12 +663,9 @@ fn safe(out: &[u8], err: &[u8], token: Option<&str>) -> (String, String) {
         vars.iter().any(|x| data.contains(&compact(x)))
     });
     if looks_secret || LEAK.is_match(&text) || leak {
-        (
-            "".to_owned(),
-            "CLI output withheld (potentially sensitive).\n".to_owned(),
-        )
+        None
     } else {
-        (a, b)
+        Some((a, b))
     }
 }
 #[cfg(test)]

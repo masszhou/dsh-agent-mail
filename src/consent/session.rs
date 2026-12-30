@@ -33,6 +33,42 @@ type Answer = (String, Option<Zeroizing<String>>);
 fn deny() -> Answer {
     ("deny".to_owned(), None)
 }
+fn clip_summary(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    if max_bytes <= 3 {
+        return ".".repeat(max_bytes);
+    }
+    let mut cut = max_bytes - 3;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}...", &s[..cut])
+}
+fn format_tool_map(map: &BTreeMap<String, BTreeSet<String>>) -> String {
+    map.iter()
+        .map(|(alias, codes)| {
+            let list = codes.iter().cloned().collect::<Vec<_>>().join("/");
+            format!("{alias}({list})")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+fn merge_summary(prefix: &str, existing: Option<&str>) -> String {
+    const MAX_SUMMARY: usize = 1100;
+    let existing = existing
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && crate::valid_text(s) && !crate::sensitive(s));
+    let Some(agent) = existing else {
+        return clip_summary(prefix, MAX_SUMMARY);
+    };
+    let label = " Agent summary: ";
+    let prefix_cap = MAX_SUMMARY.saturating_sub(label.len() + 256);
+    let head = clip_summary(prefix, prefix_cap);
+    let remaining = MAX_SUMMARY.saturating_sub(head.len() + label.len());
+    format!("{head}{label}{}", clip_summary(agent, remaining))
+}
 fn reader_pin(db: &Connection, id: &str) -> Result<Option<String>> {
     Ok(db
         .query_row(
@@ -66,7 +102,11 @@ pub struct Session {
     declined: BTreeSet<String>,
     observed_tools: BTreeSet<String>,
     verified: BTreeSet<String>,
+    omitted_tools: BTreeSet<String>,
     failures: BTreeSet<String>,
+    uncertain_tools: BTreeMap<String, BTreeSet<String>>,
+    auth_tools: BTreeSet<String>,
+    denied_tools: BTreeMap<String, BTreeSet<String>>,
     tool_request: Option<(String, String)>,
     // A one-shot answer or per-task approval is independent of remembered permits.
     // For saved approvals, remember the exact permit used for this invocation.
@@ -180,7 +220,11 @@ impl Session {
             granted,
             observed_tools: BTreeSet::new(),
             verified: BTreeSet::new(),
+            omitted_tools: BTreeSet::new(),
             failures: BTreeSet::new(),
+            uncertain_tools: BTreeMap::new(),
+            auth_tools: BTreeSet::new(),
+            denied_tools: BTreeMap::new(),
             tool_request: None,
             tool_permit: None,
         })
@@ -234,6 +278,8 @@ impl Session {
     }
     pub fn reconcile(&self, result: &mut Value) -> Result<()> {
         require(result.is_object())?;
+        let agent_summary = result["summary"].as_str().map(str::to_owned);
+        let mut notes = Vec::new();
         if self.elevated && self.scope["action"] == "close" && result["outcome"] == "done" {
             let missing = self
                 .checks
@@ -245,7 +291,28 @@ impl Session {
             {
                 self.audit("WINDOW_EVIDENCE_MISSING", json!({"missing":missing}))?;
                 result["outcome"] = json!("blocked");
-                result["summary"]=json!("Cleanup is unverified. Missing Host CLI evidence. Keep the recovery record and verify each resource before closing.");
+                let mut note = String::from("Cleanup is unverified (missing Host CLI evidence");
+                if !missing.is_empty() {
+                    let names = missing
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    note.push_str(&format!(": {names}"));
+                }
+                if !self.omitted_tools.is_empty() {
+                    let omitted = self
+                        .omitted_tools
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    note.push_str(&format!("; output withheld/omitted: {omitted}"));
+                }
+                note.push_str(
+                    "). Keep the recovery record and verify each resource before closing.",
+                );
+                notes.push(note);
             } else {
                 self.audit(
                     "WINDOW_CLI_EVIDENCE",
@@ -253,27 +320,91 @@ impl Session {
                 )?;
             }
         }
-        if self.failures.is_empty() {
-            return Ok(());
+        if !self.failures.is_empty() {
+            if self
+                .failures
+                .iter()
+                .any(|e| e.ends_with("_UNKNOWN") || e == "CANCELLED")
+            {
+                result["outcome"] = json!("blocked");
+                let mut note = if self.uncertain_tools.is_empty() {
+                    let codes = self
+                        .failures
+                        .iter()
+                        .filter(|e| e.ends_with("_UNKNOWN") || e.as_str() == "CANCELLED")
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("CLI result uncertain ({codes}). Check resources before any retry.")
+                } else {
+                    format!(
+                        "CLI result uncertain: {}. Effects may already have occurred; check resources before any retry.",
+                        format_tool_map(&self.uncertain_tools)
+                    )
+                };
+                let mut facts = Vec::new();
+                if !self.verified.is_empty() {
+                    facts.push(format!(
+                        "verified={}",
+                        self.verified.iter().cloned().collect::<Vec<_>>().join(",")
+                    ));
+                }
+                if !self.observed_tools.is_empty() {
+                    facts.push(format!(
+                        "observed={}",
+                        self.observed_tools
+                            .iter()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ));
+                }
+                if !self.omitted_tools.is_empty() {
+                    facts.push(format!(
+                        "omitted={}",
+                        self.omitted_tools
+                            .iter()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ));
+                }
+                if !facts.is_empty() {
+                    note.push_str(&format!(" Host CLI evidence: {}.", facts.join("; ")));
+                }
+                notes.push(note);
+            } else if self
+                .failures
+                .iter()
+                .all(|e| matches!(e.as_str(), "AUTH_REQUIRED" | "KEYCHAIN_UNAVAILABLE"))
+            {
+                result["outcome"] = json!("needs_auth");
+                let mut note = String::from("A Host CLI sign-in or credential was unavailable");
+                if !self.auth_tools.is_empty() {
+                    note.push_str(&format!(
+                        " ({})",
+                        self.auth_tools
+                            .iter()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                note.push('.');
+                notes.push(note);
+            } else if result["outcome"] != "blocked" {
+                result["outcome"] = json!("blocked");
+                let mut note = String::from("A required action was denied or unavailable");
+                if !self.denied_tools.is_empty() {
+                    note.push_str(&format!(" ({})", format_tool_map(&self.denied_tools)));
+                }
+                note.push_str(". Check the Host approvals.");
+                notes.push(note);
+            }
         }
-        if self
-            .failures
-            .iter()
-            .any(|e| e.ends_with("_UNKNOWN") || e == "CANCELLED")
-        {
-            result["outcome"] = json!("blocked");
-            result["summary"] = json!("CLI result uncertain. Check resources before any retry.");
-        } else if self
-            .failures
-            .iter()
-            .all(|e| matches!(e.as_str(), "AUTH_REQUIRED" | "KEYCHAIN_UNAVAILABLE"))
-        {
-            result["outcome"] = json!("needs_auth");
-            result["summary"] = json!("A Host CLI sign-in or credential was unavailable.");
-        } else if result["outcome"] != "blocked" {
-            result["outcome"] = json!("blocked");
-            result["summary"] =
-                json!("A required action was denied or unavailable. Check the Host approvals.");
+        if !notes.is_empty() {
+            let prefix = notes.join(" ");
+            result["summary"] = json!(merge_summary(&prefix, agent_summary.as_deref()));
         }
         Ok(())
     }
@@ -627,6 +758,18 @@ impl Session {
                 .map(|(id, key)| (id.as_str(), key.as_str())),
         )
     }
+    // The command is already running. A read-only check must not wait on
+    // the launch lock or create a missing permit directory while draining.
+    pub(crate) fn tool_active(&self) -> Result<()> {
+        ensure!(self.current(), "WINDOW_EXPIRED");
+        if let Some((id, key)) = &self.tool_permit {
+            let dir = self.root.join("private/desktop");
+            private_dir(&dir, false)?;
+            let path = dir.join(format!("permit-{id}-{key}.json"));
+            ensure!(permit_at(&path, id, key)?, "DENIED");
+        }
+        Ok(())
+    }
     pub(crate) fn once(
         &mut self,
         alias: &str,
@@ -773,11 +916,17 @@ impl Session {
     pub(crate) fn record(&mut self, event: Value) -> Result<()> {
         let a = s(&event["alias"])?;
         let status = s(&event["result"])?;
-        if status == "OK" && event["exit"] == 0 {
+        let omitted = event["output_omitted"] == true;
+        if omitted {
+            // A known process exit does not prove a resource's final state.
+            self.observed_tools.remove(a);
+            self.omitted_tools.insert(a.to_owned());
+        } else if status == "OK" && event["exit"] == 0 {
             self.observed_tools.insert(a.to_owned());
+            self.omitted_tools.remove(a);
         }
         if self.checks.contains(a) {
-            if event["verified"] == true {
+            if !omitted && event["verified"] == true {
                 self.verified.insert(a.to_owned());
             } else {
                 self.verified.remove(a);
@@ -785,6 +934,19 @@ impl Session {
         }
         if !matches!(status, "OK" | "CLI_FAILED") {
             self.failures.insert(status.to_owned());
+            if status.ends_with("_UNKNOWN") || status == "CANCELLED" {
+                self.uncertain_tools
+                    .entry(a.to_owned())
+                    .or_default()
+                    .insert(status.to_owned());
+            } else if matches!(status, "AUTH_REQUIRED" | "KEYCHAIN_UNAVAILABLE") {
+                self.auth_tools.insert(a.to_owned());
+            } else {
+                self.denied_tools
+                    .entry(a.to_owned())
+                    .or_default()
+                    .insert(status.to_owned());
+            }
         }
         if event["client_lost_before_start"] == true {
             self.audit("CLI_CLIENT_LOST_BEFORE_START", json!({"alias":a}))?;
@@ -792,6 +954,13 @@ impl Session {
         let mut code = format!("CLI {a} · {status}");
         if let Some(exit) = event["exit"].as_i64() {
             code.push_str(&format!(" · exit {exit}"));
+        }
+        if omitted {
+            let tag = match event["omission_reason"].as_str() {
+                Some("sensitive") => "OUTPUT_WITHHELD",
+                _ => "OUTPUT_OMITTED",
+            };
+            code.push_str(&format!(" · {tag}"));
         }
         self.audit(&code, event)
     }

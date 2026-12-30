@@ -24,7 +24,7 @@ Host 为项目配置一次授权。DSH 遇到本端无法完成的工作时，�
 
 在 Mac 上可直接在 [Agent Mail 的项目授权](macos/README.md) 中添加 Git 来源、选择测试范围、审阅方式和 CLI。App 的绑定、密钥引用与决定记录保存在 Host 私有目录。更改授权后让 DSH 重新探测，旧的授权 ID 不再有效。
 
-以下示例授权 Mac 原生 CLI 检查一个 Git 项目。两端使用 0.16.2。在[已安装的 Host](SETUP.md#mac) 的信箱根目录中准备文件。目录权限 0700，文件权限 0600。仓库路径、分支和目标名均为示例。
+以下示例授权 Mac 原生 CLI 检查一个 Git 项目。两端使用 0.16.3。在[已安装的 Host](SETUP.md#mac) 的信箱根目录中准备文件。目录权限 0700，文件权限 0600。仓库路径、分支和目标名均为示例。
 
 ```sh
 cd "$HOME/Library/Application Support/AgentMailbox"

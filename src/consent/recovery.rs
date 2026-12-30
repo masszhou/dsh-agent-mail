@@ -108,7 +108,9 @@ fn review_interrupted(
             for e in calls {
                 fresh(matches!(s(&e["result"])?, "OK" | "CLI_FAILED") && e["exit"].is_i64())?;
                 let alias = s(&e["alias"])?.to_owned();
-                if e["result"] == "OK" && e["exit"] == 0 {
+                if e["output_omitted"] == true {
+                    observed.remove(&alias);
+                } else if e["result"] == "OK" && e["exit"] == 0 {
                     observed.insert(alias.clone());
                 }
                 last.insert(alias, e.clone());
@@ -131,7 +133,8 @@ fn review_interrupted(
     for alias in checks {
         let e = last.get(&alias).ok_or_else(|| anyhow!("STALE"))?;
         fresh(
-            e["status_check"] == true
+            e["output_omitted"] != true
+                && e["status_check"] == true
                 && e["verified"] == true
                 && e["exit"] == 0
                 && e["result"] == "OK",
@@ -245,7 +248,8 @@ fn review_inner(root: &Path, db: &Connection, w: &Value, record: &Value) -> Resu
             })
             .ok_or_else(|| anyhow!("STALE"))?;
         fresh(
-            last["status_check"] == true
+            last["output_omitted"] != true
+                && last["status_check"] == true
                 && last["verified"] == true
                 && last["result"] == "OK"
                 && last["exit"] == 0,

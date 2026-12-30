@@ -215,6 +215,10 @@ impl Reply {
             | "CLI_UNAVAILABLE"
             | "TIMEOUT_UNKNOWN"
             | "OUTPUT_LIMIT_UNKNOWN"
+            | "PERMIT_REVOKED_UNKNOWN"
+            | "WINDOW_EXPIRED_UNKNOWN"
+            | "CLI_CHANGED_UNKNOWN"
+            | "SIGNAL_UNKNOWN"
             | "WINDOW_EXPIRED"
             | "KEYCHAIN_UNAVAILABLE" => &raw,
             _ => "EXECUTION_UNKNOWN",
@@ -225,15 +229,17 @@ impl Reply {
             &json!({"result":self.result,"exit":self.exit,"stdout":self.out,"stderr":self.err}),
         )?;
         data.push(b'\n');
+        ensure!(data.len() <= MAX_REPLY, "DELIVERY_UNKNOWN");
         let mut part = data.as_slice();
-        let end = Instant::now() + Duration::from_secs(2);
+        let end = Instant::now() + Duration::from_secs(15);
         while !part.is_empty() {
             ensure!(Instant::now() < end, "DELIVERY_UNKNOWN");
             match f.write(part) {
                 Ok(0) => bail!("DELIVERY_UNKNOWN"),
                 Ok(n) => part = &part[n..],
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10))
+                    std::thread::sleep(Duration::from_millis(5))
                 }
                 Err(_) => bail!("DELIVERY_UNKNOWN"),
             }
@@ -342,17 +348,58 @@ impl Call<'_, '_> {
         ensure!(session.current(), "WINDOW_EXPIRED");
         self.binding.verify()?;
         connected(f)?;
-        let captured = run_checked(cmd, CLI_LIMIT, 300, None, self.notify, &mut || {
-            let guard = session.tool_launch_guard()?;
-            self.binding.verify()?;
-            connected(f)?;
-            Ok(guard)
-        })?;
-        let (out, err) = safe(
-            &captured.out,
-            &captured.err,
-            credential.as_ref().map(|t| t.as_str()),
+        let mut stats = ToolCapture::default();
+        let run = run_cli_checked(
+            cmd,
+            CLI_LIMIT,
+            300,
+            self.notify,
+            &mut || {
+                let guard = session.tool_launch_guard()?;
+                self.binding.verify()?;
+                connected(f)?;
+                Ok(guard)
+            },
+            &mut || {
+                session.tool_active()?;
+                self.binding.verify()
+            },
+            &mut stats,
         );
+        event["launched"] = json!(stats.launched);
+        event["stdout_bytes"] = json!(stats.stdout_bytes);
+        event["stderr_bytes"] = json!(stats.stderr_bytes);
+        event["streams_complete"] = json!(stats.streams_complete);
+        event["output_omitted"] = json!(stats.omitted);
+        if stats.omitted {
+            event["omission_reason"] = json!("limit");
+        }
+        event["observed_exit"] = json!(stats.observed_exit);
+        event["signal"] = json!(stats.signal);
+        let captured = run?;
+        let (out, err) = if stats.omitted {
+            (
+                String::new(),
+                format!(
+                    "Host CLI: OUTPUT_OMITTED stdout_bytes={} stderr_bytes={} limit={} exit={}. Output withheld. Check final state read-only before any retry.\n",
+                    stats.stdout_bytes, stats.stderr_bytes, CLI_LIMIT, captured.code
+                ),
+            )
+        } else {
+            safe(
+                &captured.out,
+                &captured.err,
+                credential.as_ref().map(|t| t.as_str()),
+            )
+            .unwrap_or_else(|| {
+                event["output_omitted"] = json!(true);
+                event["omission_reason"] = json!("sensitive");
+                (
+                    String::new(),
+                    "CLI output withheld (potentially sensitive).\n".into(),
+                )
+            })
+        };
         let mut result = Reply {
             result: if captured.code == 0 {
                 "OK"
@@ -369,14 +416,22 @@ impl Call<'_, '_> {
             let response = crate::decode(result.out.as_bytes()).unwrap_or_default();
             let check = self.row["args"] == json!(["status"]);
             event["status_check"] = json!(check);
-            event["verified"] = json!(check && captured.code == 0 && response["verified"] == true);
+            event["verified"] = json!(
+                event["output_omitted"] != true
+                    && check
+                    && captured.code == 0
+                    && response["verified"] == true
+            );
             if let Some(v @ ("OP_ACCOUNT" | "OP_CLI" | "OP_UNLOCK" | "OP_UNAVAILABLE")) =
                 response["credential_issue"].as_str()
             {
                 issue = Some(v.to_owned());
             }
         }
-        if source == "op" && AUTH_REJECTION.is_match(&String::from_utf8_lossy(&captured.err)) {
+        if source == "op"
+            && !stats.omitted
+            && AUTH_REJECTION.is_match(&String::from_utf8_lossy(&captured.err))
+        {
             issue = Some("OP_REJECTED".into());
         }
         if captured.code != 0 {
@@ -508,7 +563,7 @@ impl Broker {
         if !self.bindings.is_empty() {
             note.push_str("The Host supports these credentialed CLI aliases: ");
             note.push_str(&self.bindings.keys().cloned().collect::<Vec<_>>().join(", "));
-            note.push_str(". Use each alias directly on PATH from the task workspace. Arguments and exit status are forwarded. Use relative files for input; no stdin. Read stdout and stderr separately to completion. Use pipefail. On OUTPUT_DELIVERY_FAILED, missing result, timeout or exit 125 verify existing effects before any retry. The CLI may already have run. Never supply or display passwords, tokens, secret references or login/export commands. Avoid project-supplied scripts, plugins and config hooks during credentialed commands. A denial is final. If AUTH_REQUIRED or KEYCHAIN_UNAVAILABLE, return needs_auth.");
+            note.push_str(". Use each alias directly on PATH from the task workspace. Arguments and exit status are forwarded. Use relative files for input; no stdin. Read stdout and stderr separately to completion. Use pipefail. OUTPUT_OMITTED means the process exited with the reported code but output exceeded the retention limit and was withheld; obtain a concise read-only check before relying on its effects. On OUTPUT_DELIVERY_FAILED, missing result, timeout or exit 125 verify existing effects before any retry. The CLI may already have run. Never supply or display passwords, tokens, secret references or login/export commands. Avoid project-supplied scripts, plugins and config hooks during credentialed commands. A denial is final. If AUTH_REQUIRED or KEYCHAIN_UNAVAILABLE, return needs_auth.");
         }
         if !self.disabled.is_empty() {
             note.push_str(" These aliases changed or are unavailable: ");
@@ -549,7 +604,7 @@ impl Broker {
             return Ok(());
         };
         let start = Instant::now();
-        let mut event = json!({"alias":a,"argv_sha256":digest(&row)});
+        let mut event = json!({"alias":a,"argv_sha256":digest(&row),"launched":false});
         let mut call = Call {
             row: &row,
             binding,
@@ -561,11 +616,26 @@ impl Broker {
             .unwrap_or_else(|e| Reply::from_error(&e));
         event["result"] = json!(result.result);
         event["exit"] = json!(result.exit);
-        event["output_sha256"] = json!(digest(&json!([result.out, result.err])));
+        // Digest only the sanitized reply, never raw credentials. Don't claim
+        // an empty response for an interrupted command whose result is unknown.
+        event["output_sha256"] = json!(result
+            .exit
+            .map(|_| digest(&json!([result.out, result.err]))));
+        if result.exit.is_some() {
+            event["hash_scope"] = json!("sanitized_reply");
+        }
         event["elapsed_ms"] = json!(start.elapsed().as_millis() as u64);
+        let launched = event["launched"].clone();
+        let observed_exit = event["observed_exit"].clone();
         session.record(event)?;
         if result.send(writer).is_err() {
-            session.record(json!({"alias":a,"result":"DELIVERY_UNKNOWN","exit":null}))?;
+            session.record(json!({
+                "alias": a,
+                "result": "DELIVERY_UNKNOWN",
+                "exit": null,
+                "launched": launched,
+                "observed_exit": observed_exit,
+            }))?;
         }
         Ok(())
     }
@@ -640,12 +710,13 @@ fn client(work: &Path, a: &str, args: &[String]) -> Result<i32> {
         );
         let end = Instant::now() + Duration::from_secs(7800);
         let mut bytes = Vec::new();
-        let mut buf = [0u8; 16384];
-        while Instant::now() < end && bytes.len() < 1024 * 1024 {
+        let mut buf = [0u8; 65536];
+        while Instant::now() < end && bytes.len() <= MAX_REPLY {
             match reader.read(&mut buf) {
                 Ok(0) if !bytes.is_empty() => bail!("INCOMPLETE_REPLY"),
                 Ok(0) => {}
                 Ok(n) => {
+                    ensure!(bytes.len() + n <= MAX_REPLY, "INCOMPLETE_REPLY");
                     bytes.extend_from_slice(&buf[..n]);
                     if bytes.ends_with(b"\n") {
                         return deliver(&crate::decode(&bytes)?);
@@ -659,7 +730,7 @@ fn client(work: &Path, a: &str, args: &[String]) -> Result<i32> {
                     ) => {}
                 Err(e) => return Err(e.into()),
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(if bytes.is_empty() { 20 } else { 5 }));
         }
         bail!("INCOMPLETE_REPLY")
     })();
