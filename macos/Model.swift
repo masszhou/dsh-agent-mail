@@ -2,6 +2,25 @@ import SwiftUI
 import AppKit
 import UserNotifications
 
+enum AppLanguage: String, CaseIterable, Identifiable {
+    case en = "en"
+    case zh = "zh"
+    var id: String { rawValue }
+    var displayName: String { self == .en ? "English" : "简体中文" }
+    static var current: AppLanguage {
+        get {
+            AppLanguage(rawValue: UserDefaults.standard.string(forKey: "uiLanguage") ?? "en") ?? .en
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: "uiLanguage")
+        }
+    }
+}
+
+func L(_ en: String, _ zh: String) -> String {
+    AppLanguage.current == .en ? en : zh
+}
+
 struct WorkItem: Decodable, Identifiable {
     let id, latest, target, goal, status, updated: String
     let spent, budget, turns: Int
@@ -11,30 +30,30 @@ struct WorkItem: Decodable, Identifiable {
 
     var title: String {
         switch status {
-        case "accepted": return "已接收"
-        case "running","dispatching": return "执行中"
-        case "waiting_cell": return "等待 DSH 补充"
-        case "review": return "待 DSH 复核"
-        case "accepted_result": return "DSH 已签收"
-        case "changes_requested": return "DSH 请求修改"
-        case "assigned": return claimed==true ? "DSH 已认领" : "待 DSH 认领"
-        case "cell_replied": return "DSH 已回复"
-        case "completed","closed": return "已结束"
-        case "needs_decision": return "待本人处理"
-        case "budget": return "待追加预算"
-        case "unknown": return "执行结果待核实"
-        case "cancelled": return "已取消"
-        case "blocked": return "未完成"
-        case "failed": return "失败"
-        case "expired": return "已过期"
+        case "accepted": return L("Accepted", "已接收")
+        case "running","dispatching": return L("Running", "执行中")
+        case "waiting_cell": return L("Waiting for DSH", "等待 DSH 补充")
+        case "review": return L("Pending DSH review", "待 DSH 复核")
+        case "accepted_result": return L("Signed off by DSH", "DSH 已签收")
+        case "changes_requested": return L("Changes requested", "DSH 请求修改")
+        case "assigned": return claimed==true ? L("Claimed by DSH", "DSH 已认领") : L("Waiting for DSH claim", "待 DSH 认领")
+        case "cell_replied": return L("DSH replied", "DSH 已回复")
+        case "completed","closed": return L("Completed", "已结束")
+        case "needs_decision": return L("Action required", "待本人处理")
+        case "budget": return L("Needs budget", "待追加预算")
+        case "unknown": return L("Unverified result", "执行结果待核实")
+        case "cancelled": return L("Cancelled", "已取消")
+        case "blocked": return L("Blocked", "未完成")
+        case "failed": return L("Failed", "失败")
+        case "expired": return L("Expired", "已过期")
         default: return status
         }
     }
     static func interval(_ seconds:Int) -> String {
         let n=max(0,seconds)
-        if n<60 {return "\(n) 秒"}
-        if n%60==0 {return "\(n/60) 分钟"}
-        return "\(n/60) 分 \(n%60) 秒"
+        if n<60 {return L("\(n)s", "\(n) 秒")}
+        if n%60==0 {return L("\(n/60) min", "\(n/60) 分钟")}
+        return L("\(n/60)m \(n%60)s", "\(n/60) 分 \(n%60) 秒")
     }
     var budgetText:String {Self.interval(spent)+" / "+Self.interval(budget)}
 }
@@ -54,31 +73,137 @@ struct Job: Decodable, Identifiable {
         return fields.joined(separator:".")
     }
     var name: String { project.isEmpty ? target : project }
+
+    var cleanGoal: String {
+        var text = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return "" }
+        while text.lowercased().hasPrefix("timeline:") {
+            if let range = text.range(of: #"(?i)^timeline:[^\n。]*?(?:\.\s+|。|\n|$)"#, options: .regularExpression) {
+                text = String(text[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                break
+            }
+        }
+        return text
+    }
+
+    var displayTitle: String {
+        let cleaned = cleanGoal
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+        guard !cleaned.isEmpty else { return name }
+        let parts = Self.splitClauses(cleaned)
+        var picked = parts.first ?? cleaned
+        if parts.count > 1 {
+            for candidate in parts {
+                if !Self.isStatusLeadIn(candidate) {
+                    picked = candidate
+                    break
+                }
+            }
+        }
+        picked = Self.stripCeremony(picked)
+        if picked.isEmpty { picked = cleaned }
+        if picked.count > 64 {
+            return String(picked.prefix(63)) + "…"
+        }
+        return picked
+    }
+
+    private static func splitClauses(_ text: String) -> [String] {
+        var result: [String] = []
+        var cur = ""
+        let chars = Array(text)
+        var i = 0
+        while i < chars.count {
+            let c = chars[i]
+            if c == "。" || c == "\n" {
+                let s = cur.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty { result.append(s) }
+                cur = ""
+                i += 1
+                continue
+            }
+            if c == ".", i + 1 < chars.count, chars[i + 1] == " " {
+                let s = cur.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty { result.append(s) }
+                cur = ""
+                i += 2
+                continue
+            }
+            cur.append(c)
+            i += 1
+        }
+        let tail = cur.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty { result.append(tail) }
+        return result
+    }
+
+    private static func isStatusLeadIn(_ clause: String) -> Bool {
+        let prefixes = [
+            "负责人已", "上轮确认", "上一轮确认", "已确认停服", "本次仅", "第一阶段",
+            "Owner has already", "Owner confirmed", "Previous run confirmed"
+        ]
+        if clause.count <= 28 && prefixes.contains(where: { clause.hasPrefix($0) }) {
+            return true
+        }
+        return false
+    }
+
+    private static func stripCeremony(_ text: String) -> String {
+        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefixes = [
+            "第一阶段，", "第一阶段:", "第一阶段：",
+            "请仅在 Host App 本次审阅通过后，",
+            "请仅在 Host App 本次审阅通过后",
+            "请在 Host App 本次生产总审批通过后，",
+            "请在 Host App 本次审阅通过后，",
+            "请经本次 Host App 生产总审批后，",
+            "仅在本次 Host App 审阅后，",
+            "仅在本次 Host App 审阅通过后，",
+            "按本次实际授权，",
+            "在唯一一笔获批窗口内",
+            "在唯一一笔获批窗口",
+            "Only after this Host App approval, ",
+            "Only after Host App review, ",
+            "After this Host App approval, ",
+        ]
+        var changed = true
+        while changed {
+            changed = false
+            for p in prefixes where s.hasPrefix(p) {
+                s = String(s.dropFirst(p.count)).trimmingCharacters(in: CharacterSet(charactersIn: " ,，：:"))
+                changed = true
+            }
+        }
+        return s
+    }
+
     var caption: String {
         if host_request==true {
-            if code=="CELL_REPLIED" {return "DSH 已回复"}
-            return work?.claimed==true ? "DSH 已认领" : "待 DSH 认领"
+            if code=="CELL_REPLIED" {return L("DSH replied", "DSH 已回复")}
+            return work?.claimed==true ? L("Claimed by DSH", "DSH 已认领") : L("Waiting for DSH", "待 DSH 认领")
         }
-        if work?.latest==id && work?.status=="accepted_result" {return "DSH 已签收"}
-        if work?.latest==id && work?.status=="changes_requested" {return "DSH 请求修改"}
-        if code=="BUDGET_REQUIRED" {return "待追加预算"}
-        if code=="WAITING_CAPACITY" {return "等待可用额度"}
-        if code=="AGENT_INCOMPLETE" {return "部分完成"}
-        if code=="CELL_INPUT_REQUIRED" || code=="CELL_CHECK_REQUIRED" {return "等待 DSH"}
-        if code=="EXEC_UNCERTAIN" || code.hasPrefix("INTERRUPTED") {return "中断待核实"}
+        if work?.latest==id && work?.status=="accepted_result" {return L("Signed off", "DSH 已签收")}
+        if work?.latest==id && work?.status=="changes_requested" {return L("Changes requested", "DSH 请求修改")}
+        if code=="BUDGET_REQUIRED" {return L("Needs budget", "待追加预算")}
+        if code=="WAITING_CAPACITY" {return L("Waiting quota", "等待可用额度")}
+        if code=="AGENT_INCOMPLETE" {return L("Partial", "部分完成")}
+        if code=="CELL_INPUT_REQUIRED" || code=="CELL_CHECK_REQUIRED" {return L("Waiting DSH", "等待 DSH")}
+        if code=="EXEC_UNCERTAIN" || code.hasPrefix("INTERRUPTED") {return L("Interrupted", "中断待核实")}
         switch state {
-        case "completed": return code == "AGENT_DELIVERED" ? "已交付" : "已完成"
-        case "unknown": return "需核实"
-        case "accepted": return code == "AWAITING_APPROVAL" ? "待授权" : "已接收"
-        case "needs_decision": return code == "HOST_AUTH_REQUIRED" ? "待登录" : "待决策"
+        case "completed": return code == "AGENT_DELIVERED" ? L("Delivered", "已交付") : L("Completed", "已完成")
+        case "unknown": return L("Unverified", "需核实")
+        case "accepted": return code == "AWAITING_APPROVAL" ? L("Needs approval", "待授权") : L("Accepted", "已接收")
+        case "needs_decision": return code == "HOST_AUTH_REQUIRED" ? L("Needs sign-in", "待登录") : L("Needs decision", "待决策")
         case "dispatching","running":
-            if code=="WAITING_TOKEN" { return "待处理凭据" }
-            return code.hasPrefix("WAITING_") ? "待授权" : "执行中"
-        case "blocked": return "已阻塞"
-        case "cancelled": return "已取消"
-        case "rejected": return "已拒绝"
-        case "expired": return "已过期"
-        default: return "失败"
+            if code=="WAITING_TOKEN" { return L("Needs credential", "待处理凭据") }
+            return code.hasPrefix("WAITING_") ? L("Needs approval", "待授权") : L("Running", "执行中")
+        case "blocked": return L("Blocked", "已阻塞")
+        case "cancelled": return L("Cancelled", "已取消")
+        case "rejected": return L("Denied", "已拒绝")
+        case "expired": return L("Expired", "已过期")
+        default: return L("Failed", "失败")
         }
     }
     var color: Color {
@@ -93,7 +218,7 @@ struct Step: Decodable {
 
     var summary: String {
         let trimmed = program.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "命令正文未公开" }
+        guard !trimmed.isEmpty else { return L("Command hidden", "命令正文未公开") }
         let body = Self.unwrapShell(trimmed)
         let lines = body
             .components(separatedBy: .newlines)
@@ -147,7 +272,9 @@ struct Step: Decodable {
     }
 }
 struct RequestExplanation: Decodable, Equatable {
-    let goal, scope, risks: String
+    let decision, impact, watch_out: String
+    let actions: [String]
+    let model, effort: String?
     let cached: Bool?
 }
 struct Entry: Decodable {
@@ -156,7 +283,41 @@ struct Entry: Decodable {
     let note:String?
     let generation:Int?
     var title:String {
-        ["TASK_TASK":"已批准本次任务","TASK_PROJECT":"已记住项目许可","TASK_PROJECT_ALLOWED":"沿用项目许可",
+        if AppLanguage.current == .en {
+            return ["TASK_TASK":"Approved this task","TASK_PROJECT":"Remembered project approval","TASK_PROJECT_ALLOWED":"Reused project approval",
+             "TASK_DENY":"Delegation denied","TOOL_DENY":"Tool denied","TOKEN_DENY":"Token denied",
+             "TASK_WINDOW_TOOLS":"Approved window task and selected tools","WINDOW_PERMIT":"Added window permissions","TASK_WINDOW":"Allowed future window delegations","TASK_WINDOW_ALLOWED":"Reused window approval","TOOL_WINDOW":"Allowed tool for this window",
+             "WINDOW_SCOPE_ENABLED":"Enabled dedicated window scope","WINDOW_SCOPE_DEFAULT":"Using default project scope",
+             "WINDOW_REVIEW_OFFERED":"Pending window scope & tool review","WINDOW_RECOVERY_APPROVED":"Approved cleanup & verification",
+             "PRODUCTION_REVIEW_OFFERED":"Pending production scope & tool review","PRODUCTION_CHANGE_APPROVED":"Approved single-run production change & tools",
+             "WINDOW_EVIDENCE_MISSING":"Missing tool cleanup evidence","WINDOW_CLI_EVIDENCE":"Collected required cleanup evidence",
+             "WINDOW_RELEASED_UNVERIFIED":"Released local reservation (unverified)",
+             "CREDENTIAL_REVIEW":"Check 1Password","CREDENTIAL_ONCE":"Credential issue resolved","CREDENTIAL_DENY":"Credential recovery declined",
+             "OP_ACCOUNT":"Check service account or Keychain","OP_UNLOCK":"1Password requires unlock or authorization","OP_FIELD":"1Password field unavailable","OP_CLI":"op CLI unavailable",
+             "OP_REJECTED":"Tool reported rejected credential","OP_UNAVAILABLE":"1Password temporarily unavailable",
+             "OP_TIMEOUT":"1Password read timed out","OP_FIELD_READY":"Verified 1Password field before launch",
+             "CREDENTIAL_TIMEOUT":"Credential review timed out","EXEC_UNCERTAIN":"Execution outcome uncertain",
+             "CLI_CLIENT_LOST_BEFORE_START":"Caller exited while waiting for credential","CODEX_REVIEW":"Codex requested permissions",
+             "TOKEN_REVIEW":"Waiting for one-time token","TOOL_REVIEW":"Waiting for tool approval",
+             "CODEX_ONCE":"Approved one command","TOKEN_ONCE":"Submitted one-time token","TOOL_ONCE":"Approved one tool call",
+             "AUTO_REVIEW_APPROVED":"Codex auto-review approved","AUTO_REVIEW_DENIED":"Codex auto-review denied",
+             "WAITING_TOKEN":"Waiting for credential","WAITING_TOOL":"Waiting for tool approval","WAITING_CODEX":"Waiting for command approval",
+             "HOST_CONTINUING":"Approval review completed","ACCEPTED":"Host accepted",
+             "AWAITING_APPROVAL":"Waiting for task approval","DISPATCHING":"Preparing operations session","OPERATOR_STARTED":"Host Codex started",
+             "BUDGET_REQUIRED":"Time budget exhausted; awaiting extension","CELL_INPUT_REQUIRED":"Waiting for DSH input",
+             "WAITING_CAPACITY":"Hourly dispatch quota reached","CELL_RESPONDED":"DSH replied",
+             "OWNER_TRANSFERRED":"Progress owner transferred","HOST_DELEGATED":"Host delegated to DSH","CELL_REPLIED":"DSH replied",
+             "accepted_result":"Signed off by DSH","changes_requested":"DSH requested changes",
+             "HOST_PHASE_FAULT":"Host phase fault",
+             "RUNTIME_ARMED":"Run registered; outcome not yet confirmed",
+             "RUNTIME_TRACE_VERIFIED":"Receipt matches recorded commands",
+             "RUNTIME_UNCERTAIN":"Run evidence unverified — do not replay",
+             "HOST_HTTPS_VERIFIED":"Host independently verified HTTPS","HOST_WORKSPACE_REMOVED":"Temporary workspace removed",
+             "HOST_STAGE_REMOVED":"Preview withdrawn","HOST_CLI_VERIFIED":"Final check exited 0",
+             "AGENT_INCOMPLETE":"Returned partial report (incomplete)","AGENT_EXECUTED":"Returned execution report","AGENT_DELIVERED":"Returned report and artifacts",
+             "HOST_CLI_WORKING":"Host recorded command output","APPROVAL_DENIED":"Delegation denied"][code] ?? code
+        }
+        return ["TASK_TASK":"已批准本次任务","TASK_PROJECT":"已记住项目许可","TASK_PROJECT_ALLOWED":"沿用项目许可",
          "TASK_DENY":"已拒绝委托","TOOL_DENY":"已拒绝工具","TOKEN_DENY":"已拒绝令牌",
          "TASK_WINDOW_TOOLS":"已允许本窗口委托和所选工具","WINDOW_PERMIT":"已补充本窗口许可","TASK_WINDOW":"已允许此窗口的后续委托","TASK_WINDOW_ALLOWED":"沿用窗口许可","TOOL_WINDOW":"已允许此窗口调用工具",
          "WINDOW_SCOPE_ENABLED":"已启用窗口专用授权","WINDOW_SCOPE_DEFAULT":"本窗口使用项目默认授权",
@@ -228,7 +389,10 @@ struct Request: Decodable, Identifiable {
         let expires_at, hard_end:String?
         let minutes, max_minutes:Int
         var title:String {
-            ["open":"开启","continue":"继续","extend":"延期","close":"回收"][action] ?? action
+            if AppLanguage.current == .en {
+                return ["open":"Open","continue":"Continue","extend":"Extend","close":"Close"][action] ?? action
+            }
+            return ["open":"开启","continue":"继续","extend":"延期","close":"回收"][action] ?? action
         }
     }
 }
@@ -238,12 +402,15 @@ struct ToolBinding: Decodable, Identifiable {
     var id: String { alias }
     var credentialLabel:String {
         if source=="op" {return "1Password · "+itemPath}
+        if AppLanguage.current == .en {
+            return ["login":"Local login","once":"Paste each time","keychain":"macOS Keychain"][source] ?? source
+        }
         return ["login":"本机登录","once":"逐次提供令牌","keychain":"Mac 钥匙串"][source] ?? source
     }
     var permission:String {
-        if trusted==true {return "项目已允许"}
-        if window_tool==true {return "窗口内允许"}
-        return "需授权"
+        if trusted==true {return L("Allowed for project", "项目已允许")}
+        if window_tool==true {return L("Allowed in window", "窗口内允许")}
+        return L("Approval required", "需授权")
     }
     var itemPath:String {
         String(reference.dropFirst(5)).replacingOccurrences(of:"/",with:"  ›  ")
@@ -279,14 +446,14 @@ struct Grant: Decodable, Identifiable {
     func cleanupLabel(_ alias:String)->String? {
         let report=window_checks?.contains(alias)==true
         let witness=window_witnesses?.contains(alias)==true
-        if report && witness {return "回收时须成功调用并提供核验结果"}
-        if report {return "回收时须提供核验结果"}
-        return witness ? "回收时须成功调用核验":nil
+        if report && witness {return L("Must succeed and report cleanup proof", "回收时须成功调用并提供核验结果")}
+        if report {return L("Must report cleanup proof", "回收时须提供核验结果")}
+        return witness ? L("Must succeed during cleanup", "回收时须成功调用核验"):nil
     }
     var hasWindowBrief:Bool {!(window_brief ?? "").trimmingCharacters(in:.whitespacesAndNewlines).isEmpty}
     func windowOnly(_ alias:String)->Bool {window_only?.contains(alias)==true}
     func authority(elevated:Bool)->String {
-        elevated ? (window_brief ?? "未获取到本窗口的授权说明，请核对 Host 配置。") : brief
+        elevated ? (window_brief ?? L("Window scope brief unavailable; check Host config.", "未获取到本窗口的授权说明，请核对 Host 配置。")) : brief
     }
     struct Policy:Decodable {let minutes,max_minutes:Int}
     var isProduction:Bool {production==true}
@@ -294,11 +461,11 @@ struct Grant: Decodable, Identifiable {
         remember || window_task==true || bindings.contains{$0.trusted==true || $0.window_tool==true}
     }
     var environment: String {
-        if inactive_reason != nil {return "工具待迁移"}
-        if production==true { return "生产运维（逐次审批）" }
-        if managed { return "受管静态预览" }
-        if remote==true { return "独立远程预览" }
-        return staging==true ? "本机 HTTPS" : "检查与构建"
+        if inactive_reason != nil {return L("Tool migration needed", "工具待迁移")}
+        if production==true { return L("Production (per-run approval)", "生产运维（逐次审批）") }
+        if managed { return L("Managed static preview", "受管静态预览") }
+        if remote==true { return L("Remote preview", "独立远程预览") }
+        return staging==true ? L("Local HTTPS", "本机 HTTPS") : L("Build & check", "检查与构建")
     }
 }
 // A scoped window or production change is an indivisible decision. Never
@@ -312,8 +479,10 @@ enum WindowReview {
         let tools:[ToolBinding]
         fileprivate let request:Request
         var title:String {
-            if recovery {return "仅批准本次核验与回收"}
-            return grant.hasWindowBrief ? "批准本窗口操作与回收" : "按项目范围开窗并回收"
+            if recovery {return L("Approve cleanup & verification only", "仅批准本次核验与回收")}
+            return grant.hasWindowBrief
+                ? L("Approve window scope & cleanup", "批准本窗口操作与回收")
+                : L("Open window under project scope", "按项目范围开窗并回收")
         }
         var payload:[String:Any] {
             var answer=request.answer("window")
@@ -329,7 +498,7 @@ enum WindowReview {
         let grant:Grant
         let tools:[ToolBinding]
         fileprivate let request:Request
-        var title:String {"批准本次生产变更"}
+        var title:String {L("Approve this production run", "批准本次生产变更")}
         var payload:[String:Any] {
             var answer=request.answer("task")
             answer["authorize_production"]=true
@@ -411,18 +580,25 @@ struct TestWindow:Decodable,Identifiable,Equatable {
     var releaseBlockerText:String? {
         switch release_blocker {
         case "CLEANUP_SCHEDULED":
-            return "Host 已安排自动回收，暂不可解除本机占用。请保持后台在线等待处理，或在任务页取消对应任务后再决定。"
+            return L("Host has scheduled automatic cleanup. Keep the background worker online or cancel the task before releasing.",
+                     "Host 已安排自动回收，暂不可解除本机占用。请保持后台在线等待处理，或在任务页取消对应任务后再决定。")
         case "JOB_ACTIVE":
-            return "该窗口仍有委托或审批未结束，暂不可解除本机占用。请先完成或取消当前任务。"
+            return L("A task or approval is still active for this window. Finish or cancel it before releasing.",
+                     "该窗口仍有委托或审批未结束，暂不可解除本机占用。请先完成或取消当前任务。")
         case "UNAVAILABLE":
-            return "当前无法核对本窗口的账本记录，暂不可解除本机占用。请刷新并检查后台状态。"
+            return L("Unable to verify the local ledger for this window. Refresh and check Host status.",
+                     "当前无法核对本窗口的账本记录，暂不可解除本机占用。请刷新并检查后台状态。")
         default:
             return nil
         }
     }
     func matches(_ g:Grant)->Bool {grant==g.id && target==g.target}
     var title:String {
-        ["preparing":"准备中","ready":"保留中","unverified":"需重新核验","working":"处理中","closing":"回收中",
+        if AppLanguage.current == .en {
+            return ["preparing":"Preparing","ready":"Active","unverified":"Needs verification","working":"Working","closing":"Closing",
+             "unknown":"Cleanup unverified","failed":"Cleanup failed"][state] ?? state
+        }
+        return ["preparing":"准备中","ready":"保留中","unverified":"需重新核验","working":"处理中","closing":"回收中",
          "unknown":"回收待核实","failed":"回收失败"][state] ?? state
     }
     var expired:Bool {
@@ -436,14 +612,14 @@ struct GrantIssue: Decodable {
     var description:String {
         let reason:String
         switch code {
-        case "GRANT_FILE": reason="无法读取授权文件，请核查文件归属及权限"
-        case "GRANT_FORMAT": reason="授权记录格式异常，请核查记录及版本"
-        case "GRANT_POLICY": reason="项目、工具或操作范围无效，请核对本机配置"
-        case "GRANT_CONFLICT": reason="授权名称、路由或计划冲突，请检查重复配置"
-        default: reason="请检查本机授权配置"
+        case "GRANT_FILE": reason=L("Cannot read grant file; check ownership and permissions", "无法读取授权文件，请核查文件归属及权限")
+        case "GRANT_FORMAT": reason=L("Invalid grant record format; check file and version", "授权记录格式异常，请核查记录及版本")
+        case "GRANT_POLICY": reason=L("Invalid project, tool, or scope policy; check local config", "项目、工具或操作范围无效，请核对本机配置")
+        case "GRANT_CONFLICT": reason=L("Conflicting target name, route, or plan; check duplicates", "授权名称、路由或计划冲突，请检查重复配置")
+        default: reason=L("Check local grant configuration", "请检查本机授权配置")
         }
-        let label=target=="?" ? "未识别的目标" : target
-        return "\(label) 已停用。\(reason)。\n\(code)"
+        let label=target=="?" ? L("Unknown target", "未识别的目标") : target
+        return L("\(label) is disabled. \(reason).\n\(code)", "\(label) 已停用。\(reason)。\n\(code)")
     }
 }
 
@@ -464,21 +640,22 @@ struct Snapshot: Decodable {
     var candidates: [Grant] { grants.filter{$0.candidate != nil} }
     var waiting: Int { pending.count + jobs.filter(\.paused).count + warnings.count + candidates.count }
     func changeBlocker(_ g:Grant)->String? {
-        if !integrated {return "App 和 Host 版本不匹配。请完成升级后再更换程序。"}
+        if !integrated {return L("App and Host versions do not match. Finish upgrading before replacing a binary.", "App 和 Host 版本不匹配。请完成升级后再更换程序。")}
         if let w=windows.first(where:{$0.target==g.target && !["closed","released_unverified"].contains($0.state)}) {
-            return "窗口 "+String(w.id.prefix(8))+" 尚未结束，需先核实回收。当前程序和授权保持不变。"
+            let short=String(w.id.prefix(8))
+            return L("Window \(short) is still open and needs verified cleanup before replacing binaries.", "窗口 "+short+" 尚未结束，需先核实回收。当前程序和授权保持不变。")
         }
         if jobs.contains(where:{$0.target==g.target && ($0.live || $0.paused || ($0.waitingForCell && $0.host_request != true))}) {
-            return "此目标还有委托在执行或等待答复。委托结束后才可更换程序。"
+            return L("This target has an active delegation. Wait until it finishes before replacing binaries.", "此目标还有委托在执行或等待答复。委托结束后才可更换程序。")
         }
         return nil
     }
     var active: [Job] { jobs.filter(\.live) }
     var waitingForCell: Bool { jobs.contains(where: \.waitingForCell) }
     var workerSummary: String {
-        if !online {return "服务已停止"}
-        if !active.isEmpty {return "服务运行中 · 忙碌"}
-        return waitingForCell ? "服务运行中 · 等待 DSH" : "服务运行中 · 空闲"
+        if !online {return L("Service stopped", "服务已停止")}
+        if !active.isEmpty {return L("Running · Busy", "服务运行中 · 忙碌")}
+        return waitingForCell ? L("Running · Waiting DSH", "服务运行中 · 等待 DSH") : L("Running · Idle", "服务运行中 · 空闲")
     }
     var executing: Int { jobs.filter {["running","dispatching"].contains($0.state)}.count }
     static let empty = Snapshot(online:false,integrated:false,cleanup:nil,codex:nil,version:"—",jobs:[],grants:[],pending:[],windows:[])
@@ -491,7 +668,15 @@ extension Color {
 }
 
 enum Page: String, CaseIterable {
-    case jobs="任务", approvals="待处理", grants="项目授权", settings="设置"
+    case jobs, approvals, grants, settings
+    var title: String {
+        switch self {
+        case .jobs: return L("Jobs", "任务")
+        case .approvals: return L("Approvals", "待处理")
+        case .grants: return L("Grants", "项目授权")
+        case .settings: return L("Settings", "设置")
+        }
+    }
     var icon: String {
         switch self {
         case .jobs: return "tray.full"
@@ -513,30 +698,30 @@ struct LocalIssue: LocalizedError {
     let code:String
     var errorDescription: String? {
         switch code {
-        case "STALE": return "请求已过期、已撤销或已由其他窗口处理。请核对最新状态。"
-        case "BUSY": return "有任务或请求尚未结束。请先处理现有审批，再重试。"
-        case "WINDOW_ACTIVE": return "请先让 DSH 回收此目标的临时环境，确认回收后再修改项目或工具绑定。"
-        case "DUPLICATE":return "该目标已存在，请使用其他名称。"
-        case "INVALID_BINDING": return "无法验证工具或凭据来源。请核对绝对路径、变量名及引用。"
-        case "KEYCHAIN": return "钥匙串未能完成操作，凭据未保存。"
-        case "KEYCHAIN_CLEANUP":return "工具已移除，但钥匙串条目尚未删除。请在设置中重试。"
-        case "OP_FAILED":return "未能验证指定字段。请核对引用、比对文字、op CLI 和 1Password 的 App 集成或授权。"
-        case "CLI_NOT_FOUND":return "在系统和 Homebrew 路径中未找到此工具。可以点「选择」指定路径。"
-        case "INVALID": return "输入不符合要求，请检查必填项。"
-        case "UNAVAILABLE": return "本机操作未完成。请检查信箱、服务版本和权限。"
-        case "VERSION_MISMATCH": return "App 与 Host 版本不匹配。请完成升级后再审批。"
-        case "BAD_DIGEST": return "执行报告与回执的校验值不符，已停止显示。"
-        case "PENDING_WORK": return "还有委托正在处理或等待补充，请完成后再停止。"
-        case "WORK_CONTROL_UNCONFIRMED": return "DSH 的认领、回复或签收缺少对应回执。请先核对事项记录，避免重复提交。"
-        case "UNEXPECTED_SERVICE": return "服务路径或身份不匹配，未更改后台。"
-        case "CLI_CHANGED": return "授权工具已变化。请核对可执行文件和项目绑定。"
-        case "CANDIDATE_EXISTS": return "此目标已有候选程序。请到「待处理」核对或取消更换。"
-        case "WINDOW_EXPIRED": return "本次窗口已经到期，请核对回收记录。"
-        case "CREDENTIAL_MANAGER","OP_CLI": return "无法调用凭据管理工具。请检查 1Password 和 op CLI。"
-        case "DENIED": return "此操作超出当前授权范围。"
-        case "EXPLAIN_FAILED": return "未能生成 AI 解读，请直接核对下方原始请求。"
-        case "EXPLAIN_TIMEOUT": return "AI 解读超时，可点击重试或直接核对下方原始请求。"
-        default: return "无法读取本机服务。请确认 Agent Mail 后台已安装。"
+        case "STALE": return L("This request expired, was withdrawn, or was handled elsewhere. Check the latest status.", "请求已过期、已撤销或已由其他窗口处理。请核对最新状态。")
+        case "BUSY": return L("Another task or request is still in progress. Handle existing approvals and retry.", "有任务或请求尚未结束。请先处理现有审批，再重试。")
+        case "WINDOW_ACTIVE": return L("Ask DSH to close and verify cleanup of this target's window before changing grants or tools.", "请先让 DSH 回收此目标的临时环境，确认回收后再修改项目或工具绑定。")
+        case "DUPLICATE": return L("Target name already exists. Choose another name.", "该目标已存在，请使用其他名称。")
+        case "INVALID_BINDING": return L("Cannot verify tool or credential source. Check absolute path, variable name, and reference.", "无法验证工具或凭据来源。请核对绝对路径、变量名及引用。")
+        case "KEYCHAIN": return L("macOS Keychain operation failed; credential was not saved.", "钥匙串未能完成操作，凭据未保存。")
+        case "KEYCHAIN_CLEANUP": return L("Tool removed, but its Keychain item was not deleted. Retry cleanup in Settings.", "工具已移除，但钥匙串条目尚未删除。请在设置中重试。")
+        case "OP_FAILED": return L("Could not verify the specified field. Check the reference, op CLI, and 1Password app integration.", "未能验证指定字段。请核对引用、比对文字、op CLI 和 1Password 的 App 集成或授权。")
+        case "CLI_NOT_FOUND": return L("Tool not found in system or Homebrew paths. Click Browse to choose it manually.", "在系统和 Homebrew 路径中未找到此工具。可以点「选择」指定路径。")
+        case "INVALID": return L("Input does not meet requirements. Check required fields.", "输入不符合要求，请检查必填项。")
+        case "UNAVAILABLE": return L("Local operation failed. Check mailbox, service version, and permissions.", "本机操作未完成。请检查信箱、服务版本和权限。")
+        case "VERSION_MISMATCH": return L("App and Host versions do not match. Finish upgrading before approving.", "App 与 Host 版本不匹配。请完成升级后再审批。")
+        case "BAD_DIGEST": return L("Execution report checksum does not match receipt; display stopped.", "执行报告与回执的校验值不符，已停止显示。")
+        case "PENDING_WORK": return L("Delegations are still running or waiting for input. Wait for completion before stopping.", "还有委托正在处理或等待补充，请完成后再停止。")
+        case "WORK_CONTROL_UNCONFIRMED": return L("DSH claim, reply, or sign-off is missing its receipt. Inspect the work record before retrying.", "DSH 的认领、回复或签收缺少对应回执。请先核对事项记录，避免重复提交。")
+        case "UNEXPECTED_SERVICE": return L("Service path or identity mismatch; background service unchanged.", "服务路径或身份不匹配，未更改后台。")
+        case "CLI_CHANGED": return L("Authorized tool binary changed. Verify the executable and project bindings.", "授权工具已变化。请核对可执行文件和项目绑定。")
+        case "CANDIDATE_EXISTS": return L("A candidate binary is already staged for this target. Review or discard it in Approvals.", "此目标已有候选程序。请到「待处理」核对或取消更换。")
+        case "WINDOW_EXPIRED": return L("This test window has expired. Inspect the cleanup record.", "本次窗口已经到期，请核对回收记录。")
+        case "CREDENTIAL_MANAGER","OP_CLI": return L("Unable to run credential manager. Check 1Password and op CLI.", "无法调用凭据管理工具。请检查 1Password 和 op CLI。")
+        case "DENIED": return L("Operation exceeds the current grant scope.", "此操作超出当前授权范围。")
+        case "EXPLAIN_FAILED": return L("AI summary unavailable. Review the raw request below directly.", "未能生成 AI 解读，请直接核对下方原始请求。")
+        case "EXPLAIN_TIMEOUT": return L("AI summary timed out. Retry or review the raw request below.", "AI 解读超时，可点击重试或直接核对下方原始请求。")
+        default: return L("Cannot reach local service. Verify Agent Mail Host is installed.", "无法读取本机服务。请确认 Agent Mail 后台已安装。")
         }
     }
 }
@@ -544,7 +729,7 @@ enum Bridge {
     static let executable=Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/agent-mail")
     static var signature:String {
         Bundle.main.object(forInfoDictionaryKey:"AgentMailSignature") as? String == "certificate"
-            ? "证书签名" : "本地临时签名"
+            ? L("Certificate-signed", "证书签名") : L("Ad-hoc signed", "本地临时签名")
     }
     static var root:URL {
         #if TESTING
@@ -585,6 +770,14 @@ enum Bridge {
 }
 
 final class Model: ObservableObject {
+    @Published var language: AppLanguage = AppLanguage.current {
+        didSet {
+            AppLanguage.current = language
+            explanations.removeAll()
+            explainErrors.removeAll()
+            change?()
+        }
+    }
     @Published var snapshot=Snapshot.empty
     @Published var page=Page.jobs
     @Published var selected:String?
@@ -621,7 +814,10 @@ final class Model: ObservableObject {
         UNUserNotificationCenter.current().requestAuthorization(options:[.alert,.sound]) { ok,_ in
             DispatchQueue.main.async {
                 self.notifications=ok
-                if !ok {self.problem="系统通知尚未获准，请在系统设置中的「通知」查看 Agent Mail。菜单栏仍会显示待处理数。"}
+                if !ok {
+                    self.problem=L("System notifications are not allowed yet. Check System Settings > Notifications > Agent Mail. The menu bar still shows pending counts.",
+                                   "系统通知尚未获准，请在系统设置中的「通知」查看 Agent Mail。菜单栏仍会显示待处理数。")
+                }
             }
         }
     }
@@ -639,19 +835,26 @@ final class Model: ObservableObject {
                 let ids=Set(value.jobs.map(\.id))
                 if self.previouslyLoaded {
                     if value.warnings.contains(where:{!self.seen.contains($0.noticeID)}) {
-                        self.notice("Agent Mail · 请核实回收","临时资源可能仍在运行，请查看待处理。","approvals")
+                        self.notice(L("Agent Mail · Verify cleanup", "Agent Mail · 请核实回收"),
+                                    L("Temporary resources may still be running. Open Approvals.", "临时资源可能仍在运行，请查看待处理。"),"approvals")
                     } else if value.pending.contains(where:{$0.kind=="credential" && !self.seen.contains($0.id)}) {
-                        self.notice("Agent Mail · 请检查 1Password","打开待处理，核对需要更新或解锁的条目。","approvals")
+                        self.notice(L("Agent Mail · Check 1Password", "Agent Mail · 请检查 1Password"),
+                                    L("Open Approvals to check or unlock the requested item.", "打开待处理，核对需要更新或解锁的条目。"),"approvals")
                     } else if newCandidates.contains(where:{!self.seen.contains($0)}) {
-                        self.notice("Agent Mail · 更换程序待确认","请在「待处理」核对新程序与现有授权范围。","approvals")
+                        self.notice(L("Agent Mail · Binary change pending", "Agent Mail · 更换程序待确认"),
+                                    L("Review the candidate binary and grant scope in Approvals.", "请在「待处理」核对新程序与现有授权范围。"),"approvals")
                     } else if !waiting.subtracting(self.seen).isEmpty {
-                        self.notice("Agent Mail · 需要你确认","打开授权中心查看详情。","approvals")
+                        self.notice(L("Agent Mail · Approval required", "Agent Mail · 需要你确认"),
+                                    L("Open Approvals to review the pending request.", "打开授权中心查看详情。"),"approvals")
                     } else if value.jobs.contains(where:{$0.host_request != true && !self.seen.contains($0.id)}) {
-                        self.notice("Agent Mail · 收到委托","已收到新的 DSH 任务。","jobs")
+                        self.notice(L("Agent Mail · New delegation", "Agent Mail · 收到委托"),
+                                    L("Received a new task from DSH.", "已收到新的 DSH 任务。"),"jobs")
                     } else if self.snapshot.jobs.contains(where:{ j in j.code=="HOST_DELEGATED" && value.jobs.contains(where:{$0.id==j.id && $0.code=="CELL_REPLIED"}) }) {
-                        self.notice("Agent Mail · DSH 已回复","Host 发出的委托已收到回复。","jobs")
+                        self.notice(L("Agent Mail · DSH replied", "Agent Mail · DSH 已回复"),
+                                    L("DSH replied to a Host request.", "Host 发出的委托已收到回复。"),"jobs")
                     } else if self.snapshot.active.contains(where:{ j in value.jobs.contains(where:{$0.id==j.id && !$0.live && !$0.paused}) }) {
-                        self.notice("Agent Mail · 任务已更新","请查看执行证据和回收状态。","jobs")
+                        self.notice(L("Agent Mail · Job updated", "Agent Mail · 任务已更新"),
+                                    L("Review execution evidence and cleanup status.", "请查看执行证据和回收状态。"),"jobs")
                     }
                 }
                 self.seen=ids.union(waiting)
@@ -679,7 +882,7 @@ final class Model: ObservableObject {
             guard key==self.lastSeq else {return}
             switch res {
             case .success(let data): self.detail=data
-            case .failure(let e): self.detail=nil; self.problem="未能核实此任务的执行记录。"+e.localizedDescription
+            case .failure(let e): self.detail=nil; self.problem=L("Could not verify this job's execution record. ", "未能核实此任务的执行记录。")+e.localizedDescription
             }
         }
     }
@@ -691,13 +894,14 @@ final class Model: ObservableObject {
         guard !explaining.contains(r.nonce) else {return}
         if !refresh, explanations[r.nonce] != nil {return}
         let nonce=r.nonce
+        let lang=language.rawValue
         explaining.insert(nonce)
         explainErrors.removeValue(forKey:nonce)
-        var req:[String:Any]=["action":"explain_request","id":r.id,"nonce":nonce]
+        var req:[String:Any]=["action":"explain_request","id":r.id,"nonce":nonce,"language":lang]
         if refresh {req["refresh"]=true}
         Bridge.send(req) { (res:Result<RequestExplanation,Error>) in
             self.explaining.remove(nonce)
-            guard self.snapshot.pending.contains(where:{$0.nonce==nonce}) else {return}
+            guard self.snapshot.pending.contains(where:{$0.nonce==nonce}), self.language.rawValue==lang else {return}
             switch res {
             case .success(let value):
                 self.explanations[nonce]=value

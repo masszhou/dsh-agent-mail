@@ -302,13 +302,20 @@ private struct WindowReviewTests {
         let nonProd:Grant=try decode(changed(prodGrantObj,["production":false]))
         _=try press(pr,nonProd,approvalAvailable:false,deny:true)
 
-        // Step command summary and RequestExplanation decoding.
+        // Step command summary, i18n default English, Job.displayTitle, and RequestExplanation decoding.
+        UserDefaults.standard.removeObject(forKey: "uiLanguage")
+        precondition(AppLanguage.current == .en)
         let wrappedStep:Step=try decode(["action":"run","program":"/bin/zsh -lc 'set -euo pipefail\numask 077\n# comment\ndeploy-cli versions list --json'","output":"ok","exit":0,"digest":"0"])
         precondition(wrappedStep.summary=="deploy-cli versions list --json")
         let hiddenStep:Step=try decode(["action":"run","program":"","output":"","exit":0,"digest":"0"])
+        precondition(hiddenStep.summary=="Command hidden")
+        AppLanguage.current = .zh
         precondition(hiddenStep.summary=="命令正文未公开")
-        let explanation:RequestExplanation=try decode(["goal":"核查线上版本","scope":"仅只读检查","risks":"核对精确提交","cached":true])
-        precondition(explanation.goal=="核查线上版本" && explanation.cached==true)
+        AppLanguage.current = .en
+        let sampleJob:Job=try decode(["id":"11111111-1111-4111-8111-111111111111","goal":"Timeline: tree=tree-0001; tasks=deploy. Only after this Host App approval, Back up DB and deploy v2.0.","project":"demo","target":"demo-prod","state":"completed","code":"AGENT_DELIVERED","updated":"2026-01-01T00:00:00Z","started":"2026-01-01T00:00:00Z","summary":"ok","revision":"0","trace":"","steps":1,"errors":0,"seq":1,"report":true,"delivery":true])
+        precondition(sampleJob.displayTitle=="Back up DB and deploy v2.0.")
+        let explanation:RequestExplanation=try decode(["decision":"Run a read-only check on demo.","actions":["Check live status (read-only)"],"impact":"Read-only — zero changes.","watch_out":"No special warnings.","model":"fast-model","effort":"low","cached":true])
+        precondition(explanation.decision=="Run a read-only check on demo." && explanation.actions.count==1 && explanation.cached==true)
         print("Window review passed: opening, recovery, production, denial, presets, unverified release, cancel and stale evidence.")
     }
 }

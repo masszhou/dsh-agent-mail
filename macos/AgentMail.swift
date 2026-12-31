@@ -5,25 +5,27 @@ import UserNotifications
 struct Tray: View {
     @ObservedObject var model:Model
     var body:some View {
+        let _ = model.language
         VStack(alignment:.leading,spacing:13){
             HStack{
                 Mark(size:29)
                 Text("Agent Mail").font(.title3.bold())
                 Spacer()
-                Badge(title:!model.health.isEmpty ? "无法连接" : model.snapshot.online ? "运行中":"离线",color:model.snapshot.online && model.health.isEmpty ? .sea:.amber)
+                Badge(title:!model.health.isEmpty ? L("Offline", "无法连接") : model.snapshot.online ? L("Running", "运行中"):L("Stopped", "离线"),
+                      color:model.snapshot.online && model.health.isEmpty ? .sea:.amber)
             }
             Divider()
             HStack{
-                Label("\(model.snapshot.waiting) 待处理",systemImage:"checkmark.shield")
+                Label(L("\(model.snapshot.waiting) Pending", "\(model.snapshot.waiting) 待处理"),systemImage:"checkmark.shield")
                 Spacer()
                 if model.snapshot.executing==0 && model.snapshot.waitingForCell {
-                    Text("等待 DSH")
+                    Text(L("Waiting DSH", "等待 DSH"))
                 } else {
-                    Text("\(model.snapshot.executing) 执行中")
+                    Text(L("\(model.snapshot.executing) Running", "\(model.snapshot.executing) 执行中"))
                 }
             }.font(.headline)
             if model.snapshot.waiting>0 {
-                Button {model.navigate(.approvals)} label: {Text("审阅请求").frame(maxWidth:.infinity)}
+                Button {model.navigate(.approvals)} label: {Text(L("Review Requests", "审阅请求")).frame(maxWidth:.infinity)}
                     .buttonStyle(.borderedProminent).controlSize(.large).tint(.sea)
             }
             ForEach(model.snapshot.jobs.prefix(3)){ j in
@@ -32,8 +34,8 @@ struct Tray: View {
                 } label: {
                     HStack{
                         VStack(alignment:.leading,spacing:2) {
-                            Text(verbatim:j.name).fontWeight(.medium)
-                            Text(clockText(j.started)).font(.caption).foregroundStyle(.secondary)
+                            Text(verbatim:j.displayTitle).fontWeight(.medium).lineLimit(1)
+                            Text(verbatim:j.name+" · "+clockText(j.started)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
                         Spacer()
                         Badge(title:j.caption,color:j.color)
@@ -42,12 +44,12 @@ struct Tray: View {
             }
             Divider()
             HStack {
-                Button("打开工作台"){model.navigate(model.snapshot.waiting>0 ? .approvals:.jobs)}
+                Button(L("Open Console", "打开工作台")){model.navigate(model.snapshot.waiting>0 ? .approvals:.jobs)}
                 Spacer()
-                Button{model.navigate(.settings)}label:{Image(systemName:"gearshape")}.help("设置")
-                Button("Quit"){NSApp.terminate(nil)}
+                Button{model.navigate(.settings)}label:{Image(systemName:"gearshape")}.help(L("Settings", "设置"))
+                Button(L("Quit", "退出")){NSApp.terminate(nil)}
             }
-        }.padding(16).frame(width:311)
+        }.padding(16).frame(width:330)
     }
 }
 
@@ -117,7 +119,7 @@ final class Delegate:NSObject,NSApplicationDelegate,UNUserNotificationCenterDele
         let name=waiting>0 ? "envelope.badge.shield.half.filled" : model.snapshot.online ? "paperplane.fill":"paperplane"
         item.button?.image=NSImage(systemSymbolName:name,accessibilityDescription:"Agent Mail") ?? NSImage(systemSymbolName:"envelope.badge",accessibilityDescription:"Agent Mail")
         item.button?.title=waiting>0 ? " \(waiting)" : ""
-        item.button?.toolTip="Agent Mail · \(waiting) 待处理"
+        item.button?.toolTip=L("Agent Mail · \(waiting) pending", "Agent Mail · \(waiting) 待处理")
     }
     func show(){
         pop.close()

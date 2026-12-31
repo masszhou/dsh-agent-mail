@@ -483,7 +483,7 @@ fn swift_approval_and_denial_round_trip() -> Result<()> {
     let stamp = crate::now();
     let inspect = || crate::decode(&swift(&m.root, &m.snapshot()?, "custody")?);
     let mut last = inspect()?;
-    assert_eq!(last["caption"], "待 DSH 认领");
+    assert_eq!(last["caption"], "Waiting for DSH");
     assert_eq!(last["waiting"], true);
     assert_eq!(last["claimed"], false);
     for epoch in 1..=2 {
@@ -495,7 +495,7 @@ fn swift_approval_and_denial_round_trip() -> Result<()> {
             [&stamp, &id],
         )?;
         let next = inspect()?;
-        assert_eq!(next["caption"], "DSH 已认领");
+        assert_eq!(next["caption"], "Claimed by DSH");
         assert_eq!(next["claimed"], true);
         assert_eq!(next["epoch"], epoch + 1);
         assert_ne!(next["cache"], last["cache"]);
@@ -505,7 +505,7 @@ fn swift_approval_and_denial_round_trip() -> Result<()> {
     let answer = json!({"id":crate::new_id(),"action":"answer","latest":id,"work":id,"epoch":3,"owner":sha("synthetic 2"),"note":"Verified"});
     assert_eq!(crate::workflow::control(&db, &answer)?["ok"], true);
     let after = inspect()?;
-    assert_eq!(after["caption"], "DSH 已回复");
+    assert_eq!(after["caption"], "DSH replied");
     assert_eq!(after["waiting"], false);
     // Test the actual Swift button callbacks against a pending proposal.
     // An active window removes the approve button. Neither the stale

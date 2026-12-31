@@ -58,6 +58,7 @@ pub fn clean(values: &Value, project: bool) -> Result<()> {
     for (key, v) in values.as_object().context("SETTINGS_FORMAT")? {
         let ok = match key.as_str() {
             "model" | "effort" | "tier" => v.as_str().is_some_and(name),
+            "explain_model" | "explain_effort" if !project => v.as_str().is_some_and(name),
             "minutes" => v.as_u64().is_some_and(|n| (1..=480).contains(&n)),
             "approval" | "queue" if !project => v.as_u64().is_some_and(|n| (1..=60).contains(&n)),
             "hourly" if !project => v.as_u64().is_some_and(|n| (1..=120).contains(&n)),
