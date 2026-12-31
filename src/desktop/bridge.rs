@@ -106,8 +106,18 @@ fn job_records(
     } else {
         ("0", "0")
     };
+    let live_meta = if table(db, "live_commands")? {
+        "(SELECT COUNT(*) || ':' || COALESCE(SUM(CASE WHEN status='running' THEN 1 ELSE 0 END),0) || ':' || COALESCE(MAX(seq),0) FROM live_commands WHERE job=j.id)"
+    } else {
+        "''"
+    };
+    let live_total = if table(db, "live_commands")? {
+        "(SELECT COUNT(*) FROM live_commands WHERE job=j.id)"
+    } else {
+        "0"
+    };
     let sql=format!("SELECT j.id,j.request,j.result,j.state,j.code,j.updated,j.seq,{pin},
-        (SELECT stamp FROM events WHERE job=j.id ORDER BY seq LIMIT 1),{total},{errors}
+        (SELECT stamp FROM events WHERE job=j.id ORDER BY seq LIMIT 1),MAX({total},{live_total}),{errors},{live_meta}
         FROM jobs AS j ORDER BY CASE WHEN j.state IN ('running','dispatching','accepted','needs_decision') THEN 0
         WHEN j.code IN ('CELL_INPUT_REQUIRED','CELL_CHECK_REQUIRED') THEN 1 ELSE 2 END,
         j.updated DESC,j.rowid DESC");
@@ -168,7 +178,8 @@ fn job_records(
             "id":id,"target":req["target"],"project":project,"goal":plain(goal,4096),
             "state":state,"code":code,"seq":row.get::<_,i64>(6)?,"updated":updated,
             "started":started,"summary":summary,"revision":row.get::<_,Option<String>>(7)?.unwrap_or_default(),
-            "steps":row.get::<_,i64>(9)?,"errors":row.get::<_,i64>(10)?,"trace":plain(&data["trace"],4096),
+            "steps":row.get::<_,i64>(9)?,"errors":row.get::<_,i64>(10)?,"live_seq":row.get::<_,Option<String>>(11)?.unwrap_or_default(),
+            "trace":plain(&data["trace"],4096),
             "report":data["report"].is_string(),"delivery":data["returned"].is_string(),
             "work":work_item(db,&id)?
         }));
@@ -339,9 +350,11 @@ fn snapshot(root: &Path, route: &Value) -> Result<Value> {
     };
     cfg["defaults"] = settings::defaults();
     cfg["defaults"]["hourly"] = route["hourly_limit"].clone();
+    let host_policy = runtime::policy_summary(root, route, &records, &items)?;
     Ok(json!({
         "codex":cfg,"online":monitor::held(root)?,"jobs":jobs,"grants":items,
         "pending":waiting,"windows":active,"cleanup":cleanup,"grant_issues":issues,
+        "host_policy":host_policy,
         "version":installed_version(root),"integrated":integrated(root)
     }))
 }
@@ -527,6 +540,31 @@ fn detail(root: &Path, id: &str) -> Result<Value> {
         }
     }
     apply_report(root, id, &info, &mut result)?;
+    if result["steps"].as_array().is_some_and(|s| s.is_empty()) && table(&db, "live_commands")? {
+        let live_steps = query(
+            &db,
+            "SELECT action,status,program,output,exit,digest,started_at,elapsed_ms FROM live_commands WHERE job=? ORDER BY seq ASC",
+            [id],
+            |r| {
+                let exit: Option<i64> = r.get(4)?;
+                let elapsed: Option<i64> = r.get(7)?;
+                Ok(json!({
+                    "action": plain(&json!(r.get::<_, String>(0)?), 64),
+                    "status": plain(&json!(r.get::<_, String>(1)?), 32),
+                    "program": plain(&json!(r.get::<_, String>(2)?), 12000),
+                    "output": plain(&json!(r.get::<_, String>(3)?), 12000),
+                    "exit": exit.unwrap_or(-1),
+                    "digest": r.get::<_, String>(5)?,
+                    "started_at": r.get::<_, String>(6)?,
+                    "elapsed_ms": elapsed
+                }))
+            },
+        )?;
+        if !live_steps.is_empty() {
+            result["steps"] = json!(live_steps);
+            result["live"] = json!(true);
+        }
+    }
     Ok(result)
 }
 

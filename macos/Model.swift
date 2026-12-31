@@ -64,12 +64,13 @@ struct Job: Decodable, Identifiable {
     let report, delivery: Bool
     let work: WorkItem?
     let host_request: Bool?
+    var live_seq: String? = nil
     var live: Bool { ["accepted","dispatching","running"].contains(state) }
     var paused: Bool { state == "needs_decision" }
     var waitingForCell: Bool { ["HOST_DELEGATED","CELL_INPUT_REQUIRED","CELL_CHECK_REQUIRED"].contains(code) }
     // Work can change hands more than once in the same timestamp tick.
     var detailRevision: String {
-        let fields=[id,String(seq),work?.status ?? "",work?.updated ?? "",work?.latest ?? "",String(work?.epoch ?? 0)]
+        let fields=[id,String(seq),String(steps),live_seq ?? "",work?.status ?? "",work?.updated ?? "",work?.latest ?? "",String(work?.epoch ?? 0)]
         return fields.joined(separator:".")
     }
     var name: String { project.isEmpty ? target : project }
@@ -215,6 +216,18 @@ struct Job: Decodable, Identifiable {
 struct Step: Decodable {
     let action, program, output, digest: String
     let exit: Int
+    var status: String? = nil
+    var started_at: String? = nil
+    var elapsed_ms: Int? = nil
+
+    var isRunning: Bool { status == "running" }
+    var isDeclined: Bool { status == "declined" }
+    var elapsedText: String? {
+        guard let ms = elapsed_ms else { return nil }
+        if ms < 1000 { return "\(ms) ms" }
+        let sec = Double(ms) / 1000.0
+        return String(format: "%.1fs", sec)
+    }
 
     var summary: String {
         let trimmed = program.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -357,11 +370,39 @@ struct Detail: Decodable {
     let grant_id: String?
     let window_elevated: Bool?
     let released_unverified: Bool?
+    let live: Bool?
     let steps: [Step]
     let events: [Entry]
     let deployment, context: [String]
     let codex: Usage?
     let attachment: Attachment?
+}
+struct HostPolicy: Decodable {
+    struct Filesystem: Decodable {
+        struct GrantDir: Decodable, Identifiable {
+            let target, project: String
+            let paths: [String]
+            var id: String { target }
+        }
+        let writable, readonly_system, denied: [String]
+        let readonly_grants: [GrantDir]
+    }
+    struct DeniedRuntime: Decodable, Identifiable {
+        let path: String
+        let present: Bool
+        var id: String { path }
+    }
+    struct BoundCLI: Decodable, Identifiable {
+        let target, project, alias, executable, source, variable: String
+        let production, trusted, window_tool: Bool
+        var id: String { target + ":" + alias }
+    }
+    let codex_binary, execution_model, execution_effort, explain_model, explain_effort: String
+    let network_enabled, model_guard_active: Bool
+    let shell_path, denied_patterns: [String]
+    let filesystem: Filesystem
+    let denied_model_runtimes: [DeniedRuntime]
+    let bound_clis: [BoundCLI]
 }
 struct Attachment: Decodable {
     let verified, partial: Bool
@@ -633,6 +674,7 @@ struct Snapshot: Decodable {
     let pending: [Request]
     let windows:[TestWindow]
     var grant_issues:[GrantIssue]? = nil
+    var host_policy:HostPolicy? = nil
     var grantIssues:[GrantIssue] {grant_issues ?? []}
     var warnings:[TestWindow] {
         windows.filter{["failed","unknown"].contains($0.state) || (!online && $0.expired)}
@@ -668,12 +710,13 @@ extension Color {
 }
 
 enum Page: String, CaseIterable {
-    case jobs, approvals, grants, settings
+    case jobs, approvals, grants, policy, settings
     var title: String {
         switch self {
         case .jobs: return L("Jobs", "任务")
         case .approvals: return L("Approvals", "待处理")
         case .grants: return L("Grants", "项目授权")
+        case .policy: return L("Host Policy", "Host 权限")
         case .settings: return L("Settings", "设置")
         }
     }
@@ -682,6 +725,7 @@ enum Page: String, CaseIterable {
         case .jobs: return "tray.full"
         case .approvals: return "checkmark.shield"
         case .grants: return "key.horizontal"
+        case .policy: return "shield.lefthalf.filled"
         case .settings: return "gearshape"
         }
     }

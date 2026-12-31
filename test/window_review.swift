@@ -316,6 +316,8 @@ private struct WindowReviewTests {
         precondition(sampleJob.displayTitle=="Back up DB and deploy v2.0.")
         let explanation:RequestExplanation=try decode(["decision":"Run a read-only check on demo.","actions":["Check live status (read-only)"],"impact":"Read-only — zero changes.","watch_out":"No special warnings.","model":"fast-model","effort":"low","cached":true])
         precondition(explanation.decision=="Run a read-only check on demo." && explanation.actions.count==1 && explanation.cached==true)
+        let runningStep:Step=try decode(["action":"run","status":"running","program":"deploy-cli status","output":"","exit":-1,"digest":"0","started_at":"2026-01-01T00:00:00Z"])
+        precondition(runningStep.isRunning && runningStep.summary=="deploy-cli status")
         print("Window review passed: opening, recovery, production, denial, presets, unverified release, cancel and stale evidence.")
     }
 }

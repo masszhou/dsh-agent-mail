@@ -319,6 +319,7 @@ pub(super) struct Audit {
     remaining: usize,
     oldest: usize,
     retained: usize,
+    live_seq: i64,
     pub executor: Option<usize>,
 }
 
@@ -344,7 +345,10 @@ impl Audit {
         db.execute_batch("CREATE TABLE IF NOT EXISTS trace_frames(job TEXT NOT NULL, seq INTEGER NOT NULL,
             frame TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(job,seq));
             CREATE TABLE IF NOT EXISTS agent_checks(job TEXT NOT NULL,seq INTEGER NOT NULL,action TEXT NOT NULL,
-            program_digest TEXT NOT NULL,exit INTEGER NOT NULL,output_digest TEXT NOT NULL,verified INTEGER NOT NULL,PRIMARY KEY(job,seq));")?;
+            program_digest TEXT NOT NULL,exit INTEGER NOT NULL,output_digest TEXT NOT NULL,verified INTEGER NOT NULL,PRIMARY KEY(job,seq));
+            CREATE TABLE IF NOT EXISTS live_commands(job TEXT NOT NULL,item_id TEXT NOT NULL,seq INTEGER NOT NULL,
+            action TEXT NOT NULL,status TEXT NOT NULL,program TEXT NOT NULL,output TEXT NOT NULL,exit INTEGER,
+            digest TEXT NOT NULL,started_at TEXT NOT NULL,finished_at TEXT,elapsed_ms INTEGER,PRIMARY KEY(job,item_id));")?;
         let job = string(req, "id")?.to_owned();
         let mut projection = Projection::new(req);
         if req["config"]["report"] == true {
@@ -364,6 +368,12 @@ impl Audit {
             )
             .optional()?;
         tx.execute("DELETE FROM trace_frames WHERE job IN (SELECT job FROM trace_frames WHERE job<>?1 GROUP BY job ORDER BY max(rowid) DESC LIMIT -1 OFFSET 29)",[&job])?;
+        tx.execute("DELETE FROM live_commands WHERE job IN (SELECT job FROM live_commands WHERE job<>?1 GROUP BY job ORDER BY max(rowid) DESC LIMIT -1 OFFSET 29)",[&job])?;
+        let live_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq),0) FROM live_commands WHERE job=?1",
+            [&job],
+            |r| r.get(0),
+        )?;
         tx.commit()?;
         Ok(Self {
             job,
@@ -376,8 +386,59 @@ impl Audit {
             remaining: 1536 * 1024,
             oldest: 0,
             retained: 0,
+            live_seq,
             executor: None,
         })
+    }
+    pub fn record_live_start(&mut self, db: &Connection, item_id: &str, program: &str) {
+        self.live_seq += 1;
+        let (cmd, _) = self.projection.preview(program, "");
+        let shown = cmd.unwrap_or_default();
+        let digest = sha(program);
+        let now = crate::now();
+        let _ = db.execute(
+            "INSERT OR REPLACE INTO live_commands(job,item_id,seq,action,status,program,output,exit,digest,started_at,finished_at,elapsed_ms)
+             VALUES(?1,?2,?3,'run','running',?4,'',NULL,?5,?6,NULL,NULL)",
+            params![self.job, item_id, self.live_seq, shown, digest, now],
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_live_finish(
+        &mut self,
+        db: &Connection,
+        item_id: &str,
+        program: &str,
+        code: u8,
+        output: &str,
+        verified: bool,
+        elapsed_ms: u64,
+    ) {
+        let action = if verified { "verify" } else { "run" };
+        let (cmd, out) = self.projection.preview(program, output);
+        let shown_cmd = cmd.unwrap_or_default();
+        let shown_out = out.unwrap_or_default();
+        let now = crate::now();
+        let updated = db
+            .execute(
+                "UPDATE live_commands SET action=?3,status='completed',program=?4,output=?5,exit=?6,finished_at=?7,elapsed_ms=?8
+                 WHERE job=?1 AND item_id=?2",
+                params![self.job, item_id, action, shown_cmd, shown_out, i64::from(code), now, elapsed_ms as i64],
+            )
+            .unwrap_or(0);
+        if updated == 0 {
+            self.live_seq += 1;
+            let _ = db.execute(
+                "INSERT OR REPLACE INTO live_commands(job,item_id,seq,action,status,program,output,exit,digest,started_at,finished_at,elapsed_ms)
+                 VALUES(?1,?2,?3,?4,'completed',?5,?6,?7,?8,?9,?9,?10)",
+                params![self.job, item_id, self.live_seq, action, shown_cmd, shown_out, i64::from(code), sha(program), now, elapsed_ms as i64],
+            );
+        }
+    }
+    pub fn record_live_declined(&self, db: &Connection, item_id: &str) {
+        let _ = db.execute(
+            "UPDATE live_commands SET status='declined',finished_at=?3 WHERE job=?1 AND item_id=?2",
+            params![self.job, item_id, crate::now()],
+        );
     }
     pub fn record(
         &mut self,

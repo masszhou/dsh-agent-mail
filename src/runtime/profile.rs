@@ -15,6 +15,35 @@ use tempfile::TempDir;
 
 const CODEX_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
 const SHELL_PATH:&str="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+const DENIED_FS_ROOTS: &[&str] = &["/private/tmp", "/private/var/folders", "/Users", "/Volumes"];
+const READONLY_SYSTEM_DIRS: &[&str] = &[
+    "/opt/homebrew",
+    "/usr/local",
+    "/Library/Developer/CommandLineTools",
+    "/System/Library/Perl",
+    "/System/Library/Frameworks",
+];
+const DENIED_MODEL_RUNTIMES: &[&str] = &[
+    "/usr/local/bin/ollama",
+    "/opt/homebrew/bin/ollama",
+    "/Applications/Ollama.app",
+    "/usr/local/bin/llama-server",
+    "/usr/local/bin/llama-cli",
+    "/opt/homebrew/bin/llama-server",
+    "/opt/homebrew/bin/llama-cli",
+    "/usr/local/bin/lms",
+    "/opt/homebrew/bin/lms",
+    "/usr/local/bin/mlx_lm.generate",
+    "/usr/local/bin/mlx_lm.server",
+    "/opt/homebrew/bin/mlx_lm.generate",
+    "/opt/homebrew/bin/mlx_lm.server",
+    "/usr/local/bin/codex",
+    "/opt/homebrew/bin/codex",
+    "/usr/local/bin/claude",
+    "/opt/homebrew/bin/claude",
+    "/usr/local/bin/gemini",
+    "/opt/homebrew/bin/gemini",
+];
 const PERMISSIONS: &str = "request_permissions_tool";
 const COMMAND: &str = "exec_permission_approvals";
 const SUPPRESS: &[&str] = &[
@@ -228,8 +257,8 @@ impl Profile {
         let mut filesystem = BTreeMap::<String, String>::new();
         let mut shell = BTreeMap::<String, String>::new();
         filesystem.insert(":minimal".into(), "read".into());
-        for path in ["/private/tmp", "/private/var/folders", "/Users", "/Volumes"] {
-            filesystem.insert(path.into(), "deny".into());
+        for path in DENIED_FS_ROOTS {
+            filesystem.insert((*path).into(), "deny".into());
         }
         let production = direct && cfg["production"] == true;
         let mut instructions = if direct {
@@ -244,14 +273,46 @@ impl Profile {
         };
         if direct {
             filesystem.insert(cwd.clone(), "write".into());
-            for path in [
-                "/opt/homebrew",
-                "/usr/local",
-                "/Library/Developer/CommandLineTools",
-                "/System/Library/Perl",
-                "/System/Library/Frameworks",
-            ] {
-                filesystem.insert(path.into(), "read".into());
+            for path in READONLY_SYSTEM_DIRS {
+                filesystem.insert((*path).into(), "read".into());
+            }
+            // Hard-deny local model runtimes and unbound outer model CLIs unless
+            // explicitly bound for this grant. Deny both symlink and resolved target.
+            let mut bound_execs = BTreeSet::new();
+            if let Some(list) = cfg["desktop"]["bindings"].as_array() {
+                for b in list {
+                    if let Some(exe) = b["executable"].as_str() {
+                        bound_execs.insert(exe.to_owned());
+                        if let Ok(canon) = std::fs::canonicalize(exe) {
+                            if let Some(s) = canon.to_str() {
+                                bound_execs.insert(s.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            let mut candidates: Vec<String> = DENIED_MODEL_RUNTIMES
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            if let Some(bin) = req["binary"].as_str().filter(|s| s.starts_with('/')) {
+                candidates.push(bin.to_owned());
+            }
+            for path in candidates {
+                if bound_execs.contains(&path) {
+                    continue;
+                }
+                let p = Path::new(&path);
+                if p.symlink_metadata().is_ok() {
+                    filesystem.insert(path.clone(), "deny".into());
+                    if let Ok(canon) = std::fs::canonicalize(p) {
+                        if let Some(s) = canon.to_str() {
+                            if !bound_execs.contains(s) {
+                                filesystem.insert(s.to_owned(), "deny".into());
+                            }
+                        }
+                    }
+                }
             }
             let mut path = vec![];
             for dir in broker.into_iter().chain(
@@ -499,6 +560,112 @@ pub fn models(binary: &str) -> Result<Value> {
     let work = temp()?;
     let install = Install::new(binary, work.path())?;
     catalog(&install)
+}
+
+pub(crate) fn policy_summary(
+    root: &Path,
+    route: &Value,
+    records: &Value,
+    grants: &[Value],
+) -> Result<Value> {
+    let cfg = settings::load(root).unwrap_or_else(|_| json!({"global":{},"projects":{}}));
+    let local = settings::local();
+    let exec_model = cfg["global"]["model"]
+        .as_str()
+        .or_else(|| local["model"].as_str())
+        .unwrap_or("default");
+    let exec_effort = cfg["global"]["effort"]
+        .as_str()
+        .or_else(|| local["effort"].as_str())
+        .unwrap_or("default");
+    let explain_model = cfg["global"]["explain_model"]
+        .as_str()
+        .unwrap_or(exec_model);
+    let explain_effort = cfg["global"]["explain_effort"].as_str().unwrap_or("low");
+    let codex_binary = route["binary"].as_str().unwrap_or("");
+
+    let mut readonly_grants = vec![];
+    if let Some(obj) = records.as_object() {
+        for (target, rec) in obj {
+            let paths: Vec<String> = rec["config"]["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            if !paths.is_empty() {
+                readonly_grants.push(json!({
+                    "target": target,
+                    "project": rec["config"]["project"].as_str().unwrap_or(""),
+                    "paths": paths
+                }));
+            }
+        }
+    }
+
+    let mut bound_clis = vec![];
+    for g in grants {
+        let target = g["target"].as_str().unwrap_or("");
+        let project = g["project"].as_str().unwrap_or("");
+        let production = g["production"] == true;
+        for b in g["bindings"].as_array().into_iter().flatten() {
+            bound_clis.push(json!({
+                "target": target,
+                "project": project,
+                "production": production,
+                "alias": b["alias"].as_str().unwrap_or(""),
+                "executable": b["executable"].as_str().unwrap_or(""),
+                "source": b["source"].as_str().unwrap_or(""),
+                "variable": b["variable"].as_str().unwrap_or(""),
+                "trusted": b["trusted"] == true,
+                "window_tool": b["window_tool"] == true,
+            }));
+        }
+    }
+
+    let mut denied_bins = vec![];
+    let mut seen = BTreeSet::new();
+    for p in DENIED_MODEL_RUNTIMES
+        .iter()
+        .copied()
+        .chain(std::iter::once(codex_binary).filter(|s| !s.is_empty()))
+    {
+        if seen.insert(p) {
+            let present = Path::new(p).symlink_metadata().is_ok();
+            denied_bins.push(json!({"path": p, "present": present}));
+        }
+    }
+
+    let shell_path: Vec<&str> = SHELL_PATH.split(':').collect();
+    Ok(json!({
+        "codex_binary": codex_binary,
+        "execution_model": exec_model,
+        "execution_effort": exec_effort,
+        "explain_model": explain_model,
+        "explain_effort": explain_effort,
+        "network_enabled": true,
+        "model_guard_active": true,
+        "shell_path": shell_path,
+        "filesystem": {
+            "writable": [
+                "/private/tmp/agent-mail-codex-* (disposable task workspace)",
+                "MAIL_TOOLS / MAIL_SKILLS / MAIL_EXPERIENCE (project-private storage)",
+                "$MAIL_BACKUPS (production grants only)"
+            ],
+            "readonly_system": READONLY_SYSTEM_DIRS,
+            "readonly_grants": readonly_grants,
+            "denied": DENIED_FS_ROOTS
+        },
+        "denied_model_runtimes": denied_bins,
+        "denied_patterns": [
+            "ollama",
+            "llama-server / llama-cli / llama.cpp",
+            ".gguf / .safetensors / registry.ollama.ai",
+            "mlx_lm / vllm / lms",
+            "unbound codex / claude / gemini CLI"
+        ],
+        "bound_clis": bound_clis
+    }))
 }
 
 pub(super) fn catalog(install: &Install) -> Result<Value> {

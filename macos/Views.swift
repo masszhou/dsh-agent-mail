@@ -95,6 +95,7 @@ struct ShellView: View {
                 case .jobs: JobBrowser(model:model)
                 case .approvals: ReviewList(model:model)
                 case .grants: GrantList(model:model)
+                case .policy: HostPolicyView(model:model)
                 case .settings: Preferences(model:model)
                 }
             }.frame(maxWidth:.infinity,maxHeight:.infinity).id(model.language.rawValue)
@@ -236,7 +237,15 @@ struct JobView:View {
                         overview
                     } else if let d=detail {
                         if tab==1 {
-                            if d.steps.isEmpty { Text(L("Full command report is attached on receipt. Recorded \(j.steps) step(s) so far.", "完整报告随回执生成。当前已记录 \(j.steps) 步。")).foregroundStyle(.secondary) }
+                            if d.live == true && j.live {
+                                HStack(spacing:8) {
+                                    ProgressView().controlSize(.small)
+                                    Text(L("Live monitor · streaming commands as Host runs. Click Cancel job above to stop immediately.",
+                                           "实时监控中 · 正在同步 Host 当前执行的命令；发现异常可随时点上方「取消任务」叫停。"))
+                                        .font(.callout).foregroundStyle(.secondary)
+                                }.panel(11)
+                            }
+                            if d.steps.isEmpty { Text(L("Waiting for the first command or final report. Recorded \(j.steps) step(s) so far.", "等待首条命令或最终报告。当前已记录 \(j.steps) 步。")).foregroundStyle(.secondary) }
                             ForEach(d.steps.indices,id:\.self){ i in
                                 StepView(step:d.steps[i], index:i+1)
                             }
@@ -436,9 +445,19 @@ struct StepView:View {
     var body:some View {
         DisclosureGroup {
             VStack(alignment:.leading,spacing:10){
+                if let started=step.started_at {
+                    HStack(spacing:12) {
+                        Text(L("Started ", "开始时间 ")+clockText(started,full:true)).foregroundStyle(.secondary)
+                        if let elapsed=step.elapsedText {
+                            Text(L("Duration ", "耗时 ")+elapsed).foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 Text(verbatim:step.program.isEmpty ? L("Command hidden", "命令正文未公开"):step.program)
                 Divider()
-                Text(verbatim:step.output.isEmpty ? L("No public output", "无公开输出"):step.output)
+                Text(verbatim:step.isRunning
+                     ? L("Command is currently running…", "命令正在执行中…")
+                     : step.output.isEmpty ? L("No public output", "无公开输出"):step.output)
                 Text("SHA-256 · "+step.digest).foregroundStyle(.secondary)
             }.font(.caption.monospaced()).textSelection(.enabled).padding(.top,8)
         } label:{
@@ -450,9 +469,158 @@ struct StepView:View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth:.infinity,alignment:.leading)
-                Badge(title:"exit \(step.exit)",color:step.exit==0 ? .sea:.amber)
+                if let elapsed=step.elapsedText, !step.isRunning {
+                    Text(verbatim:elapsed).font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+                }
+                if step.isRunning {
+                    HStack(spacing:5) {
+                        ProgressView().controlSize(.mini)
+                        Badge(title:L("running", "执行中"),color:.blue)
+                    }.fixedSize()
+                } else if step.isDeclined {
+                    Badge(title:L("declined", "已拒绝"),color:.amber)
+                } else {
+                    Badge(title:"exit \(step.exit)",color:step.exit==0 ? .sea:.amber)
+                }
             }
         }.panel(13)
+    }
+}
+
+struct HostPolicyView: View {
+    @ObservedObject var model: Model
+    var body: some View {
+        ScrollView {
+            VStack(alignment:.leading,spacing:16) {
+                Header(name:L("Host Policy", "Host 全局权限边界"),
+                       hint:L("Live read-only view of what Mac Host can access, what is hard-blocked, and every bound high-privilege CLI.",
+                              "实时展示 Mac Host 当前可访问的目录、强制禁止的模型/工具，以及所有已授权的高权限 CLI 白名单。"))
+                if let p = model.snapshot.host_policy {
+                    VStack(alignment:.leading,spacing:10) {
+                        HStack {
+                            Label(L("Model & Runtime Guardrails", "模型与执行护栏"),systemImage:"cpu").font(.headline)
+                            Spacer()
+                            Badge(title:p.model_guard_active
+                                  ? L("Strict model lock active", "严格模型锁定已启用")
+                                  : L("Guard inactive", "未启用"), color:.sea)
+                        }
+                        policyRow(L("Host Codex CLI", "锁定 Codex CLI"), p.codex_binary)
+                        policyRow(L("Execution model", "执行模型 / 强度"), "\(p.execution_model) · \(p.execution_effort)")
+                        policyRow(L("AI summary model", "审批解读模型"), "\(p.explain_model) · \(p.explain_effort)")
+                        policyRow(L("Network", "网络策略"),
+                                  p.network_enabled
+                                  ? L("Enabled for host-cli grants (project scope only)", "host-cli 目标允许联网（仅限授权范围）")
+                                  : L("Offline", "离线"))
+                        Text(L("Local model runtimes (Ollama, llama.cpp, MLX, local weights) and unbound outer model CLIs are hard-blocked at both OS sandbox and command gate layers.",
+                               "本地模型引擎（Ollama、llama.cpp、MLX、本地权重）与未绑定的外层模型 CLI 均在系统沙箱和命令闸门两层强制阻断。"))
+                            .font(.callout).foregroundStyle(.secondary)
+                    }.panel()
+
+                    VStack(alignment:.leading,spacing:10) {
+                        Label(L("Filesystem Boundary", "目录访问边界"),systemImage:"folder.badge.gearshape").font(.headline)
+                        pathGroup(L("Writable (scoped per run / project)", "可写目录（按任务与项目隔离）"), p.filesystem.writable, color:.sea)
+                        Divider()
+                        pathGroup(L("Read-only system roots", "只读系统目录"), p.filesystem.readonly_system, color:.secondary)
+                        if !p.filesystem.readonly_grants.isEmpty {
+                            Divider()
+                            Text(L("Read-only project resource directories", "项目只读资源目录")).font(.callout.weight(.semibold))
+                            ForEach(p.filesystem.readonly_grants) { g in
+                                VStack(alignment:.leading,spacing:3) {
+                                    Text(verbatim:"\(g.project) · \(g.target)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                                    ForEach(g.paths, id:\.self) { path in
+                                        Text(verbatim:path).font(.caption.monospaced()).textSelection(.enabled)
+                                    }
+                                }
+                            }
+                        }
+                        Divider()
+                        pathGroup(L("Hard denied (OS sandbox)", "硬拒绝目录（OS 沙箱 deny）"), p.filesystem.denied, color:.amber)
+                    }.panel()
+
+                    VStack(alignment:.leading,spacing:10) {
+                        Label(L("System Tools & Blocked Runtimes", "系统工具与已阻断运行时"),systemImage:"terminal").font(.headline)
+                        Text(L("Current shell PATH search directories:", "当前 shell PATH 搜索目录：")).font(.callout.weight(.semibold))
+                        Text(verbatim:p.shell_path.joined(separator:"\n"))
+                            .font(.caption.monospaced()).textSelection(.enabled).foregroundStyle(.secondary)
+                        Divider()
+                        Text(L("Hard-blocked model runtimes & unbound model CLIs:", "强制阻断的本地模型运行时与未绑定模型 CLI：")).font(.callout.weight(.semibold))
+                        ForEach(p.denied_patterns, id:\.self) { pat in
+                            HStack(spacing:6) {
+                                Image(systemName:"xmark.shield.fill").foregroundStyle(Color.amber).font(.caption)
+                                Text(verbatim:pat).font(.caption.monospaced())
+                            }
+                        }
+                        let installedBlocked = p.denied_model_runtimes.filter(\.present)
+                        if !installedBlocked.isEmpty {
+                            Divider()
+                            Text(L("Detected on this Mac and actively sandbox-denied:", "已检测到安装在本机且正处于沙箱硬拒绝的路径："))
+                                .font(.caption.weight(.semibold)).foregroundStyle(Color.amber)
+                            ForEach(installedBlocked) { item in
+                                Text(verbatim:item.path).font(.caption.monospaced()).textSelection(.enabled)
+                            }
+                        }
+                    }.panel()
+
+                    VStack(alignment:.leading,spacing:10) {
+                        HStack {
+                            Label(L("Authorized High-Privilege CLI Whitelist", "已授权高权限 CLI 白名单"),systemImage:"checkmark.seal").font(.headline)
+                            Spacer()
+                            Badge(title:"\(p.bound_clis.count)",color:.sea)
+                        }
+                        if p.bound_clis.isEmpty {
+                            Text(L("No bound CLIs registered across any project.", "当前没有任何项目绑定高权限 CLI。"))
+                                .font(.callout).foregroundStyle(.secondary)
+                        } else {
+                            ForEach(p.bound_clis) { cli in
+                                Divider()
+                                HStack(alignment:.top) {
+                                    VStack(alignment:.leading,spacing:3) {
+                                        HStack(spacing:8) {
+                                            Text(verbatim:cli.alias).font(.callout.weight(.semibold))
+                                            Text(verbatim:"\(cli.project) · \(cli.target)").font(.caption).foregroundStyle(.secondary)
+                                            if !cli.variable.isEmpty {
+                                                Text(verbatim:cli.variable).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        Text(verbatim:cli.executable).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                                    }
+                                    Spacer()
+                                    VStack(alignment:.trailing,spacing:4) {
+                                        Badge(title:sourceName(cli.source),color:.blue)
+                                        Text(cli.production
+                                             ? L("Per-run prod approval", "生产逐次审批")
+                                             : cli.trusted ? L("Allowed for project", "项目已允许")
+                                             : cli.window_tool ? L("Allowed in window", "窗口内允许")
+                                             : L("Approval required", "按次审批"))
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }.panel()
+                } else {
+                    Blank(icon:"shield.lefthalf.filled",
+                          title:L("Policy unavailable", "暂无法读取 Host 权限摘要"),
+                          hint:L("Wait for the Mac Host snapshot to finish loading.", "等待 Mac Host 状态刷新完成。"))
+                }
+            }.padding(26)
+        }
+    }
+
+    private func policyRow(_ label:String, _ value:String) -> some View {
+        HStack(alignment:.firstTextBaseline,spacing:10) {
+            Text(verbatim:label).font(.caption.weight(.semibold)).foregroundStyle(.secondary).frame(width:130,alignment:.leading)
+            Text(verbatim:value).font(.caption.monospaced()).textSelection(.enabled)
+        }
+    }
+
+    private func pathGroup(_ title:String, _ paths:[String], color:Color) -> some View {
+        VStack(alignment:.leading,spacing:4) {
+            Text(verbatim:title).font(.callout.weight(.semibold)).foregroundStyle(color)
+            ForEach(paths, id:\.self) { path in
+                Text(verbatim:path).font(.caption.monospaced()).textSelection(.enabled)
+            }
+        }
     }
 }
 struct Preferences:View {

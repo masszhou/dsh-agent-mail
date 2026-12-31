@@ -64,6 +64,7 @@ struct Pending {
     standalone: bool,
 }
 pub(super) struct Completed {
+    pub item_id: String,
     pub command: String,
     pub output: String,
     pub code: u8,
@@ -76,9 +77,48 @@ pub(super) enum Event {
     Started,
     Reply(Value),
     Observed(String, Value),
+    CommandStart { item_id: String, command: String },
     Command(Completed),
     Usage(Value),
     End(Value),
+}
+
+pub(super) fn unauthorized_model_command(
+    program: &str,
+    allowed_aliases: &BTreeSet<String>,
+) -> Option<&'static str> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static LOCAL_ENGINE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:^|[^a-z0-9_.-])(ollama|llama-server|llama-cli|llama-run|mlx_lm(?:\.[a-z_]+)?|vllm)(?:$|[^a-z0-9_.-])").unwrap()
+    });
+    static LOCAL_WEIGHTS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:llama\.cpp|registry\.ollama\.ai|\.gguf\b|\.safetensors\b|(?:^|\s)--(?:local-provider|oss)(?:\s|=|$))").unwrap()
+    });
+    static OUTER_MODEL_CLI: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)(?:^|[;&|(\s/"'=/])(codex|claude|gemini)\s+(?:exec|chat|run|prompt|features|mcp|--[a-z])"#).unwrap()
+    });
+    if let Some(caps) = LOCAL_ENGINE.captures(program) {
+        let name = caps[1].to_ascii_lowercase();
+        let base = name.split('.').next().unwrap_or(&name);
+        if !allowed_aliases.contains(&name) && !allowed_aliases.contains(base) {
+            return Some("local_model_runtime");
+        }
+    }
+    if LOCAL_WEIGHTS.is_match(program)
+        && !allowed_aliases.contains("ollama")
+        && !allowed_aliases.contains("llama-server")
+        && !allowed_aliases.contains("llama-cli")
+    {
+        return Some("local_model_weights");
+    }
+    if let Some(caps) = OUTER_MODEL_CLI.captures(program) {
+        let cli = caps[1].to_ascii_lowercase();
+        if !allowed_aliases.contains(&cli) {
+            return Some("unbound_model_cli");
+        }
+    }
+    None
 }
 
 pub(super) struct Interrupt {
@@ -144,6 +184,7 @@ pub(super) struct Turn {
     approvals: BTreeSet<String>,
     reviews: BTreeSet<String>,
     tools: BTreeMap<String, Value>,
+    allowed_aliases: BTreeSet<String>,
     answer: Option<Value>,
 }
 
@@ -173,8 +214,13 @@ impl Turn {
             approvals: BTreeSet::new(),
             reviews: BTreeSet::new(),
             tools: BTreeMap::new(),
+            allowed_aliases: BTreeSet::new(),
             answer: None,
         }
+    }
+
+    pub fn allow_aliases(&mut self, aliases: BTreeSet<String>) {
+        self.allowed_aliases = aliases;
     }
 
     pub fn child(&self, thread: String, turn: String) -> Self {
@@ -187,6 +233,7 @@ impl Turn {
             &self.mode,
         );
         actor.subordinate = true;
+        actor.allowed_aliases = self.allowed_aliases.clone();
         actor
     }
     pub fn parallel(&mut self) -> Result<()> {
@@ -301,6 +348,10 @@ impl Turn {
         );
         if begin {
             ensure!(
+                unauthorized_model_command(program, &self.allowed_aliases).is_none(),
+                "UNAUTHORIZED_MODEL_RUNTIME"
+            );
+            ensure!(
                 self.commands.len() < 10000
                     && self.pending.len() < 64
                     && item["status"] == "inProgress"
@@ -321,7 +372,10 @@ impl Turn {
                 },
             );
             self.verified = false;
-            return Ok(Event::None);
+            return Ok(Event::CommandStart {
+                item_id: id.to_owned(),
+                command: program.to_owned(),
+            });
         }
         let start = self.pending.remove(id).context("UNMATCHED_COMPLETION")?;
         ensure!(start.program == program, "COMMAND_CHANGED");
@@ -356,6 +410,7 @@ impl Turn {
                 .is_some_and(|(check, end)| !check.trim().is_empty() && end.contains(&self.marker))
             && output.lines().next_back() == Some(self.marker.as_str());
         Ok(Event::Command(Completed {
+            item_id: id.to_owned(),
             command: start.program,
             output: output.into(),
             code,
@@ -722,5 +777,57 @@ mod tests {
         );
         assert_eq!(result["scope"], "turn");
         assert_eq!(result["permissions"], json!({"fileSystem":{"read":["b"]}}));
+    }
+    #[test]
+    fn unauthorized_model_runtime_gate_blocks_local_engines_and_unbound_clis() {
+        let none = BTreeSet::new();
+        for blocked in [
+            "ollama pull demo:1b",
+            "/usr/local/bin/ollama serve",
+            "git clone https://example.invalid/org/llama.cpp",
+            "curl -O https://registry.ollama.ai/v2/demo/manifests/latest",
+            "ls weights/model.gguf",
+            "llama-server -m model.bin",
+            "codex exec --ephemeral -",
+            "codex --model other",
+            "claude --print hello",
+            "gemini --model fast",
+            "tool --local-provider local",
+        ] {
+            assert!(
+                unauthorized_model_command(blocked, &none).is_some(),
+                "expected blocked: {blocked}"
+            );
+        }
+        for allowed in [
+            "git status --porcelain",
+            "psql -c 'SELECT 1'",
+            "grep -rn codex src/",
+            "node scripts/check.mjs",
+            "deploy-cli versions list",
+        ] {
+            assert!(
+                unauthorized_model_command(allowed, &none).is_none(),
+                "false positive on: {allowed}"
+            );
+        }
+        let mut with_codex = BTreeSet::new();
+        with_codex.insert("codex".into());
+        assert!(unauthorized_model_command("codex exec --ephemeral -", &with_codex).is_none());
+
+        let mut t = start();
+        let bad = row(
+            "item/started",
+            json!({"type":"commandExecution","id":"bad1","command":"ollama pull demo:1b","status":"inProgress"}),
+        );
+        assert_eq!(
+            send(&mut t, &bad).err().unwrap().to_string(),
+            "UNAUTHORIZED_MODEL_RUNTIME"
+        );
+        let ok = begin("ok1");
+        assert!(matches!(
+            send(&mut t, &ok).unwrap(),
+            Event::CommandStart { .. }
+        ));
     }
 }

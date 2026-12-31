@@ -80,3 +80,8 @@ CREATE TABLE IF NOT EXISTS phase_faults(job TEXT NOT NULL,seq INTEGER NOT NULL,p
 CREATE TABLE IF NOT EXISTS production_approvals(
   job TEXT PRIMARY KEY, grant_id TEXT NOT NULL, revision TEXT NOT NULL,
   tools TEXT NOT NULL, stamp TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS live_commands(
+  job TEXT NOT NULL, item_id TEXT NOT NULL, seq INTEGER NOT NULL, action TEXT NOT NULL,
+  status TEXT NOT NULL, program TEXT NOT NULL, output TEXT NOT NULL, exit INTEGER,
+  digest TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT, elapsed_ms INTEGER,
+  PRIMARY KEY(job, item_id));

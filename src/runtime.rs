@@ -29,6 +29,7 @@ mod lab;
 mod ledger;
 pub mod process;
 mod profile;
+pub(crate) use profile::policy_summary;
 mod protocol;
 mod receipt;
 pub mod settings;
@@ -391,7 +392,7 @@ impl Invocation<'_> {
             reply.get("error").is_none() && actor(&self.mode, turn_id),
             "TURN_START_FAILED"
         );
-        let turn = Turn::new(
+        let mut turn = Turn::new(
             thread,
             turn_id.into(),
             field(&payload, "nonce")?.into(),
@@ -399,6 +400,13 @@ impl Invocation<'_> {
             profile.mcp,
             &self.mode,
         );
+        let allowed_aliases = req["config"]["desktop"]["bindings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|b| b["alias"].as_str().map(|s| s.to_ascii_lowercase()))
+            .collect();
+        turn.allow_aliases(allowed_aliases);
         let mut team = team::Team::new(turn, result);
         let mut poll_at = Instant::now();
         loop {
@@ -444,9 +452,19 @@ impl Invocation<'_> {
             match event {
                 Event::None => (),
                 Event::Reply(v) => child.send(&v)?,
-                Event::Observed(method, value) => ctl.observed(&method, &value)?,
+                Event::Observed(method, value) => {
+                    if method == "item/completed" && value["item"]["status"] == "declined" {
+                        if let Some(item_id) = value["item"]["id"].as_str() {
+                            self.audit.record_live_declined(ctl.db, item_id);
+                        }
+                    }
+                    ctl.observed(&method, &value)?;
+                }
                 Event::Started => ctl.signal("OPERATOR_STARTED")?,
                 Event::Usage(v) => self.usage.update(ctl.db, job, &v)?,
+                Event::CommandStart { item_id, command } => {
+                    self.audit.record_live_start(ctl.db, &item_id, &command);
+                }
                 Event::Command(step) => {
                     let direct = req["config"]["runtime"] == "host-cli";
                     let code = match (direct, step.verified) {
@@ -457,6 +475,15 @@ impl Invocation<'_> {
                     };
                     ctl.signal(code)?;
                     self.audit.executor = team.executor;
+                    self.audit.record_live_finish(
+                        ctl.db,
+                        &step.item_id,
+                        &step.command,
+                        step.code,
+                        &step.output,
+                        step.verified,
+                        step.elapsed_ms,
+                    );
                     self.audit.record(
                         ctl.db,
                         &step.command,
