@@ -1951,4 +1951,8 @@ test('production grants advertise explicitly and require an exact 40-char Git re
   }))
   assert.equal(sent.state,'submitted')
   assert.ok(sent.id)
+  // Cell tool definition for handoff_delegate must not contradict production=true grants.
+  const src=await readFile(new URL('../index.mjs',import.meta.url),'utf8')
+  assert.doesNotMatch(src,/Send no repository address, secrets or production actions\./)
+  assert.match(src,/production=true and an explicit 40-character Git revision/)
 })
