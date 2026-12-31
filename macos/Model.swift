@@ -399,6 +399,11 @@ struct HostPolicy: Decodable {
     }
     let codex_binary, execution_model, execution_effort, explain_model, explain_effort: String
     let network_enabled, model_guard_active: Bool
+    var strict_allowlist_active: Bool? = nil
+    var ops_allowlist: [String]? = nil
+    var denied_compilers: [String]? = nil
+    var denied_package_managers: [String]? = nil
+    var denied_js_runtimes: [String]? = nil
     let shell_path, denied_patterns: [String]
     let filesystem: Filesystem
     let denied_model_runtimes: [DeniedRuntime]

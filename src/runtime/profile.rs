@@ -14,14 +14,131 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const CODEX_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
-const SHELL_PATH:&str="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin";
-const DENIED_FS_ROOTS: &[&str] = &["/private/tmp", "/private/var/folders", "/Users", "/Volumes"];
-const READONLY_SYSTEM_DIRS: &[&str] = &[
+const MINIMAL_FALLBACK_PATH: &str = "/bin:/usr/bin";
+const DENIED_FS_ROOTS: &[&str] = &[
+    "/private/tmp",
+    "/private/var/folders",
+    "/Users",
+    "/Volumes",
     "/opt/homebrew",
     "/usr/local",
     "/Library/Developer/CommandLineTools",
-    "/System/Library/Perl",
+];
+const READONLY_SYSTEM_DIRS: &[&str] = &[
     "/System/Library/Frameworks",
+    "/Library/Developer/CommandLineTools/usr/bin/git",
+    "/Library/Developer/CommandLineTools/usr/libexec/git-core",
+    "/Library/Developer/CommandLineTools/usr/share/git-core",
+];
+const OPS_ALLOWLIST: &[(&str, &[&str])] = &[
+    ("sh", &["/bin/sh"]),
+    ("zsh", &["/bin/zsh"]),
+    ("bash", &["/bin/bash"]),
+    (
+        "git",
+        &[
+            "/Library/Developer/CommandLineTools/usr/bin/git",
+            "/usr/bin/git",
+        ],
+    ),
+    ("curl", &["/usr/bin/curl"]),
+    ("openssl", &["/usr/bin/openssl"]),
+    ("tar", &["/usr/bin/tar"]),
+    ("gzip", &["/usr/bin/gzip"]),
+    ("gunzip", &["/usr/bin/gunzip"]),
+    ("ls", &["/bin/ls"]),
+    ("cat", &["/bin/cat"]),
+    ("cp", &["/bin/cp"]),
+    ("mv", &["/bin/mv"]),
+    ("rm", &["/bin/rm"]),
+    ("mkdir", &["/bin/mkdir"]),
+    ("rmdir", &["/bin/rmdir"]),
+    ("ln", &["/bin/ln"]),
+    ("chmod", &["/bin/chmod"]),
+    ("touch", &["/usr/bin/touch"]),
+    ("stat", &["/usr/bin/stat"]),
+    ("readlink", &["/usr/bin/readlink"]),
+    ("realpath", &["/bin/realpath", "/usr/bin/realpath"]),
+    ("basename", &["/usr/bin/basename"]),
+    ("dirname", &["/usr/bin/dirname"]),
+    ("pwd", &["/bin/pwd"]),
+    ("head", &["/usr/bin/head"]),
+    ("tail", &["/usr/bin/tail"]),
+    ("wc", &["/usr/bin/wc"]),
+    ("sort", &["/usr/bin/sort"]),
+    ("uniq", &["/usr/bin/uniq"]),
+    ("tr", &["/usr/bin/tr"]),
+    ("cut", &["/usr/bin/cut"]),
+    ("paste", &["/usr/bin/paste"]),
+    ("diff", &["/usr/bin/diff"]),
+    ("cmp", &["/usr/bin/cmp"]),
+    ("comm", &["/usr/bin/comm"]),
+    ("grep", &["/usr/bin/grep"]),
+    ("egrep", &["/usr/bin/egrep"]),
+    ("fgrep", &["/usr/bin/fgrep"]),
+    ("sed", &["/usr/bin/sed"]),
+    ("awk", &["/usr/bin/awk"]),
+    ("find", &["/usr/bin/find"]),
+    ("xargs", &["/usr/bin/xargs"]),
+    ("env", &["/usr/bin/env"]),
+    ("mktemp", &["/usr/bin/mktemp"]),
+    ("date", &["/bin/date"]),
+    ("sleep", &["/bin/sleep"]),
+    ("printf", &["/usr/bin/printf"]),
+    ("echo", &["/bin/echo"]),
+    ("test", &["/bin/test"]),
+    ("[", &["/bin/["]),
+    ("true", &["/usr/bin/true"]),
+    ("false", &["/usr/bin/false"]),
+    ("tee", &["/usr/bin/tee"]),
+    ("id", &["/usr/bin/id"]),
+    ("uname", &["/usr/bin/uname"]),
+    ("which", &["/usr/bin/which"]),
+    ("base64", &["/usr/bin/base64"]),
+    ("xxd", &["/usr/bin/xxd"]),
+    ("dd", &["/bin/dd"]),
+    ("mkfifo", &["/usr/bin/mkfifo"]),
+    ("kill", &["/bin/kill"]),
+];
+const DENIED_COMPILERS: &[&str] = &[
+    "/usr/bin/clang",
+    "/usr/bin/clang++",
+    "/usr/bin/gcc",
+    "/usr/bin/cc",
+    "/usr/bin/c++",
+    "/usr/bin/ld",
+    "/usr/bin/make",
+    "/usr/bin/swiftc",
+    "/usr/bin/swift",
+    "/usr/bin/xcodebuild",
+    "/usr/bin/xcrun",
+    "/opt/homebrew/bin/cmake",
+    "/usr/local/bin/cmake",
+    "/opt/homebrew/bin/cargo",
+    "/opt/homebrew/bin/rustc",
+    "/usr/local/bin/cargo",
+    "/usr/local/bin/rustc",
+];
+const DENIED_PACKAGE_MANAGERS: &[&str] = &[
+    "/opt/homebrew/bin/brew",
+    "/usr/local/bin/brew",
+    "/opt/homebrew/bin/pip",
+    "/opt/homebrew/bin/pip3",
+    "/usr/local/bin/pip",
+    "/usr/local/bin/pip3",
+    "/usr/bin/pip3",
+];
+const DENIED_JS_RUNTIMES: &[&str] = &[
+    "/opt/homebrew/bin/node",
+    "/opt/homebrew/bin/npm",
+    "/opt/homebrew/bin/npx",
+    "/opt/homebrew/bin/pnpm",
+    "/opt/homebrew/bin/yarn",
+    "/usr/local/bin/node",
+    "/usr/local/bin/npm",
+    "/usr/local/bin/npx",
+    "/usr/local/bin/pnpm",
+    "/usr/local/bin/yarn",
 ];
 const DENIED_MODEL_RUNTIMES: &[&str] = &[
     "/usr/local/bin/ollama",
@@ -180,6 +297,22 @@ impl Install {
             .args(args);
         Transport::spawn(&mut cmd, 64 * 1024 * 1024)
     }
+    pub fn install_ops_bin(&self) -> Result<PathBuf> {
+        let dir = self.temp.path().join("ops-bin");
+        std::fs::create_dir(&dir)?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        for (name, candidates) in OPS_ALLOWLIST {
+            if let Some(target) = candidates
+                .iter()
+                .map(Path::new)
+                .find(|p| p.is_file())
+            {
+                std::os::unix::fs::symlink(target, dir.join(name))?;
+            }
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500))?;
+        Ok(dir)
+    }
 }
 
 pub(super) struct Capabilities {
@@ -239,6 +372,7 @@ impl Profile {
         work: &Path,
         settings: &Value,
         broker: Option<&Path>,
+        ops_bin: Option<&Path>,
         cap: &Capabilities,
         mode: &str,
         mcp: bool,
@@ -274,10 +408,12 @@ impl Profile {
         if direct {
             filesystem.insert(cwd.clone(), "write".into());
             for path in READONLY_SYSTEM_DIRS {
-                filesystem.insert((*path).into(), "read".into());
+                if Path::new(path).symlink_metadata().is_ok() {
+                    filesystem.insert((*path).into(), "read".into());
+                }
             }
-            // Hard-deny local model runtimes and unbound outer model CLIs unless
-            // explicitly bound for this grant. Deny both symlink and resolved target.
+            // Hard-deny compilers, package managers, unbound JS runtimes, local model
+            // runtimes, and unbound outer model CLIs unless explicitly bound for this grant.
             let mut bound_execs = BTreeSet::new();
             if let Some(list) = cfg["desktop"]["bindings"].as_array() {
                 for b in list {
@@ -293,6 +429,9 @@ impl Profile {
             }
             let mut candidates: Vec<String> = DENIED_MODEL_RUNTIMES
                 .iter()
+                .chain(DENIED_COMPILERS.iter())
+                .chain(DENIED_PACKAGE_MANAGERS.iter())
+                .chain(DENIED_JS_RUNTIMES.iter())
                 .map(|s| (*s).to_owned())
                 .collect();
             if let Some(bin) = req["binary"].as_str().filter(|s| s.starts_with('/')) {
@@ -339,7 +478,13 @@ impl Profile {
                 filesystem.insert(item.into(), "read".into());
                 path.push(item);
             }
-            path.push(SHELL_PATH);
+            if let Some(dir) = ops_bin {
+                let item = directory(dir)?;
+                filesystem.insert(item.into(), "read".into());
+                path.push(item);
+            } else {
+                path.push(MINIMAL_FALLBACK_PATH);
+            }
             shell.insert("PATH".into(), path.join(":"));
             for key in ["HOME", "ZDOTDIR"] {
                 shell.insert(key.into(), cwd.clone());
@@ -636,7 +781,12 @@ pub(crate) fn policy_summary(
         }
     }
 
-    let shell_path: Vec<&str> = SHELL_PATH.split(':').collect();
+    let ops_allowlist: Vec<&str> = OPS_ALLOWLIST.iter().map(|(name, _)| *name).collect();
+    let shell_path = vec![
+        "<broker bound CLIs (per-grant)>",
+        "<grant readonly tool dirs>",
+        "<curated ops-bin (minimal POSIX allowlist only)>",
+    ];
     Ok(json!({
         "codex_binary": codex_binary,
         "execution_model": exec_model,
@@ -645,6 +795,8 @@ pub(crate) fn policy_summary(
         "explain_effort": explain_effort,
         "network_enabled": true,
         "model_guard_active": true,
+        "strict_allowlist_active": true,
+        "ops_allowlist": ops_allowlist,
         "shell_path": shell_path,
         "filesystem": {
             "writable": [
@@ -657,6 +809,24 @@ pub(crate) fn policy_summary(
             "denied": DENIED_FS_ROOTS
         },
         "denied_model_runtimes": denied_bins,
+        "denied_compilers": [
+            "cmake",
+            "make",
+            "clang / clang++ / gcc / cc / c++ / ld",
+            "swiftc / swift / xcodebuild / xcrun",
+            "cargo / rustc"
+        ],
+        "denied_package_managers": [
+            "brew",
+            "pip / pip3"
+        ],
+        "denied_js_runtimes": [
+            "node",
+            "npm",
+            "npx",
+            "pnpm",
+            "yarn"
+        ],
         "denied_patterns": [
             "ollama",
             "llama-server / llama-cli / llama.cpp",
@@ -757,6 +927,7 @@ mod tests {
             d.path(),
             &json!({"model":"sample"}),
             None,
+            None,
             &caps(),
             "ask",
             false,
@@ -814,7 +985,7 @@ mod tests {
     fn macos_system_loader_access_is_read_only_and_offline() {
         let d = temp().unwrap();
         let wanted = json!({"config":{"runtime":"macos"},"data":{"intent":"inspect"}});
-        let p = Profile::build(&wanted, d.path(), &json!({}), None, &caps(), "ask", false).unwrap();
+        let p = Profile::build(&wanted, d.path(), &json!({}), None, None, &caps(), "ask", false).unwrap();
         let arg = p
             .args
             .iter()
@@ -857,7 +1028,7 @@ mod tests {
         let mut req = request();
         req["inspection_only"] = json!(true);
         req["agent_home"] = json!("/nonexistent-private-home");
-        let p = Profile::build(&req, d.path(), &json!({}), None, &caps(), "ask", false).unwrap();
+        let p = Profile::build(&req, d.path(), &json!({}), None, None, &caps(), "ask", false).unwrap();
         let text = p.args.join("\n");
         assert!(!text.contains("MAIL_TOOLS"));
         assert!(text.contains("permissions.mail.network.enabled=false"));
@@ -871,6 +1042,7 @@ mod tests {
             d.path(),
             &json!({}),
             Some(d.path()),
+            None,
             &caps(),
             "ask",
             false
@@ -886,7 +1058,7 @@ mod tests {
         }
         let mut req = request();
         req["agent_home"] = json!(private.path());
-        let p = Profile::build(&req, d.path(), &json!({}), None, &caps(), "ask", false).unwrap();
+        let p = Profile::build(&req, d.path(), &json!({}), None, None, &caps(), "ask", false).unwrap();
         let env = p
             .args
             .iter()
@@ -895,21 +1067,68 @@ mod tests {
         for key in ["MAIL_SKILLS", "MAIL_TOOLS", "MAIL_EXPERIENCE"] {
             assert!(env.contains(key));
         }
-        assert!(env.contains(&format!("\"PATH\"=\"{SHELL_PATH}\"")));
+        assert!(env.contains(&format!("\"PATH\"=\"{MINIMAL_FALLBACK_PATH}\"")));
+    }
+    #[test]
+    fn minimal_ops_allowlist_excludes_compilers_package_managers_and_js_runtimes() {
+        let d = temp().unwrap();
+        let install = Install::new("/bin/sh", d.path()).unwrap();
+        let ops_bin = install.install_ops_bin().unwrap();
+        assert!(ops_bin.join("sh").symlink_metadata().is_ok());
+        assert!(ops_bin.join("git").symlink_metadata().is_ok());
+        assert!(ops_bin.join("openssl").symlink_metadata().is_ok());
+        for excluded in [
+            "node", "npm", "npx", "pnpm", "yarn", "cmake", "make", "clang", "gcc", "brew",
+            "pip3", "ollama", "codex",
+        ] {
+            assert!(
+                ops_bin.join(excluded).symlink_metadata().is_err(),
+                "excluded binary appeared in ops-bin: {excluded}"
+            );
+        }
+        let p = Profile::build(
+            &request(),
+            d.path(),
+            &json!({}),
+            None,
+            Some(&ops_bin),
+            &caps(),
+            "ask",
+            false,
+        )
+        .unwrap();
+        let env = p
+            .args
+            .iter()
+            .find(|s| s.starts_with("shell_environment_policy.set="))
+            .unwrap();
+        assert!(!env.contains("/opt/homebrew"));
+        assert!(!env.contains("/usr/local"));
+        assert!(env.contains(&ops_bin.canonicalize().unwrap().to_string_lossy().to_string()));
+        let fs_arg = p
+            .args
+            .iter()
+            .find(|s| s.starts_with("permissions.mail.filesystem="))
+            .unwrap();
+        let table = toml::from_str::<toml::Value>(fs_arg).unwrap();
+        let fs = &table["permissions"]["mail"]["filesystem"];
+        for denied in ["/opt/homebrew", "/usr/local", "/Library/Developer/CommandLineTools", "/Users"] {
+            assert_eq!(fs.get(denied).and_then(toml::Value::as_str), Some("deny"));
+        }
     }
     #[test]
     fn production_profile_mounts_backups_and_isolates_instructions() {
         let d = temp().unwrap();
         let backups = temp().unwrap();
         let non_prod =
-            Profile::build(&request(), d.path(), &json!({}), None, &caps(), "ask", false).unwrap();
+            Profile::build(&request(), d.path(), &json!({}), None, None, &caps(), "ask", false).unwrap();
         assert!(non_prod.instructions.contains("operate production"));
         assert!(!non_prod.instructions.contains("$MAIL_BACKUPS"));
 
         let mut req = request();
         req["config"]["production"] = json!(true);
         req["backup_dir"] = json!(backups.path());
-        let prod = Profile::build(&req, d.path(), &json!({}), None, &caps(), "ask", false).unwrap();
+        let prod = Profile::build(&req, d.path(), &json!({}), None, None, &caps(), "ask", false).unwrap();
         assert!(!prod.instructions.contains("operate production"));
         assert!(prod.instructions.contains("$MAIL_BACKUPS"));
         let env = prod

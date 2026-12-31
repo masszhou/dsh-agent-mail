@@ -538,12 +538,52 @@ struct HostPolicyView: View {
                     }.panel()
 
                     VStack(alignment:.leading,spacing:10) {
-                        Label(L("System Tools & Blocked Runtimes", "系统工具与已阻断运行时"),systemImage:"terminal").font(.headline)
-                        Text(L("Current shell PATH search directories:", "当前 shell PATH 搜索目录：")).font(.callout.weight(.semibold))
+                        HStack {
+                            Label(L("System Tool Allowlist & Hard Blocks", "系统工具白名单与全局禁令"),systemImage:"terminal").font(.headline)
+                            Spacer()
+                            if p.strict_allowlist_active == true {
+                                Badge(title:L("Minimal POSIX allowlist", "最小白名单已生效"),color:.sea)
+                            }
+                        }
+                        if let allow = p.ops_allowlist, !allow.isEmpty {
+                            Text(L("Default minimal POSIX ops allowlist (\(allow.count) commands):", "默认最小 POSIX 运维白名单（共 \(allow.count) 条基础命令）："))
+                                .font(.callout.weight(.semibold)).foregroundStyle(Color.sea)
+                            Text(verbatim:allow.joined(separator:", "))
+                                .font(.caption.monospaced()).textSelection(.enabled).foregroundStyle(.secondary)
+                                .fixedSize(horizontal:false,vertical:true)
+                            Divider()
+                        }
+                        Text(L("Shell PATH layout:", "Shell PATH 结构：")).font(.callout.weight(.semibold))
                         Text(verbatim:p.shell_path.joined(separator:"\n"))
                             .font(.caption.monospaced()).textSelection(.enabled).foregroundStyle(.secondary)
+                        if let js = p.denied_js_runtimes, !js.isEmpty {
+                            Divider()
+                            Text(L("JS runtimes & package tools (disabled by default — bind explicitly per project via Add CLI):",
+                                   "JS 运行时与包工具（默认禁用 — 如项目需要，请在「项目授权 → 添加 CLI」显式绑定）："))
+                                .font(.callout.weight(.semibold)).foregroundStyle(Color.amber)
+                            Text(verbatim:js.joined(separator:" · "))
+                                .font(.caption.monospaced()).textSelection(.enabled)
+                        }
+                        if let compilers = p.denied_compilers, !compilers.isEmpty {
+                            Divider()
+                            Text(L("Compilers & build tools (globally disabled):", "编译器与构建工具链（默认全局禁用）："))
+                                .font(.callout.weight(.semibold)).foregroundStyle(Color.amber)
+                            ForEach(compilers, id:\.self) { item in
+                                HStack(spacing:6) {
+                                    Image(systemName:"xmark.shield.fill").foregroundStyle(Color.amber).font(.caption)
+                                    Text(verbatim:item).font(.caption.monospaced())
+                                }
+                            }
+                        }
+                        if let pkgs = p.denied_package_managers, !pkgs.isEmpty {
+                            Divider()
+                            Text(L("System package managers (globally disabled):", "系统包管理器（默认全局禁用）："))
+                                .font(.callout.weight(.semibold)).foregroundStyle(Color.amber)
+                            Text(verbatim:pkgs.joined(separator:" · "))
+                                .font(.caption.monospaced()).textSelection(.enabled)
+                        }
                         Divider()
-                        Text(L("Hard-blocked model runtimes & unbound model CLIs:", "强制阻断的本地模型运行时与未绑定模型 CLI：")).font(.callout.weight(.semibold))
+                        Text(L("Hard-blocked local model runtimes & unbound model CLIs:", "强制阻断的本地模型运行时与未绑定模型 CLI：")).font(.callout.weight(.semibold))
                         ForEach(p.denied_patterns, id:\.self) { pat in
                             HStack(spacing:6) {
                                 Image(systemName:"xmark.shield.fill").foregroundStyle(Color.amber).font(.caption)

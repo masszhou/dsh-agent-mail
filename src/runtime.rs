@@ -618,11 +618,17 @@ fn run_with(
     if let Some(reason) = caps.fallback() {
         ctl.observed("agentMail/runtimeFallback", &json!({"reason":reason}))?;
     }
+    let ops_bin = if native {
+        Some(install.install_ops_bin()?)
+    } else {
+        None
+    };
     let profile = Profile::build(
         request,
         work,
         &settings,
         commands.as_deref(),
+        ops_bin.as_deref(),
         &caps,
         &mode,
         mcp,

@@ -49,6 +49,7 @@ fn installed_cli_start() -> Result<()> {
         work.path(),
         &settings::defaults(),
         None,
+        None,
         &capabilities,
         "ask",
         false,
@@ -534,7 +535,7 @@ test "${digest##* }" = 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b
             preferences["model"] = json!("gpt-5-mini");
         }
         let preferences = install.preferences(preferences, n == 2);
-        let profile = Profile::build(&req, work.path(), &preferences, None, &caps, "ask", false)?;
+        let profile = Profile::build(&req, work.path(), &preferences, None, None, &caps, "ask", false)?;
         let mut payload = envelope(&req, &format!("nonce-{n}"), "fixture-marker", None, None)?;
         payload["settings"] = preferences;
         let ledger = Ledger::load(&db, &req, false, "ask")?;
@@ -731,6 +732,7 @@ fn installed_cli_effort_start() -> Result<()> {
         work.path(),
         &settings,
         None,
+        None,
         &capabilities,
         "ask",
         false,
@@ -771,6 +773,7 @@ fn installed_cli_missing() -> Result<()> {
         &req,
         work.path(),
         &settings::defaults(),
+        None,
         None,
         &capabilities,
         "ask",

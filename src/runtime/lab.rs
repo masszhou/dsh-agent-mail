@@ -1026,7 +1026,7 @@ pub(super) fn run(
     let mut ledger = Ledger::load(db, req, false, "offline")?;
     let settings = install.preferences(settings, ledger.thread.is_some());
     let caps = install.capabilities(false, &mut || ctl.check())?;
-    let mut profile = Profile::build(req, work, &settings, None, &caps, "ask", false)?;
+    let mut profile = Profile::build(req, work, &settings, None, None, &caps, "ask", false)?;
     profile
         .args
         .extend(["--disable".to_string(), "shell_tool".to_string()]);

@@ -83,6 +83,10 @@ exit, cancelled, internal or unknown. Example shape only:
 TRACE {"op":1,"layer":"client","phase":"return","status":502,"expected":200}
 Use actual observations only. Never infer an upstream error from a client response.
 Do not log identifiers, headers, bodies, private URLs or exception text. Keep OBSERVE checks.
-For hashing use openssl dgst -sha256 or Node's crypto. Never run Perl or shasum on this Mac.
+Only a minimal POSIX ops toolset (sh/zsh, core file/text utilities, tar, gzip, openssl, curl, git)
+and this grant's explicitly bound CLI aliases are available by default. Compilers (cmake/clang/make),
+package managers (brew/pip), local model runtimes, and unbound JS runtimes (node/npm/npx/pnpm/yarn)
+are disabled unless explicitly bound in this grant. For hashing use openssl dgst -sha256. Never run
+Perl or shasum on this Mac.
 Do not put absolute paths, credentials, IDs of private systems, raw
 logs or verification markers in it.
