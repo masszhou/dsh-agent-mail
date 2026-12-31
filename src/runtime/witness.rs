@@ -670,6 +670,10 @@ impl Witness {
             next: Instant::now(),
             last_fault: None,
         };
+        if cfg["production"] == true && req["inspection_only"] != true {
+            host["deployment"] = json!("Controlled production deployment authorized within host.brief for this single approved run.");
+            return Ok(s);
+        }
         if cfg["staging"] != true || req["inspection_only"] == true {
             host["deployment"] =
                 json!("No deployment. Work only within the approved project scope.");
@@ -1424,6 +1428,34 @@ mod regression {
         let mut changed = json!({"outcome":"blocked"});
         w.finish(&db, &req, &mut changed, &mut notify)?;
         assert!(changed["checked_output"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn production_grant_authorizes_deployment_except_in_inspection_only_mode() -> Result<()> {
+        let dir = profile::temp()?;
+        let prod_req = json!({"id":crate::new_id(),"config":{"production":true,"staging":false},"data":{"intent":"deliver"}});
+        let mut prod_host = json!({});
+        let _ = Witness::new(dir.path(), &prod_req, &mut prod_host)?;
+        let prod_text = prod_host["deployment"].as_str().unwrap_or("");
+        assert!(!prod_text.contains("No deployment"));
+        assert!(prod_text.contains("Controlled production deployment authorized"));
+
+        let inspect_req = json!({"id":crate::new_id(),"inspection_only":true,"config":{"production":true,"staging":false},"data":{"intent":"inspect"}});
+        let mut inspect_host = json!({});
+        let _ = Witness::new(dir.path(), &inspect_req, &mut inspect_host)?;
+        assert!(inspect_host["deployment"]
+            .as_str()
+            .unwrap_or("")
+            .contains("No deployment"));
+
+        let ordinary_req = json!({"id":crate::new_id(),"config":{"staging":false},"data":{"intent":"deliver"}});
+        let mut ordinary_host = json!({});
+        let _ = Witness::new(dir.path(), &ordinary_req, &mut ordinary_host)?;
+        assert!(ordinary_host["deployment"]
+            .as_str()
+            .unwrap_or("")
+            .contains("No deployment"));
         Ok(())
     }
 
