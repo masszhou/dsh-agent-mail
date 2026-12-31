@@ -90,6 +90,7 @@ pub(super) fn clear(root: &Path, k: &str) -> Result<()> {
     for item in [
         format!("pending-{k}.json"),
         format!("reply-{k}.json"),
+        format!("explain-{k}.json"),
         format!("input-{k}"),
     ] {
         unlink(&dir.join(item))?;

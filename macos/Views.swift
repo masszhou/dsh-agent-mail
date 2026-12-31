@@ -427,9 +427,14 @@ struct StepView:View {
                 Text("SHA-256 · "+step.digest).foregroundStyle(.secondary)
             }.font(.caption.monospaced()).textSelection(.enabled).padding(.top,8)
         } label:{
-            HStack {
-                Text("\(index). "+step.action).font(.headline)
-                Spacer()
+            HStack(spacing:10) {
+                Text("\(index). "+step.action).font(.headline).fixedSize()
+                Text(verbatim:step.summary)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth:.infinity,alignment:.leading)
                 Badge(title:"exit \(step.exit)",color:step.exit==0 ? .sea:.amber)
             }
         }.panel(13)

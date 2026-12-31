@@ -301,6 +301,14 @@ private struct WindowReviewTests {
         }
         let nonProd:Grant=try decode(changed(prodGrantObj,["production":false]))
         _=try press(pr,nonProd,approvalAvailable:false,deny:true)
+
+        // Step command summary and RequestExplanation decoding.
+        let wrappedStep:Step=try decode(["action":"run","program":"/bin/zsh -lc 'set -euo pipefail\numask 077\n# comment\ndeploy-cli versions list --json'","output":"ok","exit":0,"digest":"0"])
+        precondition(wrappedStep.summary=="deploy-cli versions list --json")
+        let hiddenStep:Step=try decode(["action":"run","program":"","output":"","exit":0,"digest":"0"])
+        precondition(hiddenStep.summary=="命令正文未公开")
+        let explanation:RequestExplanation=try decode(["goal":"核查线上版本","scope":"仅只读检查","risks":"核对精确提交","cached":true])
+        precondition(explanation.goal=="核查线上版本" && explanation.cached==true)
         print("Window review passed: opening, recovery, production, denial, presets, unverified release, cancel and stale evidence.")
     }
 }

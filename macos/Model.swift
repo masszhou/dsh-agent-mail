@@ -90,6 +90,65 @@ struct Job: Decodable, Identifiable {
 struct Step: Decodable {
     let action, program, output, digest: String
     let exit: Int
+
+    var summary: String {
+        let trimmed = program.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "命令正文未公开" }
+        let body = Self.unwrapShell(trimmed)
+        let lines = body
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+        let substantive = lines.filter { !Self.isPreamble($0) }
+        let chosen = substantive.isEmpty ? lines : substantive
+        let compact = chosen
+            .map { line in
+                line.split(whereSeparator: { $0.isWhitespace })
+                    .joined(separator: " ")
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "; "))
+            }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ; ")
+        let result = compact.isEmpty ? trimmed : compact
+        if result.count > 160 {
+            return String(result.prefix(159)) + "…"
+        }
+        return result
+    }
+
+    private static func unwrapShell(_ raw: String) -> String {
+        let prefixes = [
+            "/bin/zsh -lc ", "/bin/zsh -c ", "zsh -lc ", "zsh -c ",
+            "/bin/bash -lc ", "/bin/bash -c ", "bash -lc ", "bash -c ",
+            "/bin/sh -lc ", "/bin/sh -c ", "sh -lc ", "sh -c ",
+        ]
+        for prefix in prefixes where raw.hasPrefix(prefix) {
+            var rest = String(raw.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if rest.count >= 2,
+               (rest.hasPrefix("'") && rest.hasSuffix("'")) || (rest.hasPrefix("\"") && rest.hasSuffix("\"")) {
+                rest = String(rest.dropFirst().dropLast())
+            }
+            return rest
+        }
+        return raw
+    }
+
+    private static func isPreamble(_ line: String) -> Bool {
+        let norm = line.split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "; "))
+        if norm.hasPrefix("umask ") { return true }
+        if norm.hasPrefix("set ") {
+            let parts = norm.split(separator: " ").dropFirst()
+            let allowed = Set(["-e", "-u", "-x", "-o", "-eu", "-euo", "-eo", "-uo", "-eux", "-euxo", "pipefail"])
+            if !parts.isEmpty && parts.allSatisfy({ allowed.contains(String($0)) }) { return true }
+        }
+        return false
+    }
+}
+struct RequestExplanation: Decodable, Equatable {
+    let goal, scope, risks: String
+    let cached: Bool?
 }
 struct Entry: Decodable {
     let stamp, code: String
@@ -475,6 +534,8 @@ struct LocalIssue: LocalizedError {
         case "WINDOW_EXPIRED": return "本次窗口已经到期，请核对回收记录。"
         case "CREDENTIAL_MANAGER","OP_CLI": return "无法调用凭据管理工具。请检查 1Password 和 op CLI。"
         case "DENIED": return "此操作超出当前授权范围。"
+        case "EXPLAIN_FAILED": return "未能生成 AI 解读，请直接核对下方原始请求。"
+        case "EXPLAIN_TIMEOUT": return "AI 解读超时，可点击重试或直接核对下方原始请求。"
         default: return "无法读取本机服务。请确认 Agent Mail 后台已安装。"
         }
     }
@@ -535,6 +596,9 @@ final class Model: ObservableObject {
     @Published var updated:Date?
     @Published var notifications=false
     @Published var requesting=false
+    @Published var explanations:[String:RequestExplanation]=[:]
+    @Published var explaining:Set<String>=[]
+    @Published var explainErrors:[String:String]=[:]
     var change:(()->Void)?
     var present:(()->Void)?
     private var polling=false
@@ -593,6 +657,10 @@ final class Model: ObservableObject {
                 self.seen=ids.union(waiting)
                 self.previouslyLoaded=true
                 self.snapshot=value; self.updated=Date()
+                let activeNonces=Set(value.pending.map(\.nonce))
+                self.explanations=self.explanations.filter{activeNonces.contains($0.key)}
+                self.explaining=self.explaining.intersection(activeNonces)
+                self.explainErrors=self.explainErrors.filter{activeNonces.contains($0.key)}
                 if self.selected==nil {self.selected=value.jobs.first?.id}
                 self.refreshDetail()
             case .failure(let e): self.health=e.localizedDescription
@@ -617,6 +685,28 @@ final class Model: ObservableObject {
     }
     func select(_ id:String) {selected=id;refreshDetail()}
     func navigate(_ p:Page){page=p;present?()}
+    func explain(_ r:Request, refresh:Bool=false) {
+        guard r.kind != "token", r.kind != "credential" else {return}
+        guard snapshot.integrated, health.isEmpty else {return}
+        guard !explaining.contains(r.nonce) else {return}
+        if !refresh, explanations[r.nonce] != nil {return}
+        let nonce=r.nonce
+        explaining.insert(nonce)
+        explainErrors.removeValue(forKey:nonce)
+        var req:[String:Any]=["action":"explain_request","id":r.id,"nonce":nonce]
+        if refresh {req["refresh"]=true}
+        Bridge.send(req) { (res:Result<RequestExplanation,Error>) in
+            self.explaining.remove(nonce)
+            guard self.snapshot.pending.contains(where:{$0.nonce==nonce}) else {return}
+            switch res {
+            case .success(let value):
+                self.explanations[nonce]=value
+                self.explainErrors.removeValue(forKey:nonce)
+            case .failure(let e):
+                self.explainErrors[nonce]=e.localizedDescription
+            }
+        }
+    }
     func invoke(_ request:[String:Any],then:(()->Void)?=nil) {
         guard !busy else {return}
         busy=true

@@ -1925,6 +1925,8 @@ test('production grants advertise explicitly and require an exact 40-char Git re
     max_request_bytes:4096, max_result_bytes:2048, ttl_seconds:3600 }
   const probed=await exchange(dir,peer,box.probe({}))
   assert.equal(probed.grants[0].production,true)
+  assert.doesNotMatch(probed.access[0].scope,/No production deployment\./)
+  assert.match(probed.access[0].scope,/pinned production operations/)
   // Invalid combinations must be rejected on probe.
   for (const bad of [
     { ...prodGrant, staging:true },

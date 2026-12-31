@@ -196,6 +196,33 @@ fn simultaneous_stream_filtering_blocks_raw_encoded_and_split_credentials() {
     );
 }
 #[test]
+fn safe_allows_hex_digests_and_long_identifiers_while_blocking_opaque_tokens() {
+    let git_sha = "7489c044c0065599a1b2c3d4e5f60718293a4b5c";
+    let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let deployment_out = format!(
+        "Created: 2026-12-30T10:00:00Z\nVersion ID: 123e4567-e89b-12d3-a456-426614174000\nCommit: {git_sha}\nDigest: {sha256}\nWorker: production-edge-gateway-service-primary-deployment-name\nMetric: database_connection_pool_read_replica_latency_ms\n"
+    );
+    assert_eq!(
+        safe(deployment_out.as_bytes(), b"", None),
+        Some((deployment_out.clone(), String::new()))
+    );
+    // An actual injected secret that happens to be 40-char hex must STILL be blocked via `leak`.
+    assert!(safe(deployment_out.as_bytes(), b"", Some(git_sha)).is_none());
+    assert!(safe(deployment_out.as_bytes(), b"", Some(sha256)).is_none());
+    // High-entropy opaque tokens without an explicit label must still be withheld.
+    for opaque in [
+        "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd",
+        "dGhpcyBpcyBhIHN5bnRoZXRpYyBiYXNlNjQgdG9rZW4=",
+        "x9k2m7p4q1w8e5r3t6y0u2i4o6a8s1d3f5g7h9j2",
+        "result=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd",
+    ] {
+        assert!(
+            safe(opaque.as_bytes(), b"", None).is_none(),
+            "opaque token was not withheld: {opaque}"
+        );
+    }
+}
+#[test]
 fn legacy_json_and_uri_component_spellings_are_also_withheld() {
     let pairs = [
         ("abc~f*g+ h", "abc~f%2Ag%2B%20h"),

@@ -465,6 +465,9 @@ struct ReviewCard:View {
                 }.font(.callout).foregroundStyle(.secondary)
             }
             Divider()
+            if r.kind != "token" && r.kind != "credential" {
+                RequestSummaryBox(model:model,r:r)
+            }
             Text(r.kind=="task" ? "DSH 的请求 · 请独立审阅" : r.kind=="credential" ? "恢复操作":"本次请求的原文").font(.headline)
             Text(verbatim:r.body).font(.system(size:13,design:r.kind=="task" ? .default:.monospaced))
                 .lineSpacing(3).lineLimit(r.kind=="task" && !expanded ? 7:nil)
@@ -531,6 +534,57 @@ struct Caution:View {
             Image(systemName:"exclamationmark.triangle").foregroundStyle(Color.amber)
             Text(verbatim:text).font(.callout).fixedSize(horizontal:false,vertical:true)
         }.frame(maxWidth:.infinity,alignment:.leading).padding(10).background(Color.amber.opacity(0.09),in:RoundedRectangle(cornerRadius:8))
+    }
+}
+private struct RequestSummaryBox:View {
+    @ObservedObject var model:Model
+    let r:Request
+    var explanation:RequestExplanation? {model.explanations[r.nonce]}
+    var loading:Bool {model.explaining.contains(r.nonce)}
+    var error:String? {model.explainErrors[r.nonce]}
+    var body:some View {
+        VStack(alignment:.leading,spacing:8) {
+            HStack(spacing:8) {
+                Label("AI 辅助解读",systemImage:"sparkles")
+                    .font(.callout.weight(.semibold)).foregroundStyle(Color.sea)
+                Spacer()
+                if loading {
+                    ProgressView().controlSize(.small)
+                    Text("正在解读…").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Button(explanation != nil ? "重新解读" : error != nil ? "重试" : "生成解读") {
+                        model.explain(r,refresh:explanation != nil)
+                    }.buttonStyle(.link).font(.caption)
+                        .disabled(!model.snapshot.integrated || !model.health.isEmpty)
+                }
+            }
+            if let exp=explanation {
+                summaryRow("要做什么",exp.goal)
+                summaryRow("影响与工具",exp.scope)
+                summaryRow("风险与注意",exp.risks)
+                Text("仅供参考，不构成授权依据；实际权限与操作以原始请求和授权说明为准。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if let err=error {
+                Text(verbatim:err).font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal:false,vertical:true)
+            } else if loading {
+                Text("正在用本机只读模型整理请求要点，不影响下方直接审阅或决定。")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal:false,vertical:true)
+            }
+        }
+        .frame(maxWidth:.infinity,alignment:.leading)
+        .padding(12)
+        .background(Color.sea.opacity(0.06),in:RoundedRectangle(cornerRadius:10))
+        .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(Color.sea.opacity(0.20)))
+        .onAppear { model.explain(r) }
+        .onChange(of:r.nonce) { _,_ in model.explain(r) }
+    }
+    private func summaryRow(_ title:String,_ text:String)->some View {
+        HStack(alignment:.firstTextBaseline,spacing:8) {
+            Text(verbatim:title).font(.caption.weight(.semibold)).foregroundStyle(.secondary).frame(width:68,alignment:.leading)
+            Text(verbatim:text).font(.callout).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+        }
     }
 }
 struct PausedCard:View {

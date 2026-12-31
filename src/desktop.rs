@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod bridge;
+mod explain;
 mod install;
 mod monitor;
 mod service;

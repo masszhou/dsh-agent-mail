@@ -619,6 +619,31 @@ pub fn check_op(reference: &str, expected: Option<&str>) -> bool {
 fn compact(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
+fn is_hex_digest(w: &str) -> bool {
+    matches!(w.len(), 40 | 64)
+        && (w
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            || w.bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'A'..=b'F')))
+}
+fn looks_like_secret_token(w: &str) -> bool {
+    if w.len() < 40 || !w.bytes().any(|x| x.is_ascii_alphanumeric()) || is_hex_digest(w) {
+        return false;
+    }
+    let has_upper = w.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = w.bytes().any(|b| b.is_ascii_lowercase());
+    let has_digit = w.bytes().any(|b| b.is_ascii_digit());
+    let has_b64_sym = w.bytes().any(|b| b == b'+' || b == b'=');
+    let has_sep = w.bytes().any(|b| b == b'-' || b == b'_');
+    // Catch high-entropy opaque tokens (mixed-case base64/API tokens, base64
+    // symbols, or long unbroken random alphanumeric strings) while avoiding
+    // false positives on Git SHAs, SHA-256 hashes, and lowercase kebab/snake IDs.
+    (has_upper && has_lower)
+        || has_b64_sym
+        || (has_upper && has_digit && !has_sep)
+        || (has_lower && has_digit && !has_sep)
+}
 /// Apply conservative whole-stream filtering before output reaches an agent.
 fn safe(out: &[u8], err: &[u8], token: Option<&str>) -> Option<(String, String)> {
     let plain = |data: &[u8]| {
@@ -629,7 +654,14 @@ fn safe(out: &[u8], err: &[u8], token: Option<&str>) -> Option<(String, String)>
     let text = Zeroizing::new(format!("{a}{b}"));
     let looks_secret = text
         .split(|c: char| !(c.is_ascii_alphanumeric() || "_+=-".contains(c)))
-        .any(|w| w.len() >= 40 && w.bytes().any(|x| x.is_ascii_alphanumeric()));
+        .any(|part| {
+            // Split key=value pairs without losing trailing base64 '=' padding.
+            if part.ends_with('=') {
+                looks_like_secret_token(part)
+            } else {
+                part.split('=').any(looks_like_secret_token)
+            }
+        });
     let leak = token.is_some_and(|t| {
         use std::fmt::Write as _;
         let json = Zeroizing::new(json!(t).to_string());

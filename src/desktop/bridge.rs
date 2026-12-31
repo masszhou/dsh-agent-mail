@@ -626,6 +626,7 @@ fn action(root: &Path, req: &Value) -> Result<Value> {
     ensure!(integrated(root), "VERSION_MISMATCH");
     ensure!(!root.join("private/host-switch.json").try_exists()?, "BUSY");
     match command {
+        "explain_request" => explain::request(root, req, &route),
         "models" => {
             Ok(json!({"models":runtime::models(route["binary"].as_str().context("INVALID")?)?}))
         }
@@ -705,6 +706,8 @@ pub(super) fn stdio(root: &Path) -> Result<()> {
                 "PENDING_WORK" => "PENDING_WORK",
                 "WORK_CONTROL_UNCONFIRMED" => "WORK_CONTROL_UNCONFIRMED",
                 "UNEXPECTED_SERVICE" => "UNEXPECTED_SERVICE",
+                "EXPLAIN_FAILED" => "EXPLAIN_FAILED",
+                "EXPLAIN_TIMEOUT" => "EXPLAIN_TIMEOUT",
                 _ => consent::safe_code(&error),
             };
             println!("{}", json!({"failure":code}));

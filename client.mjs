@@ -601,7 +601,10 @@ async function probe(base, args, { signal, timeout = 3500 } = {}) {
       const released = publicWindowReleases(row, windows)
       for (const grant of grants) {
         const entry = access.find(row => row.target === grant.target)
-        entry.scope = runtimes[grant.runtime] + ' ' + entry.scope
+        const baseScope = grant.production
+          ? 'Delegate pinned production operations (40-char Git revision required) within this production grant. Every delegation requires an explicit single-run Host App approval and runs serially per target. Backups stay privately on the Host. Artifacts stay on the Host unless share="cell" permits a read-only copy. With report=true, verify the execution report separately.'
+          : entry.scope
+        entry.scope = runtimes[grant.runtime] + ' ' + baseScope
       }
       return { state: 'reachable', protocol: row.selected, busy: row.busy, targets: row.targets, access,
         plans: publicPlans(row, access), grants, ...(row.selected === 6 ? {work:row.work} : {}),
